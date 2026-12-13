@@ -2,8 +2,8 @@
 //!
 //! Every [`Target::new`] is its own `vkAllocateMemory`, and with a lot of
 //! memory already allocated that call costs tens of microseconds — a drawing
-//! app making a few hundred tile textures in one frame (techne committing a
-//! wide stroke) loses most of the frame to it. A slab allocates blocks of
+//! app making a few hundred tile textures in one frame (committing a wide
+//! stroke) loses most of the frame to it. A slab allocates blocks of
 //! `per_block` targets' worth at once and binds each new target's image into
 //! a free slot, so making one is an image and a view, nothing more.
 //!

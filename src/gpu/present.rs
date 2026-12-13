@@ -50,7 +50,7 @@ impl Present for MailboxWhileResizing {
 }
 
 /// One mode always: MAILBOX for a loop that must never wait on a present
-/// (techne's strokes, a `try_frame` loop), FIFO for strict pacing.
+/// (live brush strokes, a `try_frame` loop), FIFO for strict pacing.
 #[derive(Clone, Copy, Debug)]
 pub struct Fixed(pub vk::PresentModeKHR);
 
