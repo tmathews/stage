@@ -49,6 +49,8 @@ pub enum ListEvent {
     Down,
     /// An item was double-clicked, typed into and confirmed.
     Renamed(usize, String),
+    /// One of an item's toggles was clicked: the item, then which toggle.
+    Toggled(usize, usize),
 }
 
 /// A row of a [`Frame::tree_row`].
@@ -256,6 +258,21 @@ impl<'a, A> Frame<'a, A> {
         chosen: usize,
         opts: ListOptions,
     ) -> Option<ListEvent> {
+        self.list_box_toggles(name, items, &[], chosen, opts)
+    }
+
+    /// [`Frame::list_box`] with icon toggles at each item's right end, such
+    /// as whether it shows: `toggles[n]` are item `n`'s icons and whether
+    /// each is on. A click on one gives [`ListEvent::Toggled`], for the
+    /// caller to flip.
+    pub fn list_box_toggles(
+        &mut self,
+        name: &str,
+        items: &[&str],
+        toggles: &[Vec<(Icon, bool)>],
+        chosen: usize,
+        opts: ListOptions,
+    ) -> Option<ListEvent> {
         let buttons = opts;
         let m = self.p.theme.metrics;
         let id = self.id_of(("list", name));
@@ -312,6 +329,22 @@ impl<'a, A> Frame<'a, A> {
                 row,
             );
             let item_id = id.child(("item", n));
+            // The item's toggles, right to left, before the row takes the
+            // press.
+            let full = ir;
+            let mark = self.p.mark();
+            let mut right = ir.right();
+            let mine = toggles.get(n).map_or(&[][..], |t| &t[..]);
+            for (k, &(icon, on)) in mine.iter().enumerate().rev() {
+                let b = Rect::new(right - row, ir.y, row, row);
+                right -= row;
+                let resp = self.interact(item_id.child(("toggle", k)), b);
+                if resp.clicked {
+                    event = Some(ListEvent::Toggled(n, k));
+                }
+                widgets::icon_toggle(&mut self.p, b, icon, on, Self::state(resp));
+            }
+            let ir = Rect::new(ir.x, ir.y, right - ir.x, ir.h);
             if self.editing(item_id) {
                 if let Typed::Done(s) = self.type_into(item_id, ir, Corners::ALL) {
                     if s != text {
@@ -328,12 +361,19 @@ impl<'a, A> Frame<'a, A> {
                     event = Some(ListEvent::Chose(n));
                 }
             }
+            // The row's light goes under its toggles too.
             let accent = self.p.theme.accent;
-            if n == chosen {
-                self.p.fill(ir, accent, m.radius, Corners::ALL);
+            let lit = if n == chosen {
+                Some(accent)
             } else if resp.hover {
+                Some(Color::WHITE.with_alpha(0.06))
+            } else {
+                None
+            };
+            if let Some(c) = lit {
+                let radius = m.radius;
                 self.p
-                    .fill(ir, Color::WHITE.with_alpha(0.06), m.radius, Corners::ALL);
+                    .insert_at(mark, |p| p.fill(full, c, radius, Corners::ALL));
             }
             let color = if n == chosen {
                 Color::WHITE

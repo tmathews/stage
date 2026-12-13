@@ -2193,6 +2193,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_list_items_toggles_say_which_was_clicked() {
+        let (mut stage, mut ui) = setup();
+        let eye = ui.icons.eye;
+        let mut run = |stage: &mut Stage<u8>, events: &[InputEvent]| {
+            let mut got = None;
+            frame(stage, &mut ui, events, |f| {
+                let toggles = vec![vec![(eye, true)], vec![(eye, false)]];
+                got = f.list_box_toggles("t", &["a", "b"], &toggles, 0, ListOptions::default());
+            });
+            got
+        };
+        // The second item's eye, at the box's right end, inside its padding.
+        let at = to(300.0 - 4.0 - 11.0, 4.0 + 22.0 + 11.0);
+        run(&mut stage, &[at, button(true)]);
+        assert_eq!(
+            run(&mut stage, &[button(false)]),
+            Some(ListEvent::Toggled(1, 0))
+        );
+    }
+
     fn tree_frame(
         stage: &mut Stage<u8>,
         ui: &mut Ui,

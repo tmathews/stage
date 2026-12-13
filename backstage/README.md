@@ -56,7 +56,7 @@ game's own values in place.
 | Icon toggle | An icon that's on or off, such as whether a thing shows |
 | List | `list` and `wide_row` lay the next widgets across the whole width, with no label: files to pick, buttons under them |
 | Toolbar | A column of tool icons floating over an editor's content, one chosen, groups joined, each with a tip |
-| List box | Items in a sunken box, one chosen, with buttons to add, remove and reorder; a double click renames, and its grip makes it taller |
+| List box | Items in a sunken box, one chosen, with buttons to add, remove and reorder, and icon toggles at each item's end; a double click renames, and its grip makes it taller |
 | Tree | Rows that open and close, indented, with a row's toggles at its right end |
 
 ## Areas
