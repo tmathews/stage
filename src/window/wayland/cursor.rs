@@ -19,20 +19,13 @@ use wayland_protocols::wp::cursor_shape::v1::client::{
 };
 
 use super::Platform;
+pub use crate::Cursor;
 
 pub(super) type ShapeManager = wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 pub(super) type ShapeDevice = wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
 
 macro_rules! cursors {
-    ($($(#[$doc:meta])* $v:ident => [$($name:literal),+];)+) => {
-        /// A cursor shape: the CSS cursor names, which are also the
-        /// protocol's.
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-        pub enum Cursor {
-            #[default]
-            $($(#[$doc])* $v,)+
-        }
-
+    ($($v:ident => [$($name:literal),+];)+) => {
         impl Cursor {
             pub(super) fn shape(self) -> Shape {
                 match self {
@@ -54,13 +47,10 @@ macro_rules! cursors {
 }
 
 cursors! {
-    /// The arrow.
     Default => ["default", "left_ptr"];
     ContextMenu => ["context-menu"];
     Help => ["help", "question_arrow", "whats_this"];
-    /// A link or other clickable thing.
     Pointer => ["pointer", "hand2", "hand1"];
-    /// Busy, but still taking input.
     Progress => ["progress", "left_ptr_watch"];
     Wait => ["wait", "watch"];
     Cell => ["cell", "plus"];

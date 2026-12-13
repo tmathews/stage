@@ -1271,6 +1271,7 @@ impl Window {
                 }
             }
             platform.set_cursor_hidden(!stage.cursor_shown);
+            platform.set_cursor(stage.cursor);
             stage.fullscreen = platform.fullscreen;
         }
         for ev in self.pad_events.drain(..) {

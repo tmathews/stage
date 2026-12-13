@@ -68,6 +68,7 @@
 
 mod app;
 mod audio;
+mod cursor;
 mod images;
 mod shape;
 
@@ -110,6 +111,7 @@ pub use app::{
 };
 pub use audio::{Audio, Bus, Mixer, Play, SoundHandle, SoundSource};
 pub use clock::{Clock, FixedStep, GameClock};
+pub use cursor::Cursor;
 pub use images::{Alpha, AlphaMask, Bitmap, Image, ImageOptions, ImageStats, Images};
 pub use input::{Axis, Button, InputMap, Key, Source, Stick};
 pub use shape::{FontId, FontMetrics, TextLayout, TextLine};

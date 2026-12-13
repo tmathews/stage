@@ -190,6 +190,9 @@ pub trait Engine<A> {
     /// Show or hide the mouse cursor over the window: hidden while playing
     /// with a pad, shown again when the mouse moves.
     fn show_cursor(&mut self, show: bool);
+    /// The cursor's shape over the window, until set again: such as arrows
+    /// over a border that can be dragged, or a bar over text.
+    fn set_cursor(&mut self, cursor: crate::Cursor);
     /// Pause what plays on a bus where it is, fades included, for a pause
     /// menu; false carries on. [`Bus::Master`] pauses everything. Sounds
     /// played on a paused bus wait too.
@@ -262,6 +265,7 @@ pub struct Stage<A> {
     pub(crate) fullscreen_request: Option<bool>,
     pub(crate) fullscreen: bool,
     pub(crate) cursor_shown: bool,
+    pub(crate) cursor: crate::Cursor,
     /// Icons by the order they were added, and by name.
     pub(crate) icons: Vec<(&'static [u8], bool)>,
     icon_names: HashMap<String, Icon>,
@@ -330,6 +334,7 @@ impl<A: Copy + Eq + Hash> Stage<A> {
             fullscreen_request: None,
             fullscreen: false,
             cursor_shown: true,
+            cursor: crate::Cursor::Default,
             icons: Vec::new(),
             icon_names: HashMap::new(),
             size: match config.fit {
@@ -593,6 +598,10 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
 
     fn show_cursor(&mut self, show: bool) {
         self.cursor_shown = show;
+    }
+
+    fn set_cursor(&mut self, cursor: crate::Cursor) {
+        self.cursor = cursor;
     }
 
     fn pause_bus(&mut self, bus: Bus, paused: bool) {
