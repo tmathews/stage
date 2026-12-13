@@ -102,6 +102,31 @@ Properties scroll by the wheel or a scrollbar once they're taller than the
 area. Widgets scrolled out of view don't respond, and menus and pickers
 open over every area.
 
+## Canvases
+
+An area can also show something the game draws and edits itself, such as
+a level being painted. `Frame::canvas` reports what the pointer does over
+a box without holding it still, so a brush follows the pointer.
+
+```rust
+let c = f.canvas("map", body);
+if c.pressed {
+    start_stroke(c.x, c.y);
+}
+if c.pan_down {
+    pan_by(c.swipe);
+}
+```
+
+A press there keeps the pointer for the canvas until the button comes
+up, wherever the pointer goes. It also gives the wheel, a touchpad's two
+fingers and its pinch while over the box, and whether the right or middle
+button holds a pan.
+
+`Frame::reserve` gives the next stretch of a panel for the game to draw
+in, such as a grid of pictures. It scrolls with the widgets around it,
+and a canvas on each picture tells which one was clicked.
+
 ## Menu Bar
 
 A bar of menus runs across an editor's top, as desktop editors have.

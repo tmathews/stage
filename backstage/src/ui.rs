@@ -113,6 +113,12 @@ struct Input {
     right_pressed: bool,
     right_released: bool,
     ctrl: bool,
+    /// Two fingers on a touchpad, and a pinch: see [`Canvas`].
+    swipe: (f32, f32),
+    pinch: f32,
+    /// The right or middle button went down, or is held.
+    pan_pressed: bool,
+    pan_down: bool,
 }
 
 impl Input {
@@ -134,6 +140,10 @@ impl Input {
             right_pressed: m.pressed(MouseButton::Right),
             right_released: m.released(MouseButton::Right),
             ctrl: d.key_down(Key::LeftCtrl) || d.key_down(Key::RightCtrl),
+            swipe: m.swipe,
+            pinch: m.pinch,
+            pan_pressed: m.pressed(MouseButton::Right) || m.pressed(MouseButton::Middle),
+            pan_down: m.down(MouseButton::Right) || m.down(MouseButton::Middle),
         }
     }
 
@@ -334,6 +344,34 @@ pub struct Hold {
     pub scroll: f32,
 }
 
+/// What the pointer does to a box the game draws and handles itself, such
+/// as a map being painted: [`Frame::canvas`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Canvas {
+    /// Over the box, with nothing over it, and no other widget held.
+    pub hover: bool,
+    /// The left button went down over it: the canvas holds the pointer
+    /// until the button comes up, wherever it goes.
+    pub pressed: bool,
+    pub held: bool,
+    pub released: bool,
+    /// The pointer, in app pixels.
+    pub x: f32,
+    pub y: f32,
+    /// Wheel notches scrolled down while over it. Zero for two fingers on
+    /// a touchpad, which come as `swipe`.
+    pub scroll: f32,
+    /// Two fingers moved on a touchpad over it, in app pixels.
+    pub swipe: (f32, f32),
+    /// How much a touchpad pinch over it grew, less one: 0.1 a tenth.
+    pub pinch: f32,
+    /// The right or middle button went down over it, and is held: a pan.
+    pub pan_pressed: bool,
+    pub pan_down: bool,
+    pub shift: bool,
+    pub ctrl: bool,
+}
+
 /// What the pointer did to a widget this frame.
 #[derive(Clone, Copy, Default)]
 struct Response {
@@ -464,6 +502,13 @@ impl<'a, A> Frame<'a, A> {
         let r = Rect::new(reg.r.x, reg.y, reg.r.w, h);
         reg.y += h + gap;
         r
+    }
+
+    /// The next `h` app pixels down the current region, for the game to
+    /// draw in itself: a grid of pictures, say, scrolled with the rest.
+    /// [`Frame::canvas`] tells what the pointer does there.
+    pub fn reserve(&mut self, h: f32) -> Rect {
+        self.next_row(h)
     }
 
     /// A wider gap before the next row.
@@ -1153,6 +1198,36 @@ impl<'a, A> Frame<'a, A> {
             } else {
                 0.0
             },
+        }
+    }
+
+    /// What the pointer does to a box the game draws and handles itself,
+    /// such as a map: like [`hold`](Self::hold), but the pointer moves
+    /// freely, for painting and dragging things under it.
+    pub fn canvas(&mut self, name: &str, r: Rect) -> Canvas {
+        let id = self.id_of(("canvas", name));
+        let resp = self.interact(id, r);
+        let over = resp.hover && self.ui.active.is_none_or(|a| a == id);
+        let m = &self.input;
+        let gestures = over && (self.ui.active.is_none() || resp.held);
+        Canvas {
+            hover: over,
+            pressed: resp.pressed,
+            held: resp.held && !resp.released,
+            released: resp.released,
+            x: m.x,
+            y: m.y,
+            scroll: if gestures && m.swipe == (0.0, 0.0) {
+                m.scroll
+            } else {
+                0.0
+            },
+            swipe: if gestures { m.swipe } else { (0.0, 0.0) },
+            pinch: if gestures { m.pinch } else { 0.0 },
+            pan_pressed: over && m.pan_pressed,
+            pan_down: m.pan_down,
+            shift: m.shift,
+            ctrl: m.ctrl,
         }
     }
 
@@ -1950,6 +2025,40 @@ mod tests {
 
     /// A point in the first row's field.
     const FIELD: (f32, f32) = (200.0, 10.0);
+
+    #[test]
+    fn a_canvas_holds_the_pointer_without_locking_it() {
+        let (mut stage, mut ui) = setup();
+        let mut seen = Vec::new();
+        let mut run = |stage: &mut Stage<u8>, events: &[InputEvent]| {
+            let mut got = Canvas::default();
+            frame(stage, &mut ui, events, |f| {
+                let r = f.reserve(100.0);
+                got = f.canvas("map", r);
+            });
+            got
+        };
+        seen.push(run(&mut stage, &[to(50.0, 50.0), button(true)]));
+        // Dragged out of the box, it's still the canvas's.
+        seen.push(run(&mut stage, &[to(400.0, 300.0)]));
+        seen.push(run(&mut stage, &[button(false)]));
+        assert!(seen[0].pressed && seen[0].held && seen[0].hover);
+        assert!(seen[1].held && (seen[1].x, seen[1].y) == (400.0, 300.0));
+        assert!(seen[2].released && !seen[2].held);
+        let pinch = InputEvent::Pinch { scale: 1.5 };
+        let swipe = InputEvent::Swipe { dx: 3.0, dy: 4.0 };
+        let wheel = InputEvent::Scroll { dx: 0.0, dy: 2.0 };
+        let over = run(&mut stage, &[to(50.0, 50.0), pinch, swipe, wheel]);
+        assert_eq!(
+            (over.pinch, over.swipe, over.scroll),
+            (0.5, (3.0, 4.0), 0.0)
+        );
+        let away = run(
+            &mut stage,
+            &[to(50.0, 300.0), InputEvent::Pinch { scale: 2.0 }],
+        );
+        assert_eq!(away.pinch, 0.0);
+    }
 
     #[test]
     fn dragging_a_number_moves_it_by_the_distance() {
