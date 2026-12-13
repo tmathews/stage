@@ -81,6 +81,11 @@ impl Script {
                     x: num(x)?,
                     y: num(y)?,
                 }),
+                ["paste", ..] => {
+                    // Like text, to the end of the line.
+                    let at = line.find("paste").unwrap_or(0) + 5;
+                    Step::Input(InputEvent::Paste(line[at..].trim_start().to_string()))
+                }
                 ["scroll", dx, dy] => Step::Input(InputEvent::Scroll {
                     dx: num(dx)?,
                     dy: num(dy)?,
@@ -167,6 +172,15 @@ impl Script {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_paste_keeps_its_spaces() {
+        let mut s = Script::parse("1 paste  two words\n").unwrap();
+        assert_eq!(
+            s.due(1)[0].1,
+            Step::Input(InputEvent::Paste("two words".into()))
+        );
+    }
 
     #[test]
     fn a_scroll_turns_the_wheel() {

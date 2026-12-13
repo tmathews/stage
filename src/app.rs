@@ -199,6 +199,14 @@ pub trait Engine<A> {
     /// it goes: for dragging a value as far as the user likes. A desktop
     /// that can't hold it lets the drag stop at the screen's edge.
     fn lock_pointer(&mut self, on: bool);
+    /// Put text on the desktop's clipboard, for this app or another to
+    /// paste. Call it on the tick a key or button asked for it: desktops
+    /// only let an app copy when the user did something.
+    fn copy(&mut self, text: &str);
+    /// Ask for the clipboard's text. It arrives a tick or so later, in the
+    /// devices' [`pasted`](crate::input::DeviceState::pasted), and never
+    /// when the clipboard holds no text.
+    fn paste(&mut self);
     /// Pause what plays on a bus where it is, fades included, for a pause
     /// menu; false carries on. [`Bus::Master`] pauses everything. Sounds
     /// played on a paused bus wait too.
@@ -273,6 +281,11 @@ pub struct Stage<A> {
     pub(crate) cursor_shown: bool,
     pub(crate) cursor: crate::Cursor,
     pub(crate) pointer_lock: bool,
+    /// The last text copied, a copy asked for and not yet passed on, and
+    /// whether a paste is asked for.
+    pub(crate) clipboard: String,
+    pub(crate) copy_request: Option<String>,
+    pub(crate) paste_request: bool,
     /// Icons by the order they were added, and by name.
     pub(crate) icons: Vec<(&'static [u8], bool)>,
     icon_names: HashMap<String, Icon>,
@@ -343,6 +356,9 @@ impl<A: Copy + Eq + Hash> Stage<A> {
             cursor_shown: true,
             cursor: crate::Cursor::Default,
             pointer_lock: false,
+            clipboard: String::new(),
+            copy_request: None,
+            paste_request: false,
             icons: Vec::new(),
             icon_names: HashMap::new(),
             size: match config.fit {
@@ -614,6 +630,15 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
 
     fn lock_pointer(&mut self, on: bool) {
         self.pointer_lock = on;
+    }
+
+    fn copy(&mut self, text: &str) {
+        self.clipboard = text.to_string();
+        self.copy_request = Some(self.clipboard.clone());
+    }
+
+    fn paste(&mut self) {
+        self.paste_request = true;
     }
 
     fn pause_bus(&mut self, bus: Bus, paused: bool) {

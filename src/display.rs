@@ -1235,6 +1235,14 @@ impl Window {
         self.view = refit(self.fit, &mut self.game_size, self.size, display, stage);
 
         let headless = matches!(self.backend, Backend::Headless { .. });
+        // Offscreen, the app's own last copy is the clipboard.
+        if headless {
+            stage.copy_request = None;
+            if std::mem::take(&mut stage.paste_request) {
+                let text = stage.clipboard.clone();
+                stage.devices.apply(&InputEvent::Paste(text));
+            }
+        }
         if let Some(script) = &mut self.script {
             for (_, step) in script.due(self.frames - self.script_start) {
                 match step {
@@ -1271,6 +1279,12 @@ impl Window {
                 }
             }
             platform.lock_pointer(stage.pointer_lock);
+            if let Some(text) = stage.copy_request.take() {
+                platform.copy(text);
+            }
+            if std::mem::take(&mut stage.paste_request) {
+                platform.paste();
+            }
             platform.set_cursor_hidden(!stage.cursor_shown || platform.pointer_locked());
             platform.set_cursor(stage.cursor);
             stage.fullscreen = platform.fullscreen;
@@ -1406,6 +1420,9 @@ impl Window {
         let (x, y) = self.view.to_game(pointer.x as f32, pointer.y as f32);
         if (x, y) != (stage.devices.mouse.x, stage.devices.mouse.y) {
             stage.devices.apply(&InputEvent::MouseMove { x, y });
+        }
+        if let Some(text) = platform.take_pasted() {
+            stage.devices.apply(&InputEvent::Paste(text));
         }
         // Held still, the pointer doesn't move; its motion comes this way.
         if platform.pointer_locked() && (pointer.rel_dx, pointer.rel_dy) != (0.0, 0.0) {

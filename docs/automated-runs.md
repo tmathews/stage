@@ -94,6 +94,7 @@ opening the window, with its line number in the error.
 | `text <text>` | `42 text hello there` | Type text, to the end of the line |
 | `mouse <x> <y>` | `40 mouse 120 80` | Move the mouse, in app pixels |
 | `click <Button> down\|up` | `41 click Left down` | Press or release a mouse button |
+| `paste <text>` | `50 paste hello there` | Paste text, as if a paste asked for had arrived |
 | `scroll <dx> <dy>` | `44 scroll 0 3` | Turn the wheel, in notches: positive `dy` scrolls down |
 | `pad <n> connect [family] [motion]` | `0 pad 0 connect playstation motion` | Plug in gamepad `n` (0 to 3), with motion sensors when `motion` is given |
 | `pad <n> disconnect` | `90 pad 0 disconnect` | Unplug gamepad `n` |

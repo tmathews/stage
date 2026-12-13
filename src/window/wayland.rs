@@ -30,6 +30,7 @@ use wayland_protocols::xdg::decoration::zv1::client::{
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use xkbcommon::xkb;
 
+mod clipboard;
 mod cursor;
 mod gamepad;
 mod lock;
@@ -191,6 +192,10 @@ pub struct Platform {
 
     /// Holding the pointer still for a drag; see `lock.rs`.
     lock: lock::Lock,
+    /// Copy and paste; see `clipboard.rs`.
+    clipboard: clipboard::Clipboard,
+    /// The serial of the last key or button press: what copying must carry.
+    input_serial: Option<u32>,
     /// For objects made after setup, such as a pointer hold.
     qh: QueueHandle<Platform>,
 }
@@ -306,6 +311,11 @@ pub fn init(title: &str, app_id: &str, logical: (u32, u32)) -> Result<Init, Stri
         .ok()
         .map(|m| gamepad::Pads::new(m, &seat, &surface, &qh));
 
+    let clipboard = {
+        let manager: Option<clipboard::Manager> = globals.bind(&qh, 1..=3, ()).ok();
+        let device = manager.as_ref().map(|m| m.get_data_device(&seat, &qh, ()));
+        clipboard::Clipboard::new(manager, device)
+    };
     let mut platform = Platform {
         surface,
         _xdg_surface: xdg_surface,
@@ -354,6 +364,8 @@ pub fn init(title: &str, app_id: &str, logical: (u32, u32)) -> Result<Init, Stri
             relative_manager: globals.bind(&qh, 1..=1, ()).ok(),
             ..Default::default()
         },
+        clipboard,
+        input_serial: None,
         qh: qh.clone(),
         gamepads,
     };
@@ -873,11 +885,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Platform {
                 }
             }
             wl_keyboard::Event::Key {
+                serial,
                 key,
                 state: WEnum::Value(key_state),
                 ..
             } => {
                 let Some(s) = kb.state.as_ref() else { return };
+                state.input_serial = Some(serial);
                 match key_state {
                     wl_keyboard::KeyState::Pressed => {
                         state.key_events.push(resolve_key(s, key));
@@ -950,10 +964,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Platform {
                 state.pointer_state.y = surface_y;
             }
             wl_pointer::Event::Button {
+                serial,
                 button,
                 state: btn_state,
                 ..
             } => {
+                state.input_serial = Some(serial);
                 if button == BTN_LEFT {
                     match btn_state {
                         WEnum::Value(wl_pointer::ButtonState::Pressed) => {

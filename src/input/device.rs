@@ -62,6 +62,9 @@ pub enum InputEvent {
     },
     /// Text typed, as the keyboard layout and input method produced it.
     Text(String),
+    /// Text from the clipboard, arriving after
+    /// [`Engine::paste`](crate::Engine::paste) asked for it.
+    Paste(String),
     /// The mouse moved to a point in app pixels.
     MouseMove {
         x: f32,
@@ -138,6 +141,8 @@ pub struct DeviceState {
     pub(crate) prev_axes: [[f32; 6]; MAX_PADS],
     /// Text typed this tick.
     pub text: String,
+    /// Text pasted this tick, once a paste asked for has arrived.
+    pub pasted: Option<String>,
     pub last: Device,
 }
 
@@ -183,6 +188,7 @@ impl DeviceState {
                 self.last = Device::Keyboard;
             }
             InputEvent::Text(t) => self.text.push_str(t),
+            InputEvent::Paste(t) => self.pasted = Some(t.clone()),
             InputEvent::MouseMove { x, y } => {
                 if self.mouse.placed {
                     self.mouse.motion.0 += x - self.mouse.x;
@@ -319,6 +325,7 @@ impl DeviceState {
         self.mouse.scroll = (0.0, 0.0);
         self.mouse.motion = (0.0, 0.0);
         self.text.clear();
+        self.pasted = None;
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             pad.pressed = 0;
             pad.released = 0;
