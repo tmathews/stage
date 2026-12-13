@@ -714,8 +714,44 @@ pub fn record_uploads(
             &vk::DependencyInfo::default().image_memory_barriers(&barriers),
         );
 
+        // Copies in one batch may run in any order, so one that overlaps an
+        // earlier copy of the same image (a glyph over the atlas's first
+        // clearing) waits for it behind a barrier. Copies that don't overlap,
+        // which is nearly all of them, need none.
+        let mut written: Vec<(vk::Image, [u32; 4])> = Vec::new();
         let mut offset: u64 = 0;
         for up in uploads {
+            let rect = [up.x, up.y, up.x + up.width, up.y + up.height];
+            let overlaps = |&(image, r): &(vk::Image, [u32; 4])| {
+                image == up.texture_image
+                    && rect[0] < r[2]
+                    && r[0] < rect[2]
+                    && rect[1] < r[3]
+                    && r[1] < rect[3]
+            };
+            if written.iter().any(overlaps) {
+                let wait = vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .image(up.texture_image)
+                    .subresource_range(
+                        vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .level_count(1)
+                            .layer_count(1),
+                    );
+                device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default()
+                        .image_memory_barriers(std::slice::from_ref(&wait)),
+                );
+                written.retain(|(image, _)| *image != up.texture_image);
+            }
+            written.push((up.texture_image, rect));
             let region = vk::BufferImageCopy::default()
                 .buffer_offset(offset)
                 .image_subresource(

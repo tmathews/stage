@@ -206,7 +206,15 @@ impl<'g> Frame<'g> {
             ),
             Attachment::Target(t) => (t.image(), t.layout(), t.aspect()),
         };
-        unsafe { image_barrier(self.device, self.cmd, image, old, new, aspect) };
+        // The swapchain image is the presentation engine's until the acquire
+        // semaphore signals, which the submit waits on at colour output. Its
+        // first change of layout must wait there too, or it can begin while
+        // the image is still being shown.
+        let after = match at {
+            Attachment::Screen => vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            Attachment::Target(_) => vk::PipelineStageFlags2::NONE,
+        };
+        unsafe { image_barrier(self.device, self.cmd, image, old, new, aspect, after) };
         match at {
             Attachment::Screen => self.screen_layout = new,
             Attachment::Target(t) => t.set_layout(new),
@@ -496,8 +504,10 @@ unsafe fn image_barrier(
     old: vk::ImageLayout,
     new: vk::ImageLayout,
     aspect: vk::ImageAspectFlags,
+    after: vk::PipelineStageFlags2,
 ) {
     let (src_stage, src_access) = layout_scope(old, false);
+    let src_stage = src_stage | after;
     let (dst_stage, dst_access) = layout_scope(new, true);
     let barrier = vk::ImageMemoryBarrier2::default()
         .src_stage_mask(src_stage)
