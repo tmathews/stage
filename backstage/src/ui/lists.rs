@@ -157,9 +157,9 @@ impl<'a, A> Frame<'a, A> {
                 y: a.y + 1.0,
                 w: a.w,
                 h: b.bottom() - a.y,
-                blur: 6.0,
+                blur: 4.0,
                 color: 0x000000,
-                alpha: 0.45,
+                alpha: 0.2,
             });
         }
         let mut changed = false;
@@ -192,14 +192,9 @@ impl<'a, A> Frame<'a, A> {
             } else {
                 t.fill
             };
-            self.p.shaded(
-                b,
-                fill.shade(3),
-                fill.shade(-3),
-                Some(t.outline),
-                m.radius,
-                corners,
-            );
+            // Flat, as a painting program's tools are.
+            self.p
+                .shaded(b, fill, fill, Some(t.outline), m.radius, corners);
             let icon_side = (b.w * 0.62).round();
             let ir = Rect::new(
                 b.x + (b.w - icon_side) * 0.5,

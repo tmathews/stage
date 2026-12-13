@@ -742,7 +742,23 @@ impl<'a, A> Composer<'a, A> {
                 let rounded = b.corners.0;
                 if b.alpha > 0.0 {
                     let (top, bottom) = (tint(b.top, b.alpha), tint(b.bottom, b.alpha));
-                    self.cur().rect_corners(rect, top, bottom, r, rounded);
+                    // Under an opaque outline the fill stops halfway into
+                    // it, so the fill's soft edge is covered and doesn't
+                    // show outside the outline at round corners.
+                    let outlined = b.outline_width > 0.0 && b.outline_alpha >= 1.0;
+                    let (fill, fr) = if outlined {
+                        let i = self.len(b.outline_width) * 0.5;
+                        let f = Rect::from_xywh(
+                            rect.min.x + i,
+                            rect.min.y + i,
+                            (rect.width() - 2.0 * i).max(0.0),
+                            (rect.height() - 2.0 * i).max(0.0),
+                        );
+                        (f, (r - i).max(0.0))
+                    } else {
+                        (rect, r)
+                    };
+                    self.cur().rect_corners(fill, top, bottom, fr, rounded);
                 }
                 if b.outline_width > 0.0 && b.outline_alpha > 0.0 {
                     let color = tint(b.outline, b.outline_alpha);
