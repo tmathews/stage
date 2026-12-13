@@ -7,6 +7,10 @@
 //! from [`Images::progress`], and lets worker threads decode them. Decoded
 //! pixels waiting to be collected are capped by a memory budget, so queueing
 //! a thousand images doesn't decode them all into memory at once.
+//!
+//! An image exported already premultiplied (such as a Spine atlas page with
+//! `pma: true`) loads as [`Alpha::Premultiplied`], so its pixels aren't
+//! multiplied a second time and drawn with dark fringes.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,6 +22,16 @@ use crate::vfs::Vfs;
 /// An image the app asked for, by the order it asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Image(pub usize);
+
+/// How an image file stores its colour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Alpha {
+    /// Colour as painted; premultiplied on load. Most files.
+    #[default]
+    Straight,
+    /// Colour already multiplied by alpha; loaded as it is.
+    Premultiplied,
+}
 
 /// An image's pixels.
 pub struct Bitmap {
@@ -43,14 +57,14 @@ struct Budget {
 
 /// Worker threads decoding queued images.
 struct Loader {
-    jobs: mpsc::Sender<(usize, String)>,
+    jobs: mpsc::Sender<(usize, String, Alpha)>,
     done: mpsc::Receiver<(usize, Result<Bitmap, String>)>,
     budget: Arc<Budget>,
 }
 
 impl Loader {
     fn new(vfs: Arc<Vfs>) -> Loader {
-        let (jobs, rx) = mpsc::channel::<(usize, String)>();
+        let (jobs, rx) = mpsc::channel::<(usize, String, Alpha)>();
         let rx = Arc::new(Mutex::new(rx));
         let (tx, done) = mpsc::channel();
         let budget = Arc::new(Budget {
@@ -65,7 +79,8 @@ impl Loader {
             let _ = std::thread::Builder::new()
                 .name(format!("image-{i}"))
                 .spawn(move || loop {
-                    let Ok((id, name)) = rx.lock().unwrap_or_else(|p| p.into_inner()).recv() else {
+                    let Ok((id, name, alpha)) = rx.lock().unwrap_or_else(|p| p.into_inner()).recv()
+                    else {
                         return;
                     };
                     {
@@ -74,7 +89,7 @@ impl Loader {
                             used = budget.freed.wait(used).unwrap_or_else(|p| p.into_inner());
                         }
                     }
-                    let result = decode(&vfs, &name);
+                    let result = decode(&vfs, &name, alpha);
                     if let Ok(b) = &result {
                         *budget.used.lock().unwrap_or_else(|p| p.into_inner()) += b.pixels.len();
                     }
@@ -87,7 +102,7 @@ impl Loader {
     }
 }
 
-fn decode(vfs: &Vfs, name: &str) -> Result<Bitmap, String> {
+fn decode(vfs: &Vfs, name: &str, alpha: Alpha) -> Result<Bitmap, String> {
     let bytes = vfs.read(name)?;
     let decoded = image::load_from_memory(&bytes)
         .map_err(|e| format!("can't decode {name}: {e}"))?
@@ -95,6 +110,13 @@ fn decode(vfs: &Vfs, name: &str) -> Result<Bitmap, String> {
     let (width, height) = decoded.dimensions();
     // The renderer blends premultiplied colour.
     let mut pixels = decoded.into_raw();
+    if alpha == Alpha::Premultiplied {
+        return Ok(Bitmap {
+            width,
+            height,
+            pixels,
+        });
+    }
     for px in pixels.chunks_exact_mut(4) {
         let a = px[3] as u16;
         for c in &mut px[..3] {
@@ -113,7 +135,7 @@ pub struct Images {
     /// The folder image names are relative to.
     dir: String,
     list: Vec<Slot>,
-    by_name: HashMap<String, usize>,
+    by_name: HashMap<(String, Alpha), usize>,
     loader: Option<Loader>,
     pending: AtomicUsize,
 }
@@ -158,7 +180,14 @@ impl Images {
     /// Load an image now, once per name. An image already queued by
     /// [`preload`](Self::preload) is waited for.
     pub fn load(&mut self, name: &str) -> Result<Image, String> {
-        if let Some(&id) = self.by_name.get(name) {
+        self.load_as(name, Alpha::Straight)
+    }
+
+    /// [`load`](Self::load) for a file whose colour is stored as `alpha`.
+    /// Once per name and alpha: loading both ways gives two images.
+    pub fn load_as(&mut self, name: &str, alpha: Alpha) -> Result<Image, String> {
+        let key = (name.to_string(), alpha);
+        if let Some(&id) = self.by_name.get(&key) {
             while matches!(self.list[id], Slot::Pending) {
                 self.collect(true);
             }
@@ -167,25 +196,32 @@ impl Images {
                 _ => Err(format!("{name} failed to load")),
             };
         }
-        let bitmap = decode(&self.vfs, &self.path(name))?;
+        let bitmap = decode(&self.vfs, &self.path(name), alpha)?;
         let id = self.list.len();
         self.list.push(Slot::Ready(bitmap));
-        self.by_name.insert(name.to_string(), id);
+        self.by_name.insert(key, id);
         Ok(Image(id))
     }
 
     /// Queue an image to decode in the background, once per name. It draws
     /// as nothing until it's ready.
     pub fn preload(&mut self, name: &str) -> Image {
-        if let Some(&id) = self.by_name.get(name) {
+        self.preload_as(name, Alpha::Straight)
+    }
+
+    /// [`preload`](Self::preload) for a file whose colour is stored as
+    /// `alpha`.
+    pub fn preload_as(&mut self, name: &str, alpha: Alpha) -> Image {
+        let key = (name.to_string(), alpha);
+        if let Some(&id) = self.by_name.get(&key) {
             return Image(id);
         }
         let (vfs, path) = (self.vfs.clone(), self.path(name));
         let loader = self.loader.get_or_insert_with(|| Loader::new(vfs));
         let id = self.list.len();
-        let _ = loader.jobs.send((id, path));
+        let _ = loader.jobs.send((id, path, alpha));
         self.list.push(Slot::Pending);
-        self.by_name.insert(name.to_string(), id);
+        self.by_name.insert(key, id);
         self.pending.fetch_add(1, Ordering::Relaxed);
         Image(id)
     }
@@ -259,6 +295,22 @@ mod tests {
         assert_eq!(&b.pixels[..4], &[128, 0, 0, 128]);
         assert_eq!(images.load("0.png").unwrap(), id);
         assert!(images.load("missing.png").is_err());
+    }
+
+    #[test]
+    fn premultiplied_loads_as_it_is() {
+        let mut images = Images::new(vfs(), "img");
+        let straight = images.load("0.png").unwrap();
+        let pma = images.load_as("0.png", Alpha::Premultiplied).unwrap();
+        assert_ne!(straight, pma);
+        assert_eq!(&images.get(pma).unwrap().pixels[..4], &[255, 0, 0, 128]);
+        assert_eq!(images.load_as("0.png", Alpha::Premultiplied).unwrap(), pma);
+
+        let queued = images.preload_as("1.png", Alpha::Premultiplied);
+        while images.progress().0 < images.len() {
+            images.collect(true);
+        }
+        assert_eq!(&images.get(queued).unwrap().pixels[..4], &[255, 0, 0, 128]);
     }
 
     #[test]

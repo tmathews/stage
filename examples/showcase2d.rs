@@ -1,7 +1,8 @@
 //! The 2D renderer's features in one scene: a camera following a star
 //! through a world, sprites turned, tinted and blended, a group faded as
-//! one, a blurred shadow layer, a material, a nine-patch panel with wrapped,
-//! revealed text and readings over it, and a post effect over the frame.
+//! one, a blurred shadow layer, a material, a mesh waving like a flag, a
+//! nine-patch panel with wrapped, revealed text and readings over it, and a
+//! post effect over the frame.
 //!
 //! Arrows, WASD or a stick move the star; Escape quits.
 
@@ -11,8 +12,8 @@ use std::process::ExitCode;
 use stage::camera2d::Camera2d;
 use stage::input::{InputMap, Key, Stick};
 use stage::{
-    Align, BlendMode, Clock, Config, Draw, Engine, Filter, Group, Image, Label, Material, Ruby,
-    Shade, Sprite, Stage, Vfs, Window,
+    Align, BlendMode, Clock, Config, Draw, Engine, Filter, Group, Image, Label, Material, Mesh2d,
+    MeshVertex, Ruby, Shade, Sprite, Stage, Vfs, Window,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -165,6 +166,10 @@ impl Scene {
         wavy.shade = Some(Shade::new(self.wave, &[t, 2.0]));
         engine.draw(Draw::Sprite(wavy));
 
+        // A mesh: the panel image as a ribbon of quads, waving like a flag
+        // and fading from gold to rose along its length.
+        engine.draw(Draw::Mesh(self.ribbon([270.0, 230.0], [160.0, 40.0], t)));
+
         // The HUD, in app pixels.
         engine.draw(Draw::View(None));
         engine.draw(Draw::NinePatch {
@@ -201,6 +206,44 @@ impl Scene {
             color: 0xFFCC44,
             alpha: 0.8,
         });
+    }
+}
+
+impl Scene {
+    /// The panel image stretched over `size` at `at`, split into columns
+    /// that wave up and down as `t` runs.
+    fn ribbon(&self, at: [f32; 2], size: [f32; 2], t: f32) -> Mesh2d {
+        const COLUMNS: u32 = 16;
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        for c in 0..=COLUMNS {
+            let u = c as f32 / COLUMNS as f32;
+            let x = at[0] + u * size[0];
+            // Pinned at the pole on the left, freer towards the right.
+            let y = at[1] + (t * 3.0 - u * 6.0).sin() * 10.0 * u;
+            let color = [1.0, 0.8 - u * 0.4, 0.3 + u * 0.3, 1.0];
+            vertices.push(MeshVertex {
+                pos: [x, y],
+                uv: [u, 0.0],
+                color,
+            });
+            vertices.push(MeshVertex {
+                pos: [x, y + size[1]],
+                uv: [u, 1.0],
+                color,
+            });
+            if c < COLUMNS {
+                let i = c * 2;
+                indices.extend_from_slice(&[i, i + 2, i + 3, i, i + 3, i + 1]);
+            }
+        }
+        Mesh2d {
+            image: self.panel,
+            vertices,
+            indices,
+            blend: BlendMode::Normal,
+            shade: None,
+        }
     }
 }
 

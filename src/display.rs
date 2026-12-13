@@ -402,6 +402,7 @@ impl<'a, A> Composer<'a, A> {
                 self.sprite(&sprite);
             }
             Draw::Sprite(sprite) => self.sprite(sprite),
+            Draw::Mesh(mesh) => self.mesh(mesh),
             Draw::Outline { x, y, w, h, color } => {
                 let at = self.at(*x, *y);
                 let rect = Rect::from_xywh(at.x, at.y, self.len(*w), self.len(*h));
@@ -551,6 +552,34 @@ impl<'a, A> Composer<'a, A> {
         }
         self.cur()
             .image_quad(corners, Self::slot(s.image), uv, tint(s.tint, s.alpha));
+        if styled {
+            self.cur().reset_style();
+        }
+    }
+
+    fn mesh(&mut self, m: &crate::Mesh2d) {
+        if self.stage.images.get(m.image).is_none() {
+            return;
+        }
+        let styled = m.blend != crate::BlendMode::Normal || m.shade.is_some();
+        if styled {
+            self.style(m.blend, m.shade.as_ref());
+        }
+        let slot = Self::slot(m.image);
+        for tri in m.indices.chunks_exact(3) {
+            let at = |k: usize| m.vertices.get(tri[k] as usize);
+            let (Some(a), Some(b), Some(c)) = (at(0), at(1), at(2)) else {
+                continue;
+            };
+            let v = [a, b, c];
+            let corners = [0, 1, 2].map(|i| self.at(v[i].pos[0], v[i].pos[1]));
+            let uv = [v[0].uv, v[1].uv, v[2].uv];
+            let tints = [0, 1, 2].map(|i| {
+                let [r, g, b, a] = v[i].color;
+                Rgba::new(r, g, b, a)
+            });
+            self.cur().image_tri(corners, slot, uv, tints);
+        }
         if styled {
             self.cur().reset_style();
         }

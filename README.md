@@ -31,7 +31,7 @@ clips or those in a second file named after it.
 | Area | Provides |
 | --- | --- |
 | Input | Keys by position, gamepads with motion, mouse; actions bound and rebound as text |
-| 2D | Sprites, shapes, nine-patch, materials, blend modes, layers, post effects |
+| 2D | Sprites, meshes, shapes, nine-patch, materials, blend modes, layers, post effects |
 | Text | Shaping, CJK and emoji fallback, wrapping, fit to box, reveal, readings |
 | 3D | glTF models, skeletal animation, morph targets, one light, cameras |
 | Sound | A real-time mixer with buses, fades and streamed music |

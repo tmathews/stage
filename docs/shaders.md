@@ -74,7 +74,7 @@ layout(location = 0) out vec4 out_color;  // premultiplied
 | --- | --- |
 | `tex` | The sprite's image, a group's layer, or the frame for a post effect |
 | `tex2` | The `Shade`'s second texture; declare it only when it's set |
-| `v_color` | The sprite's tint and alpha; multiply it in to honour them |
+| `v_color` | The sprite's tint and alpha, or a mesh corner's colour; multiply it in to honour them |
 | `pc.params` | The `Shade`'s 28 floats, in order: `params[0].x` is the first |
 
 Textures hold premultiplied colour and the output must be premultiplied

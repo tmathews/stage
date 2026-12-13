@@ -100,12 +100,12 @@ pub mod vg;
 pub mod window;
 
 pub use app::{
-    Align, BlendMode, Config, Draw, Engine, Filter, Group, Label, Material, Pointer, Ruby, Shade,
-    Sprite, Stage, Status, View2d, MATERIAL_PARAMS,
+    Align, BlendMode, Config, Draw, Engine, Filter, Group, Label, Material, Mesh2d, MeshVertex,
+    Pointer, Ruby, Shade, Sprite, Stage, Status, View2d, MATERIAL_PARAMS,
 };
 pub use audio::{Audio, Bus, Mixer, Play, SoundHandle};
 pub use clock::{Clock, FixedStep, GameClock};
-pub use images::{Bitmap, Image, Images};
+pub use images::{Alpha, Bitmap, Image, Images};
 pub use input::{Axis, Button, InputMap, Key, Source, Stick};
 pub use vfs::Vfs;
 

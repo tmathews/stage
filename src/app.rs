@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::audio::{Audio, Bus, Play, SoundHandle};
 use crate::clock::{self, GameClock};
-use crate::images::{Image, Images};
+use crate::images::{Alpha, Image, Images};
 use crate::input::{DeviceState, InputMap, Key, MouseButton, PadChoice, Player, State};
 use crate::model::Model;
 use crate::scene::{Instance, ModelId, Scene3d};
@@ -106,6 +106,13 @@ pub trait Engine<A> {
     /// Queue an image to load in the background; it draws as nothing until
     /// ready. For a level's art behind a loading screen.
     fn preload(&mut self, name: &str) -> Image;
+    /// [`image`](Self::image) for a file whose colour is stored as `alpha`:
+    /// [`Alpha::Premultiplied`] for art exported premultiplied, such as a
+    /// Spine atlas page with `pma: true`.
+    fn image_as(&mut self, name: &str, alpha: Alpha) -> Result<Image, String>;
+    /// [`preload`](Self::preload) for a file whose colour is stored as
+    /// `alpha`.
+    fn preload_as(&mut self, name: &str, alpha: Alpha) -> Image;
     /// Images ready, and asked for.
     fn loading(&self) -> (usize, usize);
     /// An image's width and height in pixels, once loaded.
@@ -335,6 +342,14 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
 
     fn preload(&mut self, name: &str) -> Image {
         self.images.preload(name)
+    }
+
+    fn image_as(&mut self, name: &str, alpha: Alpha) -> Result<Image, String> {
+        self.images.load_as(name, alpha)
+    }
+
+    fn preload_as(&mut self, name: &str, alpha: Alpha) -> Image {
+        self.images.preload_as(name, alpha)
     }
 
     fn loading(&self) -> (usize, usize) {
@@ -573,6 +588,28 @@ impl Shade {
     }
 }
 
+/// Triangles cut from an image, for art that bends rather than turns:
+/// skeletal animation (such as Spine), deformed images and trails. Each
+/// three indices make a triangle; one naming a missing vertex is skipped.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mesh2d {
+    pub image: Image,
+    pub vertices: Vec<MeshVertex>,
+    pub indices: Vec<u32>,
+    pub blend: BlendMode,
+    pub shade: Option<Shade>,
+}
+
+/// A mesh corner. `uv` runs 0 to 1 across the whole image. `color`
+/// multiplies the image's colour as straight RGBA, 0 to 1: white at full
+/// alpha draws it as it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshVertex {
+    pub pos: [f32; 2],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+}
+
 /// An image drawn with every option: turned, scaled, tinted, blended and
 /// shaded. [`Sprite::new`] gives the plain defaults.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -772,6 +809,7 @@ pub enum Draw {
         color: u32,
     },
     Sprite(Sprite),
+    Mesh(Mesh2d),
     /// A filled rectangle with rounded corners, anti-aliased.
     Rect {
         x: f32,

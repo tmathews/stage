@@ -718,6 +718,33 @@ impl DrawList {
         );
     }
 
+    /// One triangle of an image (logical px), each corner with its own UV
+    /// and tint: a mesh drawn a triangle at a time, shaded as
+    /// [`image_quad`](Self::image_quad).
+    pub fn image_tri(
+        &mut self,
+        corners: [Point; 3],
+        slot: TexSlot,
+        uv: [[f32; 2]; 3],
+        tints: [Rgba; 3],
+    ) {
+        self.require_tex(slot);
+        let s = self.scale;
+        let mask = self.mask;
+        let v = |i: usize, color: [u8; 4]| Vertex {
+            pos: [corners[i].x * s, corners[i].y * s],
+            uv: uv[i],
+            color,
+            mode: MODE_ICON,
+            extra: [0.0; 4],
+            mask,
+        };
+        let shaded = tints.map(|c| self.shade(c));
+        self.verts
+            .extend_from_slice(&[v(0, shaded[0]), v(1, shaded[1]), v(2, shaded[2])]);
+        self.ranges.last_mut().unwrap().count += 3;
+    }
+
     /// Where the list is now, for [`rotate_since`](Self::rotate_since).
     pub fn mark(&self) -> usize {
         self.verts.len()
