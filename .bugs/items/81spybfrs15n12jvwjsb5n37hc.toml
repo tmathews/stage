@@ -1,12 +1,11 @@
 id = "81spybfrs15n12jvwjsb5n37hc"
 kind = "todo"
-title = "Optional modules: UI, netplay"
+title = "Optional modules: desktop, netplay, assets, motion"
 description = """
 Opt-in pieces behind Cargo features or sibling crates, once the core is in.
 
 | Module | Holds |
 | --- | --- |
-| UI behaviour | Hit testing, focus navigation, scroll physics, text field |
 | Desktop | Drag and drop, drawing tablets |
 | Simulation | Deterministic fixed step, synctest, rollback session |
 | Network | Reliable UDP streams, encrypted link, LAN discovery, net sim |
@@ -16,7 +15,7 @@ author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 severity = 4
 state = "open"
 created_at = "2026-12-13T02:14:38.666155150Z"
-updated_at = "2026-12-13T22:05:16.791891583Z"
+updated_at = "2026-12-13T22:06:32.743009427Z"
 
 [[notes]]
 timestamp = "2026-12-13T18:48:23.082885880Z"
@@ -27,3 +26,8 @@ body = "The UI behaviour row moves to #6my1, an editor toolkit crate."
 timestamp = "2026-12-13T22:05:16.791890732Z"
 author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 body = "The clipboard is done: Engine::copy and Engine::paste, built into Stage rather than an opt-in module."
+
+[[notes]]
+timestamp = "2026-12-13T22:06:32.743008475Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = "The UI behaviour row is done as Backstage, the editor toolkit crate (#6my1)."
