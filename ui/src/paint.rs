@@ -213,8 +213,18 @@ impl<'a, A> Painter<'a, A> {
         self.draws.extend(after);
     }
 
-    /// Hand the frame's draws to Stage, the overlay last.
+    /// Cut what's drawn beneath the overlay to `r`, or stop cutting.
+    pub fn set_clip(&mut self, r: Option<Rect>) {
+        let clip = r.map(|r| {
+            let r = self.snap_rect(r);
+            [r.x, r.y, r.w.max(0.0), r.h.max(0.0)]
+        });
+        self.draws.push(Draw::Clip(clip));
+    }
+
+    /// Hand the frame's draws to Stage, the overlay last and uncut.
     pub fn finish(mut self) {
+        self.draws.push(Draw::Clip(None));
         for d in self.draws.drain(..).chain(self.overlay.drain(..)) {
             self.engine.draw(d);
         }

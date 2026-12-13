@@ -563,3 +563,79 @@ pub fn picker<A>(p: &mut Painter<A>, r: Rect, hsv: [f32; 3]) {
         Corners::ALL,
     );
 }
+
+/// A floor grid in `r`: lines every `unit` from `origin`, fainter between
+/// every fifth, and the two axes through `origin` tinted, X red and Y
+/// green, as editors mark them.
+pub fn grid<A>(p: &mut Painter<A>, r: Rect, origin: (f32, f32), unit: f32) {
+    let base = p.theme.region;
+    let (minor, major) = (base.shade(6), base.shade(14));
+    let (x_axis, y_axis) = (Color::rgb(0x8A3B3B), Color::rgb(0x4F7A35));
+    let hair = p.hairline();
+    if unit * p.hairline().recip() < 4.0 {
+        return;
+    }
+    let first = ((r.x - origin.0) / unit).ceil() as i64;
+    let last = ((r.right() - origin.0) / unit).floor() as i64;
+    for i in first..=last {
+        let x = p.snap(origin.0 + i as f32 * unit);
+        let c = match i {
+            0 => y_axis,
+            i if i % 5 == 0 => major,
+            _ => minor,
+        };
+        p.fill(Rect::new(x, r.y, hair, r.h), c, 0.0, Corners::NONE);
+    }
+    let first = ((r.y - origin.1) / unit).ceil() as i64;
+    let last = ((r.bottom() - origin.1) / unit).floor() as i64;
+    for j in first..=last {
+        let y = p.snap(origin.1 + j as f32 * unit);
+        let c = match j {
+            0 => x_axis,
+            j if j % 5 == 0 => major,
+            _ => minor,
+        };
+        p.fill(Rect::new(r.x, y, r.w, hair), c, 0.0, Corners::NONE);
+    }
+}
+
+/// A scrollbar's thumb in `track`, for `view` of `content` scrolled by
+/// `offset`: thin, widening while hovered or held.
+pub fn scrollbar<A>(
+    p: &mut Painter<A>,
+    track: Rect,
+    view: f32,
+    content: f32,
+    offset: f32,
+    s: State,
+) {
+    let thumb = scroll_thumb(track, view, content, offset);
+    let w = if s.hover || s.active {
+        track.w
+    } else {
+        track.w * 0.5
+    };
+    let r = Rect::new(track.right() - w, thumb.y, w, thumb.h);
+    let c = p.theme.text_dim.with_alpha(if s.active {
+        0.7
+    } else if s.hover {
+        0.55
+    } else {
+        0.35
+    });
+    p.fill(r, c, w * 0.5, Corners::ALL);
+}
+
+/// Where a scrollbar's thumb sits in `track`.
+pub fn scroll_thumb(track: Rect, view: f32, content: f32, offset: f32) -> Rect {
+    let content = content.max(view).max(1.0);
+    let h = (track.h * view / content).max(track.w * 3.0).min(track.h);
+    let travel = (track.h - h).max(0.0);
+    let span = (content - view).max(1.0);
+    Rect::new(
+        track.x,
+        track.y + travel * (offset / span).clamp(0.0, 1.0),
+        track.w,
+        h,
+    )
+}

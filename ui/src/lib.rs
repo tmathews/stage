@@ -15,6 +15,7 @@
 //! | [`paint`] | Boxes, text and marks, snapped to screen pixels |
 //! | [`widgets`] | How each widget looks in each state |
 //! | [`icons`] | The toolkit's own icons |
+//! | [`areas`] | The window tiled into areas with draggable borders |
 //! | [`Ui`], [`Frame`] | Widgets laid out and responding, frame by frame |
 //!
 //! ```no_run
@@ -32,6 +33,7 @@
 //! # }
 //! ```
 
+pub mod areas;
 mod color;
 pub mod icons;
 pub mod paint;
@@ -39,6 +41,7 @@ pub mod theme;
 mod ui;
 pub mod widgets;
 
+pub use areas::{Areas, Split};
 pub use color::Color;
 pub use icons::Icons;
 pub use paint::{joined_column, joined_row, Painter, Rect};

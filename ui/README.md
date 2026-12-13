@@ -8,8 +8,9 @@ own dependency next to Stage.
 cargo run -p stage-ui --example editor
 ```
 
-That opens an editor whose panels move, turn, size and colour a box in a
-viewport. The `-` and `=` keys change the UI scale.
+That opens an editor tiled into a viewport, a log, and properties that
+move, turn, size and colour a box in the viewport. Dragging the gaps
+between areas resizes them, and the `-` and `=` keys change the UI scale.
 
 | Example | Shows |
 | --- | --- |
@@ -47,6 +48,29 @@ game's own values in place.
 | Colour | A swatch; a click opens a picker of shades, hues and a hex field |
 | Tabs | Icons down an area's side, choosing what the area shows |
 | Icon toggle | An icon that's on or off, such as whether a thing shows |
+
+## Areas
+
+An editor tiles the window into areas rather than floating windows that
+hide each other. The game keeps a tree of splits, each dividing its box
+side by side or one above the other, and the user drags the gaps between
+areas to move the splits. Keeping the tree in the game lets the layout be
+saved with its settings.
+
+```rust
+let mut f = ui.frame(&mut stage);
+let boxes = f.areas(&mut areas, screen);
+let body = f.area("Properties", boxes[1]);
+f.begin_scroll("properties", body);
+// Panels and widgets, as above.
+f.end_scroll();
+f.finish();
+```
+
+That tiles the screen, draws an area with its header, and scrolls its
+panels by the wheel or a scrollbar once they're taller than the area.
+Widgets scrolled out of view don't respond, and menus and pickers open
+over every area.
 
 While a field is being typed into, `Ui::typing` is true, so a game can
 leave the keyboard to it. `Frame::wants_input` says the same of the

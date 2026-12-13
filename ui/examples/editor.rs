@@ -1,6 +1,6 @@
-//! An editor's properties beside a viewport that shows them: a box moved,
-//! turned, sized and coloured by the panels. Every widget responds; - and
-//! = change the UI scale.
+//! An editor tiled into areas: a viewport showing a box, a log of what
+//! changed beneath it, and the box's properties beside them. Drag the gaps
+//! between areas to resize them; - and = change the UI scale.
 //!
 //! ```sh
 //! cargo run -p stage-ui --example editor
@@ -12,6 +12,7 @@ use std::process::ExitCode;
 use stage::input::{InputMap, Key};
 use stage::{Config, Draw, Engine, Filter, Fit, Stage, Vfs, Window};
 use stage_ui::{widgets, Color, Frame, Num, Rect, Theme, Ui};
+use stage_ui::{Areas, Split};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Action {}
@@ -59,10 +60,11 @@ struct Thing {
     simulate: bool,
     background: Color,
     resets: u32,
+    icons: stage_ui::Icons,
 }
 
-impl Default for Thing {
-    fn default() -> Thing {
+impl Thing {
+    fn new(icons: stage_ui::Icons) -> Thing {
         Thing {
             location: [0.0, 0.0, 0.0],
             rotation: [0.0, 0.0, 20.0],
@@ -81,47 +83,62 @@ impl Default for Thing {
             simulate: false,
             background: Color::rgb(0x28282A),
             resets: 0,
+            icons,
         }
     }
 }
 
-/// The properties area: tabs down its side, and the chosen tab's panels.
-fn properties(
-    ui: &mut Ui,
-    stage: &mut Stage<Action>,
-    body: Rect,
-    t: &mut Thing,
-    tab: &mut usize,
-) -> bool {
-    let theme = ui.theme;
-    let icons = ui.icons;
-    let m = theme.metrics;
-    let mut f = ui.frame(stage);
-    let p = f.painter();
-    let (header, rest) = widgets::area(p, body);
-    let title = Rect::new(header.x + m.pad, header.y, header.w, header.h);
+/// The properties area: tabs down its side, and the chosen tab's panels
+/// scrolling beside them.
+fn properties(f: &mut Frame<Action>, r: Rect, t: &mut Thing, tab: &mut usize, log: &mut Log) {
+    let m = f.painter().theme.metrics;
+    let icons = t.icons;
     let names = ["Object", "Material", "Physics", "Scene"];
-    p.text(title, names[*tab], theme.text, stage::Align::Left);
-
+    let body = f.area(names[*tab], r);
     let pad = m.gap * 2.0;
-    let strip = Rect::new(rest.x + 4.0, rest.y + pad, m.row + 6.0, rest.h);
+    let strip = Rect::new(body.x + 4.0, body.y + pad, m.row + 6.0, body.h - pad);
     let tab_icons = [icons.object, icons.material, icons.physics, icons.scene];
-    f.tabs(strip, tab, &tab_icons);
-    let x = strip.right() + m.gap;
-    f.begin_region(Rect::new(x, rest.y + pad, rest.right() - x - pad, rest.h));
-    match *tab {
-        0 => object(&mut f, t, &icons),
-        1 => material(&mut f, t),
-        2 => physics(&mut f, t),
-        _ => scene(&mut f, t),
+    if f.tabs(strip, tab, &tab_icons) {
+        log.note(format!("Showing {}", names[*tab].to_lowercase()));
     }
-    f.end_region();
-    let wants = f.wants_input();
-    f.finish();
-    wants
+    let x = strip.right();
+    f.begin_scroll(names[*tab], Rect::new(x, body.y, body.right() - x, body.h));
+    match *tab {
+        0 => object(f, t, log),
+        1 => material(f, t, log),
+        2 => physics(f, t),
+        _ => scene(f, t),
+    }
+    f.end_scroll();
 }
 
-fn object(f: &mut Frame<Action>, t: &mut Thing, icons: &stage_ui::Icons) {
+/// What's changed, newest last.
+#[derive(Default)]
+struct Log(Vec<String>);
+
+impl Log {
+    /// Add a line, unless it repeats the last, as a drag would every frame.
+    fn note(&mut self, line: String) {
+        if self.0.last() != Some(&line) {
+            self.0.push(line);
+        }
+    }
+}
+
+fn log_area(f: &mut Frame<Action>, r: Rect, log: &Log) {
+    let body = f.area("Log", r);
+    f.begin_scroll("log", body);
+    if log.0.is_empty() {
+        f.label("Nothing has changed yet.");
+    }
+    for (i, line) in log.0.iter().enumerate() {
+        f.label(&format!("{:>3}  {line}", i + 1));
+    }
+    f.end_scroll();
+}
+
+fn object(f: &mut Frame<Action>, t: &mut Thing, log: &mut Log) {
+    let icons = t.icons;
     if f.begin_panel("Transform") {
         let metres = Num {
             unit: " m",
@@ -139,9 +156,14 @@ fn object(f: &mut Frame<Action>, t: &mut Thing, icons: &stage_ui::Icons) {
             min: 0.05,
             ..Num::default()
         };
-        f.vector("Location", &mut t.location, metres);
+        if f.vector("Location", &mut t.location, metres) {
+            let [x, y, _] = t.location;
+            log.note(format!("Moved to {x:.2}, {y:.2}"));
+        }
         f.space();
-        f.vector("Rotation", &mut t.rotation, degrees);
+        if f.vector("Rotation", &mut t.rotation, degrees) {
+            log.note(format!("Turned to {:.1}°", t.rotation[2]));
+        }
         f.space();
         f.vector("Scale", &mut t.scale, scale);
         f.space();
@@ -151,7 +173,9 @@ fn object(f: &mut Frame<Action>, t: &mut Thing, icons: &stage_ui::Icons) {
     }
     if f.begin_panel("Visibility") {
         f.row("Shown, locked", 2);
-        f.icon_toggle("shown", icons.eye, &mut t.visible);
+        if f.icon_toggle("shown", icons.eye, &mut t.visible) {
+            log.note(if t.visible { "Shown" } else { "Hidden" }.to_string());
+        }
         f.icon_toggle("locked", icons.lock, &mut t.locked);
         f.checkbox("Casts a shadow", &mut t.shadow);
         f.space();
@@ -160,13 +184,18 @@ fn object(f: &mut Frame<Action>, t: &mut Thing, icons: &stage_ui::Icons) {
     }
 }
 
-fn material(f: &mut Frame<Action>, t: &mut Thing) {
+fn material(f: &mut Frame<Action>, t: &mut Thing, log: &mut Log) {
     if f.begin_panel("Surface") {
         if f.menu("Preset", &mut t.surface, &SURFACES) {
             t.base = Color::rgb(COLOURS[t.surface]);
+            log.note(format!("Preset {}", SURFACES[t.surface]));
         }
-        f.color("Base colour", &mut t.base);
-        f.text("Name", &mut t.name);
+        if f.color("Base colour", &mut t.base) {
+            log.note(format!("Coloured {}", t.base.to_hex()));
+        }
+        if f.text("Name", &mut t.name) {
+            log.note(format!("Named {}", t.name));
+        }
         f.space();
         f.slider("Roughness", &mut t.roughness, 0.0, 1.0);
         f.slider("Opacity", &mut t.opacity, 0.0, 1.0);
@@ -174,8 +203,9 @@ fn material(f: &mut Frame<Action>, t: &mut Thing) {
         if f.button("Reset") {
             *t = Thing {
                 resets: t.resets + 1,
-                ..Thing::default()
+                ..Thing::new(t.icons)
             };
+            log.note("Reset".to_string());
         }
         if f.button("Next preset") {
             t.surface = (t.surface + 1) % SURFACES.len();
@@ -211,22 +241,31 @@ fn scene(f: &mut Frame<Action>, t: &mut Thing) {
     }
 }
 
-fn viewport(stage: &mut Stage<Action>, theme: &Theme, r: Rect, t: &Thing) {
-    let m = theme.metrics;
-    stage.draw(Draw::RoundRect(stage::RoundRect {
-        radius: m.panel_radius,
-        ..stage::RoundRect::new(r.x, r.y, r.w, r.h, t.background.hex())
-    }));
-    if !t.visible {
-        return;
-    }
-    // The box, seen from above: X right, Y up the screen.
-    let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+/// The viewport: a floor grid, and the box seen from above on it, X
+/// right and Y up the screen.
+fn viewport(f: &mut Frame<Action>, r: Rect, t: &Thing) {
+    let body = f.area("Viewport", r);
+    f.begin_clip(body);
+    let p = f.painter();
+    p.fill(body, t.background, 0.0, stage::Corners::NONE);
     let unit = 60.0;
-    let x = cx + t.location[0] * unit;
-    let y = cy - t.location[1] * unit;
+    let (cx, cy) = (body.x + body.w * 0.5, body.y + body.h * 0.5);
+    widgets::grid(p, body, (cx, cy), unit);
+    if t.visible {
+        draw_box(
+            p,
+            t,
+            cx + t.location[0] * unit,
+            cy - t.location[1] * unit,
+            unit,
+        );
+    }
+    f.end_clip();
+}
+
+fn draw_box(p: &mut stage_ui::Painter<Action>, t: &Thing, x: f32, y: f32, unit: f32) {
     let (w, h) = (unit * t.scale[0], unit * t.scale[1]);
-    let (s, c) = t.rotation[2].to_radians().sin_cos();
+    let (s, c) = (-t.rotation[2]).to_radians().sin_cos();
     let corner = |dx: f32, dy: f32| [x + dx * c - dy * s, y + dx * s + dy * c];
     let pts = [
         corner(-w / 2.0, -h / 2.0),
@@ -236,30 +275,21 @@ fn viewport(stage: &mut Stage<Action>, theme: &Theme, r: Rect, t: &Thing) {
     ];
     let [_, cr, cg, cb] = t.base.hex().to_be_bytes();
     let shine = 1.0 - t.roughness * 0.5;
-    let rgba = [
-        cr as f32 / 255.0 * shine,
-        cg as f32 / 255.0 * shine,
-        cb as f32 / 255.0 * shine,
-        t.opacity,
-    ];
-    let premul = [
-        rgba[0] * rgba[3],
-        rgba[1] * rgba[3],
-        rgba[2] * rgba[3],
-        rgba[3],
-    ];
+    let a = t.opacity;
+    let channel = |v: u8| v as f32 / 255.0 * shine * a;
+    let premul = [channel(cr), channel(cg), channel(cb), a];
     if t.shadow {
-        stage.draw(Draw::Shadow {
+        p.draw(Draw::Shadow {
             x: x - w / 2.0,
             y: y - h / 2.0 + 8.0,
             w,
             h,
             blur: 18.0,
             color: 0,
-            alpha: 0.6 * t.opacity,
+            alpha: 0.6 * a,
         });
     }
-    stage.draw(Draw::Mesh(stage::Mesh2d {
+    p.draw(Draw::Mesh(stage::Mesh2d {
         image: None,
         vertices: pts
             .iter()
@@ -275,7 +305,7 @@ fn viewport(stage: &mut Stage<Action>, theme: &Theme, r: Rect, t: &Thing) {
     }));
     let mut label = stage::Label::new(&t.name, x, y + h * 0.5 + 10.0, 14.0, 0xE2E2E4);
     label.align = stage::Align::Center;
-    stage.draw(Draw::Label(label));
+    p.draw(Draw::Label(label));
 }
 
 fn main() -> ExitCode {
@@ -303,8 +333,16 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut thing = Thing::default();
+    let mut thing = Thing::new(ui.icons);
     let mut tab = 0;
+    let mut log = Log::default();
+    // The viewport over the log, beside the properties.
+    let mut areas = Areas::split(
+        Split::Across,
+        0.72,
+        Areas::split(Split::Down, 0.75, Areas::area(), Areas::area()),
+        Areas::area(),
+    );
     while window.poll(&mut stage) {
         if !ui.typing() {
             let step = match stage.presses() {
@@ -321,10 +359,12 @@ fn main() -> ExitCode {
         let (w, h) = stage.size();
         let gap = ui.theme.metrics.area_gap;
         let screen = Rect::new(gap, gap, w - 2.0 * gap, h - 2.0 * gap);
-        let (props, rest) = screen.cut_right(340.0_f32.min(w * 0.5));
-        let view = Rect::new(rest.x, rest.y, rest.w - gap, rest.h);
-        viewport(&mut stage, &ui.theme, view, &thing);
-        properties(&mut ui, &mut stage, props, &mut thing, &mut tab);
+        let mut f = ui.frame(&mut stage);
+        let boxes = f.areas(&mut areas, screen);
+        viewport(&mut f, boxes[0], &thing);
+        log_area(&mut f, boxes[1], &log);
+        properties(&mut f, boxes[2], &mut thing, &mut tab, &mut log);
+        f.finish();
         stage.end_tick();
         if let Err(e) = window.present(&stage) {
             eprintln!("{e}");

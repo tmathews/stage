@@ -6,7 +6,7 @@
 //! open menu, folded panels) is kept in [`Ui`] by each widget's [`Id`].
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 
 use stage::input::{Key, MouseButton};
@@ -98,6 +98,8 @@ struct Input {
     /// Presses and repeats, in order.
     keys: Vec<Key>,
     shift: bool,
+    /// Wheel notches scrolled down.
+    scroll: f32,
     ctrl: bool,
 }
 
@@ -114,6 +116,7 @@ impl Input {
             text: d.text.chars().filter(|c| !c.is_control()).collect(),
             keys: d.repeats.clone(),
             shift: d.key_down(Key::LeftShift) || d.key_down(Key::RightShift),
+            scroll: m.scroll.1,
             ctrl: d.key_down(Key::LeftCtrl) || d.key_down(Key::RightCtrl),
         }
     }
@@ -127,8 +130,25 @@ impl Input {
 #[derive(Clone, Copy, Default)]
 struct Drag {
     x: f32,
+    y: f32,
     value: f32,
     moved: bool,
+}
+
+/// How far a scrolling box is scrolled, and how tall its content was when
+/// last laid out.
+#[derive(Clone, Copy, Default)]
+struct Scroll {
+    offset: f32,
+    content: f32,
+}
+
+/// A scrolling box being filled.
+struct ScrollFrame {
+    id: Id,
+    r: Rect,
+    /// Where its content starts, scrolled.
+    top: f32,
 }
 
 /// Text being typed into a field.
@@ -175,6 +195,7 @@ pub struct Ui {
     menu: Option<Menu>,
     menu_seen: bool,
     folded: HashSet<Id>,
+    scrolls: HashMap<Id, Scroll>,
 }
 
 impl Ui {
@@ -192,6 +213,7 @@ impl Ui {
             menu: None,
             menu_seen: false,
             folded: HashSet::new(),
+            scrolls: HashMap::new(),
         })
     }
 
@@ -213,6 +235,8 @@ impl Ui {
             panels: Vec::new(),
             over: false,
             in_popup: false,
+            clips: Vec::new(),
+            scrolling: Vec::new(),
         }
     }
 
@@ -264,6 +288,9 @@ pub struct Frame<'a, A> {
     /// Whether widgets are being drawn inside the open popup, where it
     /// doesn't cover them.
     in_popup: bool,
+    /// Boxes drawing is cut to, innermost last.
+    clips: Vec<Rect>,
+    scrolling: Vec<ScrollFrame>,
 }
 
 impl<'a, A> Frame<'a, A> {
@@ -398,8 +425,19 @@ impl<'a, A> Frame<'a, A> {
                 .is_some_and(|m| m.list.contains(self.input.x, self.input.y))
     }
 
+    /// Whether the pointer is within the current clip, so a widget it's
+    /// over can be seen.
+    fn pointer_shown(&self) -> bool {
+        self.in_popup
+            || self
+                .clips
+                .last()
+                .is_none_or(|c| c.contains(self.input.x, self.input.y))
+    }
+
     fn interact(&mut self, id: Id, r: Rect) -> Response {
-        let inside = r.contains(self.input.x, self.input.y) && !self.covered();
+        let inside =
+            r.contains(self.input.x, self.input.y) && !self.covered() && self.pointer_shown();
         if self.ui.active == Some(id) {
             self.ui.active_seen = true;
         }
@@ -561,6 +599,7 @@ impl<'a, A> Frame<'a, A> {
         if resp.pressed {
             self.ui.drag = Drag {
                 x: self.input.x,
+                y: self.input.y,
                 value: *v,
                 moved: false,
             };
@@ -824,6 +863,184 @@ impl<'a, A> Frame<'a, A> {
             self.ui.menu = None;
         }
         changed
+    }
+
+    // Areas, clips and scrolling.
+
+    /// Tile `r` into `areas`, letting the user drag the borders between
+    /// them, and return each area's box in order. Draws only the borders
+    /// being hovered or dragged; [`Frame::area`] draws an area itself.
+    pub fn areas(&mut self, areas: &mut crate::Areas, r: Rect) -> Vec<Rect> {
+        let mut out = Vec::with_capacity(areas.count());
+        self.split_node(areas, r, 1, &mut out);
+        out
+    }
+
+    fn split_node(&mut self, node: &mut crate::Areas, r: Rect, path: u64, out: &mut Vec<Rect>) {
+        let crate::Areas::Split {
+            split,
+            ratio,
+            first,
+            second,
+        } = node
+        else {
+            out.push(r);
+            return;
+        };
+        let m = self.p.theme.metrics;
+        let gap = m.area_gap;
+        let (_, border, _) = crate::areas::divide(*split, *ratio, r, gap);
+        // A border is thin, so it's grabbed a few pixels either side.
+        let grab = 3.0;
+        let across = *split == crate::Split::Across;
+        let zone = if across {
+            Rect::new(border.x - grab, border.y, border.w + grab * 2.0, border.h)
+        } else {
+            Rect::new(border.x, border.y - grab, border.w, border.h + grab * 2.0)
+        };
+        let resp = self.interact(Id::ROOT.child(("split", path)), zone);
+        if resp.held {
+            let least = m.area_header * 2.0;
+            let (at, start, span) = if across {
+                (self.input.x, r.x, r.w - gap)
+            } else {
+                (self.input.y, r.y, r.h - gap)
+            };
+            let lo = (least / span).min(0.5);
+            *ratio = ((at - gap * 0.5 - start) / span).clamp(lo, 1.0 - lo);
+        }
+        let (a, border, b) = crate::areas::divide(*split, *ratio, r, gap);
+        if resp.hover || resp.held {
+            let lit = self
+                .p
+                .theme
+                .accent
+                .with_alpha(if resp.held { 0.9 } else { 0.5 });
+            self.p.fill(border, lit, 0.0, Corners::NONE);
+        }
+        self.split_node(first, a, path * 2, out);
+        self.split_node(second, b, path * 2 + 1, out);
+    }
+
+    /// Draw an area in `r`: its region, and a header bar along its top
+    /// showing `title`. Returns the box below the header.
+    pub fn area(&mut self, title: &str, r: Rect) -> Rect {
+        let (header, body) = widgets::area(&mut self.p, r);
+        let m = self.p.theme.metrics;
+        let t = Rect::new(header.x + m.pad, header.y, header.w - m.pad, header.h);
+        let color = self.p.theme.text;
+        self.p.text(t, title, color, Align::Left);
+        if header.contains(self.input.x, self.input.y) {
+            self.over = true;
+        }
+        body
+    }
+
+    /// Cut what's drawn, and where the pointer reaches widgets, to `r`
+    /// within the current cut, until [`Frame::end_clip`].
+    pub fn begin_clip(&mut self, r: Rect) {
+        let r = match self.clips.last() {
+            Some(c) => {
+                let x = r.x.max(c.x);
+                let y = r.y.max(c.y);
+                Rect::new(
+                    x,
+                    y,
+                    (r.right().min(c.right()) - x).max(0.0),
+                    (r.bottom().min(c.bottom()) - y).max(0.0),
+                )
+            }
+            None => r,
+        };
+        self.clips.push(r);
+        self.p.set_clip(Some(r));
+    }
+
+    pub fn end_clip(&mut self) {
+        self.clips.pop();
+        let top = self.clips.last().copied();
+        self.p.set_clip(top);
+    }
+
+    /// Lay widgets out down `r`, scrolled by the wheel or a scrollbar when
+    /// they're taller than it, until [`Frame::end_scroll`]. `name` keeps
+    /// its scroll from frame to frame.
+    pub fn begin_scroll(&mut self, name: &str, r: Rect) {
+        let id = self.id_of(("scroll", name));
+        let m = self.p.theme.metrics;
+        let mut st = self.ui.scrolls.get(&id).copied().unwrap_or_default();
+        let over =
+            r.contains(self.input.x, self.input.y) && !self.covered() && self.pointer_shown();
+        if over {
+            self.over = true;
+            if self.ui.active.is_none() {
+                st.offset += self.input.scroll * m.row * 2.0;
+            }
+        }
+        st.offset = st.offset.clamp(0.0, (st.content - r.h).max(0.0));
+        self.ui.scrolls.insert(id, st);
+        self.begin_clip(r);
+        let pad = m.gap * 2.0;
+        let bar = m.gap * 2.0;
+        let inner = Rect::new(r.x + pad, r.y + pad - st.offset, r.w - pad * 2.0 - bar, 0.0);
+        self.regions.push(Region {
+            r: inner,
+            y: inner.y,
+        });
+        self.scrolling.push(ScrollFrame {
+            id,
+            r,
+            top: inner.y,
+        });
+    }
+
+    /// Close the box [`Frame::begin_scroll`] opened, noting how tall its
+    /// content was and drawing its scrollbar.
+    pub fn end_scroll(&mut self) {
+        let Some(sf) = self.scrolling.pop() else {
+            return;
+        };
+        let m = self.p.theme.metrics;
+        let bottom = self.regions.pop().map_or(sf.top, |reg| reg.y);
+        let content = bottom - sf.top + m.gap * 2.0;
+        self.end_clip();
+        let mut st = self.ui.scrolls.get(&sf.id).copied().unwrap_or_default();
+        st.content = content;
+        let r = sf.r;
+        if content > r.h + 0.5 {
+            let bar = m.gap * 2.0;
+            let track = Rect::new(r.right() - bar - 2.0, r.y + 2.0, bar, r.h - 4.0);
+            let thumb = widgets::scroll_thumb(track, r.h, content, st.offset);
+            let resp = self.interact(sf.id.child("bar"), track);
+            if resp.pressed {
+                // A press off the thumb jumps there first, then drags.
+                if !thumb.contains(self.input.x, self.input.y) {
+                    let at =
+                        (self.input.y - track.y - thumb.h * 0.5) / (track.h - thumb.h).max(1.0);
+                    st.offset = at.clamp(0.0, 1.0) * (content - r.h);
+                }
+                self.ui.drag = Drag {
+                    x: self.input.x,
+                    y: self.input.y,
+                    value: st.offset,
+                    moved: true,
+                };
+            }
+            if resp.held && !resp.released {
+                let per = (content - r.h) / (track.h - thumb.h).max(1.0);
+                st.offset = self.ui.drag.value + (self.input.y - self.ui.drag.y) * per;
+            }
+            st.offset = st.offset.clamp(0.0, (content - r.h).max(0.0));
+            let s = State {
+                hover: resp.hover,
+                active: resp.held,
+                disabled: false,
+            };
+            widgets::scrollbar(&mut self.p, track, r.h, content, st.offset, s);
+        } else {
+            st.offset = 0.0;
+        }
+        self.ui.scrolls.insert(sf.id, st);
     }
 
     /// Where a popup `w` by `h` opens from `field`: below it, or above
@@ -1285,6 +1502,106 @@ mod tests {
             f.tabs(strip, &mut tab, &[icons.object, icons.material]);
         });
         assert_eq!(tab, 1);
+    }
+
+    #[test]
+    fn dragging_a_border_moves_its_split() {
+        let (mut stage, mut ui) = setup();
+        let mut areas = crate::Areas::split(
+            crate::Split::Across,
+            0.5,
+            crate::Areas::area(),
+            crate::Areas::area(),
+        );
+        let screen = Rect::new(0.0, 0.0, 402.0, 300.0);
+        let mut boxes = Vec::new();
+        let mut run =
+            |stage: &mut Stage<u8>, ui: &mut Ui, ev: &[InputEvent], a: &mut crate::Areas| {
+                for e in ev {
+                    stage.devices.apply(e);
+                }
+                let mut f = ui.frame(stage);
+                boxes = f.areas(a, screen);
+                f.finish();
+                stage.end_tick();
+                stage.clear_draws();
+                boxes.clone()
+            };
+        let b = run(&mut stage, &mut ui, &[], &mut areas);
+        assert_eq!(b[0].w, 200.0);
+        let gap = ui.theme.metrics.area_gap;
+        run(
+            &mut stage,
+            &mut ui,
+            &[to(201.0, 100.0), button(true)],
+            &mut areas,
+        );
+        let b = run(&mut stage, &mut ui, &[to(101.0, 100.0)], &mut areas);
+        // The border's gap centres on the pointer.
+        assert!(
+            (b[0].x + b[0].w + gap * 0.5 - 101.0).abs() < 1.0,
+            "{:?}",
+            b[0]
+        );
+        // No further than leaves the other area room for two headers.
+        let b = run(&mut stage, &mut ui, &[to(399.0, 100.0)], &mut areas);
+        let least = ui.theme.metrics.area_header * 2.0;
+        assert!(b[1].w >= least - 1.0, "{:?}", b[1]);
+    }
+
+    #[test]
+    fn a_scroll_stops_at_its_ends_and_hides_what_it_scrolls_past() {
+        let (mut stage, mut ui) = setup();
+        let view = Rect::new(0.0, 0.0, 300.0, 100.0);
+        let mut hits = 0;
+        let run = |stage: &mut Stage<u8>, ui: &mut Ui, ev: &[InputEvent], hits: &mut i32| {
+            for e in ev {
+                stage.devices.apply(e);
+            }
+            let mut f = ui.frame(stage);
+            f.begin_scroll("list", view);
+            for i in 0..20 {
+                if f.button(&format!("Row {i}")) {
+                    *hits += 1;
+                }
+            }
+            f.end_scroll();
+            f.finish();
+            stage.end_tick();
+            stage.clear_draws();
+        };
+        let scroll = |dy: f32| InputEvent::Scroll { dx: 0.0, dy };
+        run(&mut stage, &mut ui, &[], &mut hits);
+        run(
+            &mut stage,
+            &mut ui,
+            &[to(100.0, 50.0), scroll(-5.0)],
+            &mut hits,
+        );
+        let st = *ui.scrolls.values().next().unwrap();
+        assert_eq!(st.offset, 0.0, "not above the top");
+        run(&mut stage, &mut ui, &[scroll(1000.0)], &mut hits);
+        let st = *ui.scrolls.values().next().unwrap();
+        assert!(
+            (st.offset - (st.content - view.h)).abs() < 0.5,
+            "not past the end"
+        );
+        // A row scrolled out of view, below the box, can't be clicked.
+        // Buttons sit in the field column, right of the label's share.
+        run(
+            &mut stage,
+            &mut ui,
+            &[to(200.0, 150.0), button(true), button(false)],
+            &mut hits,
+        );
+        assert_eq!(hits, 0);
+        run(
+            &mut stage,
+            &mut ui,
+            &[to(200.0, 50.0), button(true), button(false)],
+            &mut hits,
+        );
+        assert_eq!(hits, 1);
     }
 
     #[test]
