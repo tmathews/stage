@@ -578,12 +578,14 @@ impl Shaper {
     }
 
     /// Glyph `gid` of font `slot` at `px` pixels, as swash renders it
-    /// (alpha coverage, or straight-alpha colour for emoji).
+    /// (alpha coverage, or straight-alpha colour for emoji), its outline
+    /// moved right by `shift` of a pixel first.
     pub(crate) fn render_glyph(
         &mut self,
         slot: u16,
         gid: u32,
         px: f32,
+        shift: f32,
     ) -> Option<swash::scale::image::Image> {
         // By field, not `self.font`: the scaler below borrows `self` mutably.
         let font = match slot {
@@ -603,6 +605,7 @@ impl Shaper {
             swash::scale::Source::Outline,
         ])
         .format(swash::zeno::Format::Alpha)
+        .offset(swash::zeno::Vector::new(shift, 0.0))
         .render(&mut scaler, gid as u16)
     }
 
@@ -628,7 +631,7 @@ impl Shaper {
                 (b.max.x > b.min.x && b.max.y > b.min.y)
                     .then_some([b.min.x, -b.max.y, b.max.x, -b.min.y])
             }
-            None => self.render_glyph(slot, gid, size).and_then(|img| {
+            None => self.render_glyph(slot, gid, size, 0.0).and_then(|img| {
                 let p = img.placement;
                 (p.width > 0 && p.height > 0).then(|| {
                     let (l, t) = (p.left as f32, -(p.top as f32));
@@ -858,6 +861,32 @@ mod tests {
 
     fn label(text: &str) -> Label {
         Label::new(text, 10.0, 20.0, 20.0, 0xFFFFFF)
+    }
+
+    /// A glyph's coverage: its total, and its centre's x in its bitmap's
+    /// pixels from the pen.
+    fn ink_centre(img: &swash::scale::image::Image) -> (f32, f32) {
+        let w = img.placement.width as usize;
+        let (mut sum, mut moment) = (0.0, 0.0);
+        for (i, &a) in img.data.iter().enumerate() {
+            let x = (i % w) as f32 + 0.5 + img.placement.left as f32;
+            sum += a as f32;
+            moment += a as f32 * x;
+        }
+        (sum, moment / sum)
+    }
+
+    #[test]
+    fn a_shifted_glyph_moves_its_ink_not_its_amount() {
+        let mut s = Shaper::new();
+        let gid = s.shape("o", Weight::Regular, 14.0, Spacing::PLAIN).glyphs[0].gid;
+        let slot = s.shape("o", Weight::Regular, 14.0, Spacing::PLAIN).glyphs[0].font;
+        let plain = s.render_glyph(slot, gid, 14.0, 0.0).unwrap();
+        let half = s.render_glyph(slot, gid, 14.0, 0.5).unwrap();
+        let (sum0, x0) = ink_centre(&plain);
+        let (sum1, x1) = ink_centre(&half);
+        assert!((x1 - x0 - 0.5).abs() < 0.05, "moved {}", x1 - x0);
+        assert!((sum1 / sum0 - 1.0).abs() < 0.02, "{sum0} {sum1}");
     }
 
     #[test]

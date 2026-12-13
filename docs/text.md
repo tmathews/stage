@@ -77,3 +77,17 @@ tests can check layouts headless.
 > window opens. Until then CJK measures at the width of missing-glyph
 > boxes, so lay out CJK text each frame, or ship its font as a fallback in
 > the config.
+
+## Sharpness and Spacing
+
+Letters are drawn on whole screen pixels, since a bitmap drawn between
+pixels blurs. Rounding each letter's place on its own would move each by up
+to half a pixel, and at small sizes the gaps between letters would visibly
+vary. So text under 32 screen pixels is drawn from copies of each letter
+shifted by quarters of a pixel, made the first time each is needed. Each
+letter lands within an eighth of a pixel of where the font puts it, and
+stays sharp.
+
+The copies share the glyph atlas, a fixed 1024 by 1024 texture. They fill
+it sooner but take no more memory. Larger text rounds to whole pixels,
+where half a pixel is too small to see against the letters.

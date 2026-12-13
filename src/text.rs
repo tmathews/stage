@@ -41,12 +41,19 @@ use std::cell::RefCell;
 use crate::geom::{Point, Rect};
 use crate::gpu::upload::{self, PendingUpload, Texture};
 use crate::render2d::{DrawList, Rgba};
-use crate::shape::{size_key, Layout, Spacing, FONT_BYTES};
+use crate::shape::{size_key, Layout, Spacing, EMOJI_SLOT, FONT_BYTES};
 pub use crate::shape::{FaceId, Font, Shaper, Weight};
 
 pub const FONT_SIZE: f32 = 18.0; // logical px, matches Pango absolute size 18
 
 const ATLAS_SIZE: u32 = 1024;
+
+/// Text smaller than this, in screen pixels, is placed to a quarter of a
+/// pixel (see [`TextSystem::glyph`]). Larger text rounds to whole pixels,
+/// where half a pixel is too small against the letters to show.
+const SUBPIXEL_BELOW: f32 = 32.0;
+/// The steps a pixel is divided into for placing small text.
+const SUBPIXEL_STEPS: f32 = 4.0;
 const PAD: u32 = 1;
 
 /// Base icon raster size in logical px (multiplied by the output scale).
@@ -163,7 +170,8 @@ pub struct TextSystem {
     icon_packer: Packer,
     /// Keyed by font slot, glyph id and size (quantized to quarter-pixels —
     /// see [`size_key`]).
-    glyphs: HashMap<(u16, u32, u16), Option<GlyphInfo>>,
+    /// By font slot, glyph, size and quarter-pixel shift.
+    glyphs: HashMap<(u16, u32, u16, u8), Option<GlyphInfo>>,
     icon_defs: Vec<IconDef>,
     icon_uvs: HashMap<IconId, [f32; 4]>,
     /// Icons rasterized at a drawn size ([`TextSystem::draw_icon`]), by
@@ -572,13 +580,23 @@ impl TextSystem {
     /// Rasterize glyph `gid` of font `slot` at `size` logical px into an atlas:
     /// the text atlas for an outline, the icon atlas (premultiplied) for a
     /// colour glyph — a COLR outline or a bitmap strike, scaled to size.
-    fn glyph(&mut self, slot: u16, gid: u32, size: f32) -> Option<GlyphInfo> {
-        let key = (slot, gid, size_key(size));
+    /// Glyph `gid` of font `slot` at `size`, rasterised once and kept in
+    /// the atlas, its outline moved right by `quarter` quarters of a pixel.
+    ///
+    /// Letters placed on whole pixels each move up to half a pixel, so the
+    /// gaps between small letters visibly vary. Drawing a bitmap between
+    /// pixels would blur it. So small text is drawn on whole pixels from
+    /// copies rasterised a quarter, half and three quarters of a pixel
+    /// over, each made the first time it's needed: the letters stay sharp
+    /// and land within an eighth of a pixel of where the font puts them.
+    fn glyph(&mut self, slot: u16, gid: u32, size: f32, quarter: u8) -> Option<GlyphInfo> {
+        let key = (slot, gid, size_key(size), quarter);
         if let Some(g) = self.glyphs.get(&key) {
             return *g;
         }
         let px = size * self.scale;
-        let Some(mut img) = self.render_glyph(slot, gid, px) else {
+        let shift = quarter as f32 / SUBPIXEL_STEPS;
+        let Some(mut img) = self.render_glyph(slot, gid, px, shift) else {
             self.glyphs.insert(key, None);
             return None;
         };
@@ -864,13 +882,24 @@ impl TextSystem {
         // baseline is fractional, rounding it moves each glyph up or down by
         // a different half-pixel, and the line wobbles.
         let snap = (stretch - 1.0).abs() < 1e-4;
+        let subpixel = snap && wide == 1.0 && raster * scale < SUBPIXEL_BELOW;
         for p in &layout.glyphs {
-            let Some(g) = self.glyph(p.font, p.gid, raster) else {
-                continue;
-            };
             // The pen is fractional (widths match the shaper).
             let pen_x = start_x + p.x * scale * zoom;
             let pen_y = baseline_y + p.y * scale * zoom;
+            // Small text: the pen's whole pixel, and the copy shifted to
+            // the nearest quarter past it. Colour glyphs are bitmaps, which
+            // can't shift.
+            let (pen_x, quarter) = if subpixel && p.font != EMOJI_SLOT {
+                let steps = (pen_x * SUBPIXEL_STEPS).round();
+                let whole = (steps / SUBPIXEL_STEPS).floor();
+                (whole, (steps - whole * SUBPIXEL_STEPS) as u8)
+            } else {
+                (pen_x, 0)
+            };
+            let Some(g) = self.glyph(p.font, p.gid, raster, quarter) else {
+                continue;
+            };
             if g.w > 0.0 && g.h > 0.0 {
                 // Glyph metrics are physical px at the raster size.
                 let (gw, gh) = (g.w * stretch * wide, g.h * stretch);
@@ -920,8 +949,14 @@ impl TextSystem {
         layout.width * zoom
     }
 
-    fn render_glyph(&mut self, slot: u16, gid: u32, px: f32) -> Option<swash::scale::image::Image> {
-        self.shaper.borrow_mut().render_glyph(slot, gid, px)
+    fn render_glyph(
+        &mut self,
+        slot: u16,
+        gid: u32,
+        px: f32,
+        shift: f32,
+    ) -> Option<swash::scale::image::Image> {
+        self.shaper.borrow_mut().render_glyph(slot, gid, px, shift)
     }
 
     /// `s` on one line at `size` logical px, rasterized on the CPU at
@@ -944,7 +979,7 @@ impl TextSystem {
         }
         let mut out = vec![0u8; (w * h) as usize];
         for p in &layout.glyphs {
-            let Some(img) = self.render_glyph(p.font, p.gid, size * px_scale) else {
+            let Some(img) = self.render_glyph(p.font, p.gid, size * px_scale, 0.0) else {
                 continue;
             };
             let (gw, gh) = (img.placement.width as i32, img.placement.height as i32);
@@ -1349,7 +1384,7 @@ fn spinner_source(id: IconId) -> IconSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shape::{BOLD_BYTES, EMOJI_SLOT, EXTRA_BOLD_BYTES, FACES, FACE_SLOT_BASE};
+    use crate::shape::{BOLD_BYTES, EXTRA_BOLD_BYTES, FACES, FACE_SLOT_BASE};
 
     /// A TextSystem on a headless device, or None without a GPU (skipped).
     fn ts() -> Option<(crate::Gfx, TextSystem)> {
@@ -1391,7 +1426,7 @@ mod tests {
         );
         let first = added.glyphs[0];
         assert!(
-            t.glyph(first.font, first.gid, 24.0).is_some(),
+            t.glyph(first.font, first.gid, 24.0, 0).is_some(),
             "rasterizes from its slot"
         );
         t.destroy_atlases(&g.device);
@@ -1480,7 +1515,7 @@ mod tests {
                 "CJK from the fallback"
             );
             assert!(t
-                .glyph(l.glyphs[0].font, l.glyphs[0].gid, FONT_SIZE)
+                .glyph(l.glyphs[0].font, l.glyphs[0].gid, FONT_SIZE, 0)
                 .is_some_and(|g| g.w > 0.0));
             // Latin after CJK returns to the asked-for weight; the CJK
             // punctuation and the space before it stay in the fallback.
@@ -1512,7 +1547,7 @@ mod tests {
             assert_eq!(family.glyphs.len(), 3, "a, one fused family, b");
             assert_eq!(family.glyphs[1].font, EMOJI_SLOT);
             let gi = t
-                .glyph(EMOJI_SLOT, family.glyphs[1].gid, FONT_SIZE)
+                .glyph(EMOJI_SLOT, family.glyphs[1].gid, FONT_SIZE, 0)
                 .expect("emoji rasterizes");
             assert!(gi.color);
             assert_eq!(
