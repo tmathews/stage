@@ -1,0 +1,13 @@
+id = "ekt0svb7391t583mjmvznx8dh0"
+kind = "todo"
+title = "Read the desktop's UI scale from kallos-appearance-v1"
+description = """
+The window fit already follows a desktop UI scale, fixed at 1.0 for now.
+The Kallos compositor reports one per surface through its appearance
+protocol, with the accent colour and colour scheme. Reading it would set
+the scale, and the colours could reach apps and the UI toolkit's theme."""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 4
+state = "open"
+created_at = "2026-12-13T18:48:19.411522275Z"
+updated_at = "2026-12-13T18:48:19.411559084Z"

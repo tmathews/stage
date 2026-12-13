@@ -1,0 +1,17 @@
+id = "y4pkr0m2yx7xbcd34qyc27rhcm"
+kind = "todo"
+title = "Window gaps an editor needs"
+description = """
+The editor UI toolkit needs these from the window, through Engine.
+
+| Gap | Why |
+| --- | --- |
+| Cursor shapes | Resize arrows and a text beam; Wayland can, Engine can't ask |
+| Pointer lock | Dragging a number field without hitting the screen edge |
+| Clipboard | Copy and paste in text fields (also in #81sp) |
+| Key repeat | Held backspace and arrows in a text field; unverified |"""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 3
+state = "open"
+created_at = "2026-12-13T18:48:19.406167994Z"
+updated_at = "2026-12-13T18:48:19.406204232Z"
