@@ -1,0 +1,17 @@
+id = "tp1bc8y4md2bve1rzh3kp64h24"
+kind = "todo"
+title = "Gamepad motion from raw HID reports"
+description = """
+Pads on the kernel's generic HID driver, such as the 8BitDo Ultimate 2,
+send their gyroscope and accelerometer in maker-specific bytes of their
+HID report, which the kernel skips. Reading the devices, Stage gets no
+motion for them; the compositor path has it. Stage could open a pad's
+hidraw node when allowed and parse known reports, as SDL's HID drivers
+do. Blocks: hidraw nodes are root-only unless a udev rule grants them,
+and the 8BitDo's layout is known for its 34-byte classic Bluetooth
+report, not yet over Bluetooth Low Energy."""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 4
+state = "open"
+created_at = "2026-12-13T17:20:37.369957939Z"
+updated_at = "2026-12-13T17:20:37.369976253Z"

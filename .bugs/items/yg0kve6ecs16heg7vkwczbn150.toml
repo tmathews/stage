@@ -2,16 +2,15 @@ id = "yg0kve6ecs16heg7vkwczbn150"
 kind = "bug"
 title = "Gamepad edge cases on Linux"
 description = """
-With Steam running, a pad read from the devices can appear twice: the
-device and Steam's virtual one. Not yet seen on real hardware: rumble,
-the kernel's motion node (Sony and Nintendo drivers, and Nintendo's axis
-turn), the extra-button codes (share, capture, grip paddles, the 8BitDo's
-paddles and L4/R4), and SDL mappings for generic pads. Through the
-compositor protocol, a pad connecting and the window taking pad focus are
-checked on a headless compositor; button, axis, motion and rumble traffic
-is checked only by unit tests."""
+Checked on an 8BitDo Ultimate 2, over USB and Bluetooth: buttons,
+sticks, paddles, L4/R4, rumble and motion through the compositor
+protocol, and buttons, paddles and L4/R4 reading the devices. Not yet
+seen on real hardware: a pad read from the devices appearing twice with
+Steam running, the kernel's motion node (Sony and Nintendo drivers, and
+Nintendo's axis turn), the share, capture and grip paddle codes, and SDL
+mappings for generic pads."""
 author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 severity = 3
 state = "open"
 created_at = "2026-12-13T02:46:28.511544081Z"
-updated_at = "2026-12-13T15:03:32.310160380Z"
+updated_at = "2026-12-13T17:20:37.372292774Z"
