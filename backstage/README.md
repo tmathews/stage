@@ -71,6 +71,8 @@ it in two or closes it into its neighbour.
 
 `Frame::editor_area_buttons` adds short buttons to an area's header,
 beside its dots, such as a zoom that a click resets.
+`Frame::editor_area_controls` also puts icon buttons in the header's
+middle, such as play and stop for a timeline.
 
 An area also moves by dragging its header. Dropped on another area's
 middle, the two change places. Dropped near one of another area's sides,

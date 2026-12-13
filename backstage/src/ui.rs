@@ -1280,7 +1280,8 @@ impl<'a, A> Frame<'a, A> {
         placed: &crate::areas::Placed,
         kinds: &[&str],
     ) -> Rect {
-        self.editor_area_with(areas, placed, kinds, true, &[]).0
+        self.editor_area_with(areas, placed, kinds, true, &[], &[])
+            .0
     }
 
     /// [`Frame::editor_area`] with `buttons` in its header, beside its dots:
@@ -1293,7 +1294,22 @@ impl<'a, A> Frame<'a, A> {
         kinds: &[&str],
         buttons: &[&str],
     ) -> (Rect, Option<usize>) {
-        self.editor_area_with(areas, placed, kinds, true, buttons)
+        let (body, clicked, _) = self.editor_area_with(areas, placed, kinds, true, buttons, &[]);
+        (body, clicked)
+    }
+
+    /// [`Frame::editor_area_buttons`] with icon buttons too, joined in the
+    /// middle of the header: transport controls such as play. Gives the
+    /// body, the text button clicked and the icon clicked.
+    pub fn editor_area_controls(
+        &mut self,
+        areas: &mut crate::Areas,
+        placed: &crate::areas::Placed,
+        kinds: &[&str],
+        buttons: &[&str],
+        icons: &[stage::Icon],
+    ) -> (Rect, Option<usize>, Option<usize>) {
+        self.editor_area_with(areas, placed, kinds, true, buttons, icons)
     }
 
     /// [`Frame::editor_area`] with its body left unpainted, so what's drawn
@@ -1305,7 +1321,8 @@ impl<'a, A> Frame<'a, A> {
         placed: &crate::areas::Placed,
         kinds: &[&str],
     ) -> Rect {
-        self.editor_area_with(areas, placed, kinds, false, &[]).0
+        self.editor_area_with(areas, placed, kinds, false, &[], &[])
+            .0
     }
 
     fn editor_area_with(
@@ -1315,7 +1332,8 @@ impl<'a, A> Frame<'a, A> {
         kinds: &[&str],
         fill: bool,
         buttons: &[&str],
-    ) -> (Rect, Option<usize>) {
+        icons: &[stage::Icon],
+    ) -> (Rect, Option<usize>, Option<usize>) {
         let title = kinds.get(placed.kind).copied().unwrap_or("");
         let body = self.area_with(title, placed.r, fill);
         let header = Rect::new(placed.r.x, placed.r.y, placed.r.w, body.y - placed.r.y);
@@ -1356,6 +1374,34 @@ impl<'a, A> Frame<'a, A> {
                 clicked = Some(k);
             }
         }
+        // Icon buttons, joined in the middle. They take a press before the
+        // header's grab does.
+        let mut pressed_icon = None;
+        let n = icons.len();
+        let start = header.x + (header.w - dots.h * n as f32) / 2.0;
+        for (k, &icon) in icons.iter().enumerate() {
+            let b = Rect::new((start + k as f32 * dots.h).round(), dots.y, dots.h, dots.h);
+            let resp = self.interact(Id::ROOT.child(("area icon", placed.index, k)), b);
+            let corners = match (n, k) {
+                (1, _) => Corners::ALL,
+                (_, 0) => Corners::LEFT,
+                (_, k) if k + 1 == n => Corners::RIGHT,
+                _ => Corners::NONE,
+            };
+            widgets::button(&mut self.p, b, corners, "", Self::state(resp));
+            let side = (b.h * 0.6).round();
+            let ir = Rect::new(
+                b.x + (b.w - side) / 2.0,
+                b.y + (b.h - side) / 2.0,
+                side,
+                side,
+            );
+            let color = self.p.theme.button.text;
+            self.p.icon(ir, icon, color);
+            if resp.clicked {
+                pressed_icon = Some(k);
+            }
+        }
         // The header, but for its dots and buttons, is where the area is
         // grabbed.
         let grab = Rect::new(
@@ -1381,7 +1427,7 @@ impl<'a, A> Frame<'a, A> {
             Some(_) if closable => areas.close_area(placed.index),
             _ => {}
         }
-        (body, clicked)
+        (body, clicked, pressed_icon)
     }
 
     /// A list of `options` over everything, `chosen` marked, that a right

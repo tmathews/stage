@@ -13,6 +13,8 @@ pub struct Icons {
     pub scene: Icon,
     pub eye: Icon,
     pub lock: Icon,
+    pub play: Icon,
+    pub stop: Icon,
 }
 
 impl Icons {
@@ -34,6 +36,8 @@ impl Icons {
             scene: icon!("scene"),
             eye: icon!("eye"),
             lock: icon!("lock"),
+            play: icon!("play"),
+            stop: icon!("stop"),
         }
     }
 }
