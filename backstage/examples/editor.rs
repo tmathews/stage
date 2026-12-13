@@ -5,19 +5,19 @@
 //! - and = change the UI scale.
 //!
 //! ```sh
-//! cargo run -p stage-ui --example editor
+//! cargo run -p backstage --example editor
 //! ```
 
 use std::path::Path;
 use std::process::ExitCode;
 
+use backstage::{Areas, Split};
+use backstage::{Color, Frame, Num, Rect, Theme, Ui};
 use stage::camera::OrbitCamera;
 use stage::input::{InputMap, Key};
 use stage::math::{Mat4, Quat, Vec2, Vec3};
 use stage::scene::{Instance, Light, Scene3d};
 use stage::{Config, Draw, Engine, Filter, Fit, Stage, Vfs, Window};
-use stage_ui::{Color, Frame, Num, Rect, Theme, Ui};
-use stage_ui::{Areas, Split};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Action {}
@@ -25,8 +25,8 @@ enum Action {}
 fn bindings(_: &mut InputMap<Action>) {}
 
 const CONFIG: Config<Action> = Config {
-    title: "Stage UI Editor",
-    app_id: "stage.ui-editor",
+    title: "Backstage Editor",
+    app_id: "stage.backstage-editor",
     window: (1280, 760),
     fit: Fit::Window,
     width: 1280.0,
@@ -67,11 +67,11 @@ struct Thing {
     simulate: bool,
     background: Color,
     resets: u32,
-    icons: stage_ui::Icons,
+    icons: backstage::Icons,
 }
 
 impl Thing {
-    fn new(icons: stage_ui::Icons) -> Thing {
+    fn new(icons: backstage::Icons) -> Thing {
         Thing {
             location: [0.0, 0.0, 0.0],
             rotation: [0.0, 0.0, 20.0],

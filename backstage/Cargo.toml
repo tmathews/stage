@@ -1,6 +1,6 @@
 [package]
-name = "stage-ui"
-description = "An editor UI toolkit for Stage games"
+name = "backstage"
+description = "An editor and debug UI toolkit for Stage games"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"

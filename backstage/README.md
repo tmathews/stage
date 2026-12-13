@@ -1,11 +1,14 @@
-# Stage UI
+# Backstage
 
-An editor UI toolkit for Stage games, for the tools a game builds beside
-itself: level editors, tuning panels, debug views. A game adds it as its
-own dependency next to Stage.
+An editor and debug UI toolkit for Stage games, for the tools a game
+builds beside itself: level editors, tuning panels, debug views. A game
+adds it as its own dependency next to Stage.
+
+It's named for where a theatre's crew works, out of the audience's sight:
+it's for the people making the game, not a game's own menus and HUD.
 
 ```sh
-cargo run -p stage-ui --example editor
+cargo run -p backstage --example editor
 ```
 
 That opens an editor tiled into a 3D viewport, a log, and properties that
@@ -113,7 +116,7 @@ pointer while it's over the interface.
 ## Why It Exists
 
 Immediate-mode toolkits such as Dear ImGui are quick to write against but
-plain to look at. Stage UI keeps that way of writing code and takes its look
+plain to look at. Backstage keeps that way of writing code and takes its look
 from Blender: dense rows of softly shaded widgets, joined into groups, in
 folding panels inside tiled areas. The design and code are its own.
 

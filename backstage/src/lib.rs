@@ -1,4 +1,5 @@
-//! Stage UI: an editor toolkit for Stage games.
+//! Backstage: an editor and debug UI toolkit for Stage games, for the
+//! tools a game builds beside itself rather than its own menus and HUD.
 //!
 //! Its look takes after Blender's: dense rows of dark, softly shaded
 //! widgets, joined into groups, in panels that fold away inside tiled
@@ -19,10 +20,10 @@
 //! | [`Ui`], [`Frame`] | Widgets laid out and responding, frame by frame |
 //!
 //! ```no_run
-//! # fn f(stage: &mut stage::Stage<u8>, ui: &mut stage_ui::Ui) {
+//! # fn f(stage: &mut stage::Stage<u8>, ui: &mut backstage::Ui) {
 //! # let (mut roughness, mut name) = (0.5, String::new());
 //! let mut f = ui.frame(stage);
-//! f.begin_region(stage_ui::Rect::new(0.0, 0.0, 320.0, 600.0));
+//! f.begin_region(backstage::Rect::new(0.0, 0.0, 320.0, 600.0));
 //! if f.begin_panel("Material") {
 //!     f.slider("Roughness", &mut roughness, 0.0, 1.0);
 //!     f.text("Name", &mut name);
@@ -58,5 +59,5 @@ static INTER: &[u8] = include_bytes!("../assets/Inter-Regular.ttf");
 
 /// Load the interface's typeface into `engine`, once.
 pub fn font<A>(engine: &mut dyn Engine<A>) -> Result<FontId, String> {
-    engine.font_bytes("stage-ui/Inter-Regular.ttf", INTER)
+    engine.font_bytes("backstage/Inter-Regular.ttf", INTER)
 }

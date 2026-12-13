@@ -58,7 +58,7 @@ Vulkan.
 
 | Crate | Provides |
 | --- | --- |
-| [Stage UI](ui/README.md) | An editor UI toolkit, for the tools a game builds beside itself |
+| [Backstage](backstage/README.md) | An editor and debug UI toolkit, for the tools a game builds beside itself |
 
 ## Documentation
 

@@ -40,4 +40,4 @@ xkbcommon = "0.8"
 
 # Crates built on Stage that a game adds beside it.
 [workspace]
-members = ["ui"]
+members = ["backstage"]

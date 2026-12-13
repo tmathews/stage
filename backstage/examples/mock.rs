@@ -3,17 +3,17 @@
 //! responds yet but the UI scale: - and = change it.
 //!
 //! ```sh
-//! cargo run -p stage-ui --example mock
+//! cargo run -p backstage --example mock
 //! ```
 
 use std::path::Path;
 use std::process::ExitCode;
 
+use backstage::paint::{joined_column, joined_row, Painter, Rect};
+use backstage::widgets::{self, State};
+use backstage::{Icons, Theme};
 use stage::input::{InputMap, Key};
 use stage::{Align, Config, Corners, Engine, Filter, Fit, FontId, Stage, Vfs, Window};
-use stage_ui::paint::{joined_column, joined_row, Painter, Rect};
-use stage_ui::widgets::{self, State};
-use stage_ui::{Icons, Theme};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Action {}
@@ -21,8 +21,8 @@ enum Action {}
 fn bindings(_: &mut InputMap<Action>) {}
 
 const CONFIG: Config<Action> = Config {
-    title: "Stage UI Mock",
-    app_id: "stage.ui-mock",
+    title: "Backstage Mock",
+    app_id: "stage.backstage-mock",
     window: (1280, 760),
     fit: Fit::Window,
     width: 1280.0,
@@ -288,7 +288,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let font = match stage_ui::font(&mut stage) {
+    let font = match backstage::font(&mut stage) {
         Ok(font) => font,
         Err(e) => {
             eprintln!("{e}");

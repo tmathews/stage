@@ -1416,7 +1416,7 @@ mod tests {
 
     const CONFIG: Config<u8> = Config {
         title: "test",
-        app_id: "stage.ui-test",
+        app_id: "stage.backstage-test",
         window: (640, 480),
         fit: Fit::Window,
         width: 640.0,

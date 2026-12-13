@@ -21,7 +21,7 @@ impl Icons {
         macro_rules! icon {
             ($name:literal) => {
                 e.icon(
-                    concat!("stage-ui/", $name),
+                    concat!("backstage/", $name),
                     include_bytes!(concat!("../assets/icons/", $name, ".svg")),
                     true,
                 )
