@@ -30,6 +30,7 @@ clips or those in a second file named after it.
 
 | Area | Provides |
 | --- | --- |
+| Window | A fixed resolution letterboxed, or the whole window at a UI scale |
 | Input | Keys by position, gamepads with motion, mouse; actions bound and rebound as text |
 | 2D | Sprites, meshes, shapes, gradients, nine-patch, clips, materials, blend modes, layers, post effects |
 | Images | Loading in the background without hitches, mipmaps, BC7 textures, freeing |

@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use stage::input::{Axis, Button, InputMap, Key, Pad, ALL_BUTTONS, MAX_PADS};
-use stage::{Clock, Config, Draw, Engine, Filter, Label, Stage, Vfs, Window};
+use stage::{Clock, Config, Draw, Engine, Filter, Fit, Label, Stage, Vfs, Window};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Action {}
@@ -22,6 +22,7 @@ const CONFIG: Config<Action> = Config {
     title: "Pads",
     app_id: "stage.pads",
     window: (960, 540),
+    fit: Fit::Window,
     width: 960.0,
     height: 540.0,
     clear: [0.08, 0.09, 0.12, 1.0],
@@ -179,11 +180,34 @@ fn main() -> ExitCode {
                 stage.calibrate(0);
             }
         }
+        // The window fit's UI scale, a tenth at a time.
+        let step = match stage.presses() {
+            p if p.contains(&Key::Equal) => 0.1,
+            p if p.contains(&Key::Minus) => -0.1,
+            _ => 0.0,
+        };
+        if step != 0.0 {
+            let scale = stage.ui_scale() + step;
+            stage.set_ui_scale(Some(scale));
+        }
         stage.end_tick();
         stage.clear_draws();
         for (slot, pad) in pads.iter().enumerate() {
             draw_pad(&mut stage, slot, pad, &aims[slot]);
         }
+        // Along the bottom of the window, whatever its size.
+        let (w, h) = stage.size();
+        let help = format!(
+            "{w:.0}x{h:.0} at UI scale {:.1}: - and = to change it",
+            stage.ui_scale()
+        );
+        stage.draw(Draw::Label(Label::new(
+            help,
+            16.0,
+            h - 30.0,
+            14.0,
+            0x888888,
+        )));
         if let Err(e) = window.present(&stage) {
             eprintln!("{e}");
             return ExitCode::FAILURE;

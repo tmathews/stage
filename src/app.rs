@@ -33,7 +33,10 @@ pub struct Config<A: 'static> {
     pub app_id: &'static str,
     /// The window's size when it opens, in logical pixels.
     pub window: (u32, u32),
-    /// The app's own resolution: scaled to fit the window, letterboxed.
+    /// How the app's pixels cover the window.
+    pub fit: Fit,
+    /// The app's own resolution, for [`Fit::Letterbox`]: scaled to fit the
+    /// window. [`Fit::Window`] ignores it.
     pub width: f32,
     pub height: f32,
     /// Behind the app, and over the letterbox.
@@ -164,6 +167,17 @@ pub trait Engine<A> {
     fn set_fullscreen(&mut self, on: bool);
     /// Whether the window fills its screen.
     fn fullscreen(&self) -> bool;
+    /// The app's space this frame, in app pixels: what to lay out to. The
+    /// config's size when letterboxed, or the window's size divided by the
+    /// UI scale.
+    fn size(&self) -> (f32, f32);
+    /// The UI scale in use: the app's own if it set one, or the desktop's.
+    /// Under [`Fit::Window`] it scales every draw; letterboxed, it's only a
+    /// hint, such as for how large to make a HUD.
+    fn ui_scale(&self) -> f32;
+    /// Set the UI scale, from the next frame on, such as from a settings
+    /// screen: `None` follows the desktop's again.
+    fn set_ui_scale(&mut self, scale: Option<f32>);
     /// Show or hide the mouse cursor over the window: hidden while playing
     /// with a pad, shown again when the mouse moves.
     fn show_cursor(&mut self, show: bool);
@@ -239,6 +253,11 @@ pub struct Stage<A> {
     pub(crate) fullscreen_request: Option<bool>,
     pub(crate) fullscreen: bool,
     pub(crate) cursor_shown: bool,
+    /// The app's space, as the window last fit it.
+    pub(crate) size: (f32, f32),
+    /// The UI scale the app asked for, and the one the desktop reports.
+    ui_scale: Option<f32>,
+    pub(crate) desktop_ui_scale: f32,
     /// Fonts and shaping, shared with the window's text system.
     pub(crate) shaper: Rc<RefCell<Shaper>>,
     /// The app's font: the config's, or the embedded bold face.
@@ -297,6 +316,12 @@ impl<A: Copy + Eq + Hash> Stage<A> {
             fullscreen_request: None,
             fullscreen: false,
             cursor_shown: true,
+            size: match config.fit {
+                Fit::Letterbox => (config.width, config.height),
+                Fit::Window => (config.window.0 as f32, config.window.1 as f32),
+            },
+            ui_scale: None,
+            desktop_ui_scale: 1.0,
             shaper: Rc::new(RefCell::new(shaper)),
             face,
             fonts: HashMap::new(),
@@ -523,6 +548,18 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
         self.fullscreen
     }
 
+    fn size(&self) -> (f32, f32) {
+        self.size
+    }
+
+    fn ui_scale(&self) -> f32 {
+        self.ui_scale.unwrap_or(self.desktop_ui_scale)
+    }
+
+    fn set_ui_scale(&mut self, scale: Option<f32>) {
+        self.ui_scale = scale.map(|s| s.clamp(MIN_UI_SCALE, MAX_UI_SCALE));
+    }
+
     fn show_cursor(&mut self, show: bool) {
         self.cursor_shown = show;
     }
@@ -642,6 +679,24 @@ pub enum Filter {
     Linear,
     Nearest,
 }
+
+/// How the app's pixels cover the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Fit {
+    /// The config's width and height, scaled to fit and centred, with bars
+    /// of the clear colour beside: one layout on every screen.
+    #[default]
+    Letterbox,
+    /// The whole window, at the window's logical pixels divided by the UI
+    /// scale: the app lays out to whatever size it's given, and a larger
+    /// UI scale makes everything larger without resizing the window. For
+    /// editors and tools, and games that adapt their layout.
+    Window,
+}
+
+/// The UI scales an app may set: a quarter size to eight times.
+pub const MIN_UI_SCALE: f32 = 0.25;
+pub const MAX_UI_SCALE: f32 = 8.0;
 
 /// How a draw combines with what's beneath it. Colour is premultiplied
 /// throughout, so each works with translucent art.

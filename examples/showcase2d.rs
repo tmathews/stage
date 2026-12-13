@@ -12,8 +12,8 @@ use std::process::ExitCode;
 use stage::camera2d::Camera2d;
 use stage::input::{InputMap, Key, Stick};
 use stage::{
-    Align, BlendMode, Clock, Config, Draw, Engine, Filter, Group, Image, Label, Material, Mesh2d,
-    MeshVertex, Ruby, Shade, Sprite, Stage, Vfs, Window,
+    Align, BlendMode, Clock, Config, Draw, Engine, Filter, Fit, Group, Image, Label, Material,
+    Mesh2d, MeshVertex, Ruby, Shade, Sprite, Stage, Vfs, Window,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -34,6 +34,7 @@ const CONFIG: Config<Action> = Config {
     title: "Stage 2D",
     app_id: "stage.showcase2d",
     window: (960, 540),
+    fit: Fit::Letterbox,
     width: 480.0,
     height: 270.0,
     clear: [0.06, 0.07, 0.1, 1.0],

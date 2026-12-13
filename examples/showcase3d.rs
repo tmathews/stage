@@ -20,7 +20,7 @@ use stage::input::{InputMap, Key, Stick};
 use stage::math::{Mat4, Quat, Vec3};
 use stage::model::{self, Animator, Model, MorphWeights};
 use stage::scene::{self, Instance, Light, ModelId, Scene3d};
-use stage::{Clock, Config, Draw, Engine, Filter, Label, Stage, Vfs, Window};
+use stage::{Clock, Config, Draw, Engine, Filter, Fit, Label, Stage, Vfs, Window};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Action {
@@ -39,6 +39,7 @@ const CONFIG: Config<Action> = Config {
     title: "Stage 3D",
     app_id: "stage.showcase3d",
     window: (960, 540),
+    fit: Fit::Letterbox,
     width: 960.0,
     height: 540.0,
     clear: [0.55, 0.65, 0.78, 1.0],

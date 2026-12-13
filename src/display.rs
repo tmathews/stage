@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use wayland_client::{Connection, EventQueue, Proxy};
 
-use crate::app::{Config, Draw, Stage};
+use crate::app::{Config, Draw, Fit, Stage};
 use crate::clock;
 use crate::geom::{Point, Rect};
 use crate::gpu::upload::{self, Texture};
@@ -29,7 +29,9 @@ use crate::text::{TextSystem, Weight};
 use crate::window::wayland::{self, Platform};
 use crate::{Gfx, Screen};
 
-/// Maps the app's pixels into the window, letterboxed.
+/// Maps the app's pixels into the window: scaled to fit and centred. A
+/// window fit is the same mapping, its size being the window's divided by
+/// the UI scale.
 #[derive(Clone, Copy)]
 struct View {
     scale: f32,
@@ -54,6 +56,23 @@ impl View {
     fn to_game(&self, x: f32, y: f32) -> (f32, f32) {
         ((x - self.x) / self.scale, (y - self.y) / self.scale)
     }
+}
+
+/// Fit the app's space to the window's logical size and the UI scale, tell
+/// the app its size, and map it into the window.
+fn refit<A: Copy + Eq + Hash>(
+    fit: Fit,
+    game_size: &mut (f32, f32),
+    window: Point,
+    stage: &mut Stage<A>,
+) -> View {
+    use crate::Engine;
+    if fit == Fit::Window {
+        let s = stage.ui_scale();
+        *game_size = (window.x / s, window.y / s);
+    }
+    stage.size = *game_size;
+    View::new(*game_size, window.x, window.y)
 }
 
 /// Whether the window's compositor gives it gamepads itself.
@@ -933,6 +952,8 @@ pub struct Window {
     textures: Textures,
     face: Weight,
     app_id: &'static str,
+    fit: Fit,
+    /// The app's space, in app pixels.
     game_size: (f32, f32),
     filter: Filter,
     clear: [f32; 4],
@@ -1126,7 +1147,10 @@ impl Window {
         let ts = TextSystem::with_shaper(&gfx.device, &gfx.mem_props, scale, shaper)?;
         let atlas_set = renderer.register_texture(&gfx.device, &ts.texture)?;
         let face = stage.face;
-        let game_size = (config.width, config.height);
+        let game_size = match config.fit {
+            Fit::Letterbox => (config.width, config.height),
+            Fit::Window => (w as f32, h as f32),
+        };
         Ok(Window {
             backend,
             gfx,
@@ -1138,6 +1162,7 @@ impl Window {
             textures: Textures::default(),
             face,
             app_id: config.app_id,
+            fit: config.fit,
             game_size,
             filter: config.filter,
             clear: config.clear,
@@ -1172,7 +1197,7 @@ impl Window {
         if matches!(self.backend, Backend::Wayland { .. }) && !self.poll_wayland(stage) {
             return false;
         }
-        self.view = View::new(self.game_size, self.size.x, self.size.y);
+        self.view = refit(self.fit, &mut self.game_size, self.size, stage);
 
         let headless = matches!(self.backend, Backend::Headless { .. });
         if let Some(script) = &mut self.script {
@@ -1318,7 +1343,8 @@ impl Window {
 
         let (lw, lh) = platform.logical_size;
         self.size = Point::new(lw.max(1) as f32, lh.max(1) as f32);
-        self.view = View::new(self.game_size, self.size.x, self.size.y);
+        // Before the pointer maps into the app's pixels.
+        self.view = refit(self.fit, &mut self.game_size, self.size, stage);
 
         for ev in platform.take_key_events() {
             let key = Key::from_evdev(ev.code);
@@ -1398,7 +1424,7 @@ impl Window {
         platform.running
     }
 
-    /// Draw `stage`'s draws, letterboxed, and its status line, then show
+    /// Draw `stage`'s draws, fit to the window, and its status line, then show
     /// the frame. It waits for the display, which paces the app's loop.
     pub fn present<A>(&mut self, stage: &Stage<A>) -> Result<(), String> {
         let scale = self.platform().map_or(1.0, |p| p.scale() as f32);
@@ -1776,5 +1802,65 @@ mod tests {
         };
         assert!(mouse_events(&held, |b| b == MouseButton::Left).is_empty());
         assert_eq!(mouse_events(&held, |_| false).len(), 1);
+    }
+
+    fn config(fit: Fit) -> Config<u8> {
+        Config {
+            title: "test",
+            app_id: "stage.test",
+            window: (1280, 720),
+            fit,
+            width: 640.0,
+            height: 480.0,
+            clear: [0.0; 4],
+            filter: Filter::Linear,
+            images: "images",
+            audio: "audio",
+            font: None,
+            fallback_fonts: &[],
+            volume: 1.0,
+            bindings: |_| {},
+            quit: &[],
+        }
+    }
+
+    #[test]
+    fn a_window_fit_is_the_window_divided_by_the_ui_scale() {
+        use crate::Engine;
+        let mut stage = Stage::new(&config(Fit::Window), crate::Vfs::new(), false);
+        let window = Point::new(1280.0, 720.0);
+        let mut size = (0.0, 0.0);
+        let view = refit(Fit::Window, &mut size, window, &mut stage);
+        assert_eq!(stage.size(), (1280.0, 720.0));
+        assert_eq!((view.scale, view.x, view.y), (1.0, 0.0, 0.0));
+
+        stage.set_ui_scale(Some(1.25));
+        let view = refit(Fit::Window, &mut size, window, &mut stage);
+        assert_eq!(stage.size(), (1024.0, 576.0));
+        assert_eq!((view.scale, view.x, view.y), (1.25, 0.0, 0.0));
+        // The pointer at the window's far corner is the app's far corner.
+        assert_eq!(view.to_game(1280.0, 720.0), (1024.0, 576.0));
+
+        // The desktop's scale is used until the app sets its own.
+        stage.set_ui_scale(None);
+        stage.desktop_ui_scale = 2.0;
+        refit(Fit::Window, &mut size, window, &mut stage);
+        assert_eq!(stage.size(), (640.0, 360.0));
+    }
+
+    #[test]
+    fn a_letterbox_keeps_its_size_whatever_the_ui_scale() {
+        use crate::Engine;
+        let mut stage = Stage::new(&config(Fit::Letterbox), crate::Vfs::new(), false);
+        stage.set_ui_scale(Some(2.0));
+        let mut size = (640.0, 480.0);
+        let view = refit(
+            Fit::Letterbox,
+            &mut size,
+            Point::new(1280.0, 720.0),
+            &mut stage,
+        );
+        assert_eq!(stage.size(), (640.0, 480.0));
+        assert_eq!((view.scale, view.x, view.y), (1.5, 160.0, 0.0));
     }
 }

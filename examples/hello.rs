@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use stage::input::{Button, InputMap, Key, Stick};
-use stage::{Clock, Config, Draw, Engine, Filter, Stage, Vfs, Window};
+use stage::{Clock, Config, Draw, Engine, Filter, Fit, Stage, Vfs, Window};
 
 /// What the player can do.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -35,6 +35,7 @@ const CONFIG: Config<Action> = Config {
     title: "Hello",
     app_id: "stage.hello",
     window: (640, 360),
+    fit: Fit::Letterbox,
     width: 320.0,
     height: 180.0,
     clear: [0.08, 0.09, 0.12, 1.0],

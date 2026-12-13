@@ -28,8 +28,9 @@
 //! ```
 //!
 //! App code written against the [`Engine`] trait rather than [`Stage`] can
-//! run on another implementation of it. Draws are in the app's own
-//! resolution, which the window letterboxes.
+//! run on another implementation of it. Draws are in the app's own pixels:
+//! a fixed resolution the window letterboxes, or the whole window divided
+//! by a UI scale (see [`Fit`]).
 //!
 //! # Platforms
 //!
@@ -103,8 +104,9 @@ pub mod vg;
 pub mod window;
 
 pub use app::{
-    Align, BlendMode, Config, Draw, Engine, Filter, Group, Label, Material, Mesh2d, MeshVertex,
-    Pointer, Ruby, Shade, Sprite, Stage, Status, View2d, MATERIAL_PARAMS,
+    Align, BlendMode, Config, Draw, Engine, Filter, Fit, Group, Label, Material, Mesh2d,
+    MeshVertex, Pointer, Ruby, Shade, Sprite, Stage, Status, View2d, MATERIAL_PARAMS, MAX_UI_SCALE,
+    MIN_UI_SCALE,
 };
 pub use audio::{Audio, Bus, Mixer, Play, SoundHandle, SoundSource};
 pub use clock::{Clock, FixedStep, GameClock};
