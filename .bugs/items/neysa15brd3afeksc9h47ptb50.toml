@@ -18,6 +18,12 @@ look.
 - A 2D camera with spring follow, zoom easing and world limits."""
 author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 severity = 1
-state = "open"
+state = "closed"
+resolution = "done"
 created_at = "2026-12-13T02:14:38.662977565Z"
-updated_at = "2026-12-13T02:14:38.662992914Z"
+updated_at = "2026-12-13T02:46:25.857224450Z"
+
+[[notes]]
+timestamp = "2026-12-13T02:46:25.855702008Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = "Done: materials with 112 bytes of parameters (128 of push constants less the viewport) and a second texture, post chain, nested groups with reduced resolution, four blend modes, Gaussian blur material, sprites, shapes, nine-patch, labels with wrap, fit, reveal and ruby, a spring-following 2D camera. The rounded-rect, shadow and line SDFs were already in the batcher. Gaps filed separately."

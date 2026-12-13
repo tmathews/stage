@@ -1,0 +1,16 @@
+id = "nn1vjtefph5y31ga3hq86pqxf8"
+kind = "todo"
+title = "Text measuring for app layout"
+description = """
+Apps can't measure text: measuring needs the backend's font system, and
+the Engine trait has no call for it. Labels wrap, fit and place readings
+on their own, but an app laying out a menu around text needs widths.
+
+- Expose a measure call (width, line count, substring rectangles).
+- Latin text that follows CJK in one run draws in the CJK fallback face,
+  so its weight changes mid-line."""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 2
+state = "open"
+created_at = "2026-12-13T02:46:25.861470024Z"
+updated_at = "2026-12-13T02:46:25.861484351Z"

@@ -1,0 +1,12 @@
+id = "zwyrmc7ays54n1pps49w586acm"
+kind = "todo"
+title = "2D layers as masks and multi-pass blur"
+description = """
+Groups composite onto what's beneath, but can't yet be kept as a texture
+for a later draw to sample (a mask, a dissolve pattern). Blur is one
+49-tap Gaussian pass; a downsample chain would widen it cheaply."""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 3
+state = "open"
+created_at = "2026-12-13T02:46:25.862669320Z"
+updated_at = "2026-12-13T02:46:25.862700469Z"

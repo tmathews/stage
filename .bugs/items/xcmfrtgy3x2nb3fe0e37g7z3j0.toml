@@ -1,0 +1,18 @@
+id = "xcmfrtgy3x2nb3fe0e37g7z3j0"
+kind = "todo"
+title = "3D rendering gaps: normal maps, shadows, samplers"
+description = """
+The 3D renderer covers lit, skinned, morphed models. Missing:
+
+- Normal maps, which need tangents in the vertex format.
+- Shadow maps for the directional light.
+- Per-material sampler settings; every texture samples linear and
+  repeating.
+- Animation of non-joint nodes on unskinned meshes, baked at load today.
+- Picking by depth readback; a CPU ray from the camera works now.
+- MSAA."""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 2
+state = "open"
+created_at = "2026-12-13T02:46:25.864748205Z"
+updated_at = "2026-12-13T02:46:25.864781257Z"

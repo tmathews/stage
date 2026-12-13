@@ -1,0 +1,12 @@
+id = "fne0bp1rbs0695svfsykbz0kg8"
+kind = "todo"
+title = "Asset hot reload"
+description = """
+Reload images, sounds, materials and models when their files change, for
+editing art with the game running. Needs a file watcher per platform; the
+virtual file system is the place to hook it."""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 3
+state = "open"
+created_at = "2026-12-13T02:46:25.869979935Z"
+updated_at = "2026-12-13T02:46:25.870011074Z"

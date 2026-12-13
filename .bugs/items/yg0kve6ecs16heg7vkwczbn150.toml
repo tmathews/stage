@@ -1,0 +1,12 @@
+id = "yg0kve6ecs16heg7vkwczbn150"
+kind = "bug"
+title = "Gamepad edge cases on Linux"
+description = """
+With Steam running, a pad can appear twice: the device and Steam's
+virtual one. Third-party Switch-style pads on the generic HID driver use
+their own face-button order. Rumble is untested on real hardware."""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 3
+state = "open"
+created_at = "2026-12-13T02:46:28.511544081Z"
+updated_at = "2026-12-13T02:46:28.511580469Z"

@@ -20,6 +20,12 @@ replace a module rather than rework the engine.
 > second backend yet."""
 author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 severity = 0
-state = "open"
+state = "closed"
+resolution = "done"
 created_at = "2026-12-13T02:14:38.658495261Z"
-updated_at = "2026-12-13T02:14:38.658690267Z"
+updated_at = "2026-12-13T02:46:25.849659789Z"
+
+[[notes]]
+timestamp = "2026-12-13T02:46:25.847030424Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = "Done. Decision: the backend line sits at what an app describes (input events, files by name, 2D draws and 3D instances), not at a GPU abstraction. A backend without Vulkan renders those lists with its own API. The portable core type-checks for Android with none of the Linux dependencies."

@@ -1,0 +1,12 @@
+id = "6yegaae1bn1bkezsfeekwh8kbc"
+kind = "bug"
+title = "Audio device loss and voice limits"
+description = """
+When the output device goes away the mixer only logs it; it should
+reopen the default device. A play beyond 64 voices is dropped rather than
+replacing the quietest voice."""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 3
+state = "open"
+created_at = "2026-12-13T02:46:25.867809650Z"
+updated_at = "2026-12-13T02:46:25.867851238Z"

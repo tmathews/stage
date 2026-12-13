@@ -21,6 +21,12 @@ Services nearly every game needs that Stage lacks.
 - Async asset decode on worker threads with a memory budget."""
 author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 severity = 1
-state = "open"
+state = "closed"
+resolution = "done"
 created_at = "2026-12-13T02:14:38.661907817Z"
-updated_at = "2026-12-13T02:14:38.661926392Z"
+updated_at = "2026-12-13T02:46:25.854130565Z"
+
+[[notes]]
+timestamp = "2026-12-13T02:46:25.852529826Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = "Done: input snapshot with latches, evdev gamepads with rumble and hot-plug, action map saved as text, button labels and glyph names per family, game clock that skips hidden time, headless runs with scripted input and screenshots, save folders, atomic writer, settings, log file and panic backtraces, background image decoding under a budget."

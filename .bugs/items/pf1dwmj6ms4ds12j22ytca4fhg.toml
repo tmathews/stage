@@ -17,6 +17,12 @@ Give Stage enough 3D to build a game on.
   backends' formats."""
 author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 severity = 1
-state = "open"
+state = "closed"
+resolution = "done"
 created_at = "2026-12-13T02:14:38.663973394Z"
-updated_at = "2026-12-13T02:14:38.663991699Z"
+updated_at = "2026-12-13T02:46:25.860099316Z"
+
+[[notes]]
+timestamp = "2026-12-13T02:46:25.858327737Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = "Done: glTF loading, skeletons, clips with crossfade and masked layers, retargeting by bone name, CPU morphs, GPU skinning, lit material with cut-out and sorted blending, orbit and fly cameras with rays, procedural shapes, shader build step. Picking is a CPU ray for now; depth readback and the other gaps are filed separately."
