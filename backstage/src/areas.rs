@@ -9,7 +9,8 @@
 //!
 //! Each area shows one of the game's kinds of editor, by its own number.
 //! The user changes what an area shows, splits it in two, or closes it into
-//! its neighbour from a menu on its header, so the layout is theirs.
+//! its neighbour from a menu on its header, and drags an area by its header
+//! to swap it with another or dock it beside one, so the layout is theirs.
 
 use crate::Rect;
 
@@ -115,6 +116,78 @@ impl Areas {
         }
     }
 
+    /// What the `n`th area shows.
+    pub fn kind(&mut self, n: usize) -> Option<usize> {
+        match self.nth(n) {
+            Some(Areas::Area(k)) => Some(*k),
+            _ => None,
+        }
+    }
+
+    /// Each area's place in `r`, with `gap` between: as the frame lays
+    /// them out, without the borders that move them.
+    pub fn layout(&self, r: Rect, gap: f32) -> Vec<Placed> {
+        let mut out = Vec::with_capacity(self.count());
+        self.lay(r, gap, &mut out);
+        out
+    }
+
+    fn lay(&self, r: Rect, gap: f32, out: &mut Vec<Placed>) {
+        match self {
+            Areas::Area(kind) => out.push(Placed {
+                index: out.len(),
+                kind: *kind,
+                r,
+            }),
+            Areas::Split {
+                split,
+                ratio,
+                first,
+                second,
+            } => {
+                let (a, _, b) = divide(*split, *ratio, r, gap);
+                first.lay(a, gap, out);
+                second.lay(b, gap, out);
+            }
+        }
+    }
+
+    /// Move the `from`th area where it's dropped. The space it leaves goes
+    /// to its neighbour, as when it's closed.
+    pub fn move_area(&mut self, from: usize, to: Drop) {
+        let Some(kind) = self.kind(from) else {
+            return;
+        };
+        match to {
+            Drop::Swap(other) => {
+                if let Some(theirs) = self.kind(other).filter(|_| other != from) {
+                    self.set_kind(from, theirs);
+                    self.set_kind(other, kind);
+                }
+            }
+            Drop::Beside(other, side) => {
+                if other == from || other >= self.count() || self.count() < 2 {
+                    return;
+                }
+                self.close_area(from);
+                // Closing renumbers the areas after it.
+                let other = if other > from { other - 1 } else { other };
+                if let Some(node) = self.nth(other) {
+                    let old = std::mem::replace(node, Areas::Area(0));
+                    *node = docked(old, kind, side, 0.5);
+                }
+            }
+            Drop::Edge(side) => {
+                if self.count() < 2 {
+                    return;
+                }
+                self.close_area(from);
+                let rest = std::mem::replace(self, Areas::Area(0));
+                *self = docked(rest, kind, side, EDGE_SHARE);
+            }
+        }
+    }
+
     /// The tree as text, for saving: `area 2` is an area showing editor 2,
     /// and `across 0.7 (...) (...)` or `down 0.5 (...) (...)` a split.
     pub fn to_text(&self) -> String {
@@ -157,6 +230,18 @@ impl Areas {
     }
 }
 
+/// `old` split to make room for an area showing `kind` on its `side`,
+/// the new area taking `share` of it.
+fn docked(old: Areas, kind: usize, side: Side, share: f32) -> Areas {
+    let new = Areas::Area(kind);
+    match side {
+        Side::Left => Areas::split(Split::Across, share, new, old),
+        Side::Right => Areas::split(Split::Across, 1.0 - share, old, new),
+        Side::Top => Areas::split(Split::Down, share, new, old),
+        Side::Bottom => Areas::split(Split::Down, 1.0 - share, old, new),
+    }
+}
+
 fn parse_node(
     words: &mut std::iter::Peekable<std::vec::IntoIter<String>>,
 ) -> Result<Areas, String> {
@@ -195,6 +280,29 @@ fn parse_node(
         w => Err(format!("{w:?} isn't an area or a split")),
     }
 }
+
+/// A side of an area, or of the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// Where a dragged area is dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drop {
+    /// On another area's middle: the two change places.
+    Swap(usize),
+    /// Near one of another area's sides: it takes that half of the area.
+    Beside(usize, Side),
+    /// Near the window's side: it runs the whole length of that side.
+    Edge(Side),
+}
+
+/// How much of the window an area docked along its edge takes.
+const EDGE_SHARE: f32 = 0.3;
 
 /// Where an area is this frame: its number in the layout, the editor it
 /// shows, and its box.
@@ -249,6 +357,48 @@ mod tests {
         assert_eq!(Areas::parse(&text), Ok(t));
         assert!(Areas::parse("across 0.5 (area 0)").is_err());
         assert!(Areas::parse("area x").is_err());
+    }
+
+    #[test]
+    fn a_dragged_area_swaps_or_docks() {
+        // Viewport (0) over the log (1), beside properties (2).
+        let mut t = three();
+        t.move_area(1, Drop::Swap(2));
+        assert_eq!(
+            t.to_text(),
+            "across 0.7000 (down 0.7500 (area 0) (area 2)) (area 1)"
+        );
+        // The properties dock to the viewport's left, leaving the right
+        // side's space to the column they were beside.
+        let mut t = three();
+        t.move_area(2, Drop::Beside(0, Side::Left));
+        assert_eq!(
+            t.to_text(),
+            "down 0.7500 (across 0.5000 (area 2) (area 0)) (area 1)"
+        );
+        // Docked along the window's bottom, under everything else.
+        let mut t = three();
+        t.move_area(0, Drop::Edge(Side::Bottom));
+        assert_eq!(
+            t.to_text(),
+            "down 0.7000 (across 0.7000 (area 1) (area 2)) (area 0)"
+        );
+        // Onto itself, or with nowhere to go, nothing moves.
+        let mut t = three();
+        t.move_area(1, Drop::Beside(1, Side::Top));
+        t.move_area(1, Drop::Swap(1));
+        assert_eq!(t, three());
+        let mut one = Areas::area(4);
+        one.move_area(0, Drop::Edge(Side::Left));
+        assert_eq!(one, Areas::area(4));
+    }
+
+    #[test]
+    fn layout_numbers_areas_in_order() {
+        let boxes = three().layout(Rect::new(0.0, 0.0, 102.0, 42.0), 2.0);
+        let kinds: Vec<_> = boxes.iter().map(|p| (p.index, p.kind)).collect();
+        assert_eq!(kinds, vec![(0, 0), (1, 1), (2, 2)]);
+        assert_eq!(boxes[2].r.x, 72.0);
     }
 
     #[test]

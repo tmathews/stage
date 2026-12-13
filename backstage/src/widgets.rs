@@ -742,3 +742,30 @@ pub fn dots<A>(p: &mut Painter<A>, r: Rect, lit: bool) {
         p.fill(dot, color, d * 0.5, Corners::ALL);
     }
 }
+
+/// A small tag with `title` beside the pointer at `(x, y)`, for something
+/// being dragged.
+pub fn drag_tag<A>(p: &mut Painter<A>, x: f32, y: f32, title: &str) {
+    let t = p.theme;
+    let m = t.metrics;
+    let w = p.text_width(title) + m.pad * 2.0;
+    let r = Rect::new(x + 12.0, y + 12.0, w, m.row);
+    p.draw(stage::Draw::Shadow {
+        x: r.x,
+        y: r.y + 2.0,
+        w: r.w,
+        h: r.h,
+        blur: 8.0,
+        color: 0x000000,
+        alpha: 0.5,
+    });
+    p.shaded(
+        r,
+        t.area_header,
+        t.area_header,
+        Some(t.area_border),
+        m.radius,
+        Corners::ALL,
+    );
+    p.text(r, title, t.text, Align::Center);
+}

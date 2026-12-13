@@ -63,7 +63,13 @@ side by side or one above the other, and each area shows one of the
 game's kinds of editor by its number. The user drags the gaps between
 areas to move the splits. The three dots at a header's right, or a right
 click anywhere on it, open a menu that changes what an area shows, splits
-it in two or closes it into its neighbour. The tree
+it in two or closes it into its neighbour.
+
+An area also moves by dragging its header. Dropped on another area's
+middle, the two change places. Dropped near one of another area's sides,
+it takes that half of it. Dropped at the window's side, it runs the whole
+length of that side. Where it would land is lit while it's dragged, and
+Escape lets it go where it was. The tree
 saves as a line of text, so the layout can be kept with the game's
 settings.
 

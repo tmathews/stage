@@ -17,6 +17,11 @@ use crate::paint::{Painter, Rect};
 use crate::widgets::{self, State};
 use crate::{Color, Theme};
 
+/// How near the window's side, in app pixels, a dragged area docks along
+/// it. The pointer stops at the side, so a thin band is easy to reach and
+/// leaves the headers along the top to their areas.
+const EDGE_DOCK: f32 = 8.0;
+
 /// How far the pointer moves, in app pixels, before a press on a number
 /// becomes a drag rather than a click.
 const DRAG_START: f32 = 3.0;
@@ -205,6 +210,8 @@ pub struct Ui {
     menu: Option<Menu>,
     menu_seen: bool,
     folded: HashSet<Id>,
+    /// An area being dragged by its header.
+    area_drag: Option<AreaDrag>,
     scrolls: HashMap<Id, Scroll>,
 }
 
@@ -223,6 +230,7 @@ impl Ui {
             menu: None,
             menu_seen: false,
             folded: HashSet::new(),
+            area_drag: None,
             scrolls: HashMap::new(),
         })
     }
@@ -257,6 +265,16 @@ impl Ui {
     pub fn typing(&self) -> bool {
         self.edit.is_some()
     }
+}
+
+/// An area pressed by its header: which, its title for the tag that
+/// follows the pointer, where the press was, and whether it has moved far
+/// enough to be a drag.
+struct AreaDrag {
+    from: usize,
+    title: String,
+    press: (f32, f32),
+    moving: bool,
 }
 
 /// A box widgets are laid out down, and how far down they've reached.
@@ -899,9 +917,91 @@ impl<'a, A> Frame<'a, A> {
     /// them, and return each area's box in order. Draws only the borders
     /// being hovered or dragged; [`Frame::area`] draws an area itself.
     pub fn areas(&mut self, areas: &mut crate::Areas, r: Rect) -> Vec<crate::areas::Placed> {
+        let gap = self.p.theme.metrics.area_gap;
+        // A drag let go moves its area before this frame's layout.
+        let drop = self.drag_area(areas, r, gap);
         let mut out = Vec::with_capacity(areas.count());
         self.split_node(areas, r, 1, &mut out);
+        if let Some((to, title)) = drop {
+            self.show_drop(r, gap, areas, to, &title);
+        }
         out
+    }
+
+    /// Follow an area dragged by its header: where it would land, and on
+    /// release, move it there. Returns where it would land while still
+    /// held, with its title, for the preview.
+    fn drag_area(
+        &mut self,
+        areas: &mut crate::Areas,
+        screen: Rect,
+        gap: f32,
+    ) -> Option<(crate::areas::Drop, String)> {
+        let (x, y) = (self.input.x, self.input.y);
+        let drag = self.ui.area_drag.as_mut()?;
+        if !drag.moving {
+            let (dx, dy) = (x - drag.press.0, y - drag.press.1);
+            drag.moving = dx.abs().max(dy.abs()) > DRAG_START && areas.count() > 1;
+        }
+        let (from, moving, title) = (drag.from, drag.moving, drag.title.clone());
+        let to = drop_at(&areas.layout(screen, gap), screen, from, x, y, EDGE_DOCK);
+        if self.input.key(Key::Escape) {
+            self.ui.area_drag = None;
+            return None;
+        }
+        if !self.input.down || self.input.released {
+            self.ui.area_drag = None;
+            if let (true, Some(to)) = (moving, to) {
+                areas.move_area(from, to);
+            }
+            return None;
+        }
+        if !moving {
+            return None;
+        }
+        self.cursor = Cursor::Grabbing;
+        Some((to?, title))
+    }
+
+    /// Light where a dragged area would land, over everything, and tag the
+    /// pointer with its title.
+    fn show_drop(
+        &mut self,
+        screen: Rect,
+        gap: f32,
+        areas: &crate::Areas,
+        to: crate::areas::Drop,
+        title: &str,
+    ) {
+        use crate::areas::{Drop, Side};
+        let boxes = areas.layout(screen, gap);
+        let half = |r: Rect, side: Side, share: f32| match side {
+            Side::Left => Rect::new(r.x, r.y, r.w * share, r.h),
+            Side::Right => Rect::new(r.right() - r.w * share, r.y, r.w * share, r.h),
+            Side::Top => Rect::new(r.x, r.y, r.w, r.h * share),
+            Side::Bottom => Rect::new(r.x, r.bottom() - r.h * share, r.w, r.h * share),
+        };
+        let lit = match to {
+            Drop::Swap(n) => boxes.get(n).map(|b| b.r),
+            Drop::Beside(n, side) => boxes.get(n).map(|b| half(b.r, side, 0.5)),
+            Drop::Edge(side) => Some(half(screen, side, 0.3)),
+        };
+        self.p.set_on_top(true);
+        if let Some(r) = lit {
+            let t = self.p.theme;
+            let accent = t.accent;
+            let radius = t.metrics.panel_radius;
+            self.p.shaded(
+                r,
+                accent.with_alpha(0.22),
+                accent.with_alpha(0.22),
+                Some(accent),
+                radius,
+                Corners::ALL,
+            );
+        }
+        widgets::drag_tag(&mut self.p, self.input.x, self.input.y, title);
+        self.p.set_on_top(false);
     }
 
     fn split_node(
@@ -1067,6 +1167,18 @@ impl<'a, A> Frame<'a, A> {
         let open = self.ui.menu.as_ref().is_some_and(|m| m.id == id);
         let hover = dots.contains(self.input.x, self.input.y) && !self.covered();
         widgets::dots(&mut self.p, dots, hover || open);
+        // The header, but for its dots, is where the area is grabbed.
+        let grab = Rect::new(header.x, header.y, dots.x - header.x, header.h);
+        let drag_id = Id::ROOT.child(("area drag", placed.index));
+        let resp = self.interact(drag_id, grab);
+        if resp.pressed && self.ui.area_drag.is_none() {
+            self.ui.area_drag = Some(AreaDrag {
+                from: placed.index,
+                title: title.to_string(),
+                press: (self.input.x, self.input.y),
+                moving: false,
+            });
+        }
         match self.context_menu(id, header, Some(dots), &names, placed.kind) {
             Some(k) if k < kinds.len() => areas.set_kind(placed.index, k),
             Some(k) if k == kinds.len() => areas.split_area(placed.index, crate::Split::Across),
@@ -1420,6 +1532,56 @@ impl<'a, A> Frame<'a, A> {
         widgets::panel_outline(&mut self.p, r);
         self.region().y = bottom + m.gap * 2.0;
     }
+}
+
+/// Where an area dragged from `from` lands with the pointer at `(x, y)`,
+/// given every area's box: along the window's side when within `edge` of
+/// it, else beside the area under the pointer when in its outer quarter
+/// on a side, else swapped with it. Nowhere over the area itself.
+fn drop_at(
+    boxes: &[crate::areas::Placed],
+    screen: Rect,
+    from: usize,
+    x: f32,
+    y: f32,
+    edge: f32,
+) -> Option<crate::areas::Drop> {
+    use crate::areas::{Drop, Side};
+    // The side of `r` the pointer is nearest, if it's within the limit
+    // that side's length gives.
+    let nearest = |r: Rect, limit: &dyn Fn(f32) -> f32| {
+        [
+            (x - r.x, Side::Left, r.w),
+            (r.right() - x, Side::Right, r.w),
+            (y - r.y, Side::Top, r.h),
+            (r.bottom() - y, Side::Bottom, r.h),
+        ]
+        .into_iter()
+        .filter(|&(d, _, span)| d < limit(span))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, side, _)| side)
+    };
+    // The band runs out to the window's own side, past the gap round the
+    // areas, where the pointer stops.
+    let reach = Rect::new(
+        screen.x - edge,
+        screen.y - edge,
+        screen.w + edge * 2.0,
+        screen.h + edge * 2.0,
+    );
+    if reach.contains(x, y) {
+        if let Some(side) = nearest(screen, &|_| edge) {
+            return Some(Drop::Edge(side));
+        }
+    }
+    let over = boxes.iter().find(|b| b.r.contains(x, y))?;
+    if over.index == from {
+        return None;
+    }
+    Some(match nearest(over.r, &|span| span * 0.25) {
+        Some(side) => Drop::Beside(over.index, side),
+        None => Drop::Swap(over.index),
+    })
 }
 
 /// The byte nearest `x` in `text` as a field in `r` shows it, scrolled
@@ -1992,6 +2154,44 @@ mod tests {
             &mut areas,
         );
         assert!(ui.menu.is_none(), "a second click closes it");
+    }
+
+    #[test]
+    fn an_area_dragged_by_its_header_swaps_or_stays() {
+        let (mut stage, mut ui) = setup();
+        let two = || {
+            crate::Areas::split(
+                crate::Split::Across,
+                0.5,
+                crate::Areas::area(0),
+                crate::Areas::area(1),
+            )
+        };
+        let screen = Rect::new(0.0, 0.0, 402.0, 300.0);
+        let run = |stage: &mut Stage<u8>, ui: &mut Ui, ev: &[InputEvent], a: &mut crate::Areas| {
+            frame_areas(stage, ui, ev, a, screen);
+        };
+        let h = ui.theme.metrics.area_header;
+        let header = to(40.0, h * 0.5);
+        // Onto the other's middle: they change places.
+        let mut areas = two();
+        run(
+            &mut stage,
+            &mut ui,
+            &[header.clone(), button(true)],
+            &mut areas,
+        );
+        run(&mut stage, &mut ui, &[to(150.0, 100.0)], &mut areas);
+        run(&mut stage, &mut ui, &[to(300.0, 150.0)], &mut areas);
+        run(&mut stage, &mut ui, &[button(false)], &mut areas);
+        assert_eq!(areas.to_text(), "across 0.5000 (area 1) (area 0)");
+        // Escape lets go without moving it.
+        let mut areas = two();
+        run(&mut stage, &mut ui, &[header, button(true)], &mut areas);
+        run(&mut stage, &mut ui, &[to(300.0, 150.0)], &mut areas);
+        run(&mut stage, &mut ui, &key(Key::Escape), &mut areas);
+        run(&mut stage, &mut ui, &[button(false)], &mut areas);
+        assert_eq!(areas, two());
     }
 
     #[test]
