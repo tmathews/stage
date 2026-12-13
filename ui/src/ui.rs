@@ -148,16 +148,22 @@ enum Typed {
     Cancelled,
 }
 
-/// An open menu, and where its list was last drawn.
+/// An open popup (a menu's list or a colour picker), where it was last
+/// drawn, and the field it opened from.
 struct Menu {
     id: Id,
     list: Rect,
     field: Rect,
+    /// A picker's colour as hue, saturation and value, kept so a hue
+    /// survives the colour going grey or black.
+    hsv: [f32; 3],
 }
 
 /// The interface's state between frames.
 pub struct Ui {
     pub theme: Theme,
+    /// The toolkit's own icons, for a game's tabs and toggles too.
+    pub icons: crate::Icons,
     font: FontId,
     /// The widget being pressed or dragged, and whether it was drawn this
     /// frame; one that stops being drawn lets go.
@@ -176,6 +182,7 @@ impl Ui {
     pub fn new<A>(engine: &mut dyn Engine<A>, theme: Theme) -> Result<Ui, String> {
         Ok(Ui {
             theme,
+            icons: crate::Icons::load(engine),
             font: crate::font(engine)?,
             active: None,
             active_seen: false,
@@ -205,6 +212,7 @@ impl Ui {
             slots: VecDeque::new(),
             panels: Vec::new(),
             over: false,
+            in_popup: false,
         }
     }
 
@@ -253,6 +261,9 @@ pub struct Frame<'a, A> {
     panels: Vec<OpenPanel>,
     /// Whether the pointer is over the interface.
     over: bool,
+    /// Whether widgets are being drawn inside the open popup, where it
+    /// doesn't cover them.
+    in_popup: bool,
 }
 
 impl<'a, A> Frame<'a, A> {
@@ -379,10 +390,12 @@ impl<'a, A> Frame<'a, A> {
     /// Whether an open menu's list covers the pointer, so what's beneath
     /// it can't take it.
     fn covered(&self) -> bool {
-        self.ui
-            .menu
-            .as_ref()
-            .is_some_and(|m| m.list.contains(self.input.x, self.input.y))
+        !self.in_popup
+            && self
+                .ui
+                .menu
+                .as_ref()
+                .is_some_and(|m| m.list.contains(self.input.x, self.input.y))
     }
 
     fn interact(&mut self, id: Id, r: Rect) -> Response {
@@ -608,6 +621,19 @@ impl<'a, A> Frame<'a, A> {
     pub fn text(&mut self, label: &str, text: &mut String) -> bool {
         let id = self.id_of(label);
         let (r, corners, _) = self.place(label);
+        self.text_in(id, r, corners, text, false)
+    }
+
+    /// A text field in `r`. A click puts the caret where it lands, or
+    /// with `whole`, chooses all the text, for a short code typed afresh.
+    fn text_in(
+        &mut self,
+        id: Id,
+        r: Rect,
+        corners: Corners,
+        text: &mut String,
+        whole: bool,
+    ) -> bool {
         if self.editing(id) {
             return match self.type_into(id, r, corners) {
                 Typed::Done(s) => {
@@ -621,7 +647,7 @@ impl<'a, A> Frame<'a, A> {
         let resp = self.interact(id, r);
         if resp.clicked {
             self.start_edit(id, text.clone());
-            if let Some(e) = &mut self.ui.edit {
+            if let Some(e) = self.ui.edit.as_mut().filter(|_| !whole) {
                 e.all = false;
                 e.caret = caret_at(&mut self.p, r, &e.text, self.input.x);
             }
@@ -749,8 +775,13 @@ impl<'a, A> Frame<'a, A> {
         // Opens on press, so a drag down the list and a release picks.
         if !open && over_field && self.input.pressed && self.ui.active.is_none() {
             let h = options.len() as f32 * m.row + m.gap * 2.0;
-            let list = Rect::new(r.x, r.bottom() + 2.0, r.w, h);
-            self.ui.menu = Some(Menu { id, list, field: r });
+            let list = self.popup_box(r, r.w, h);
+            self.ui.menu = Some(Menu {
+                id,
+                list,
+                field: r,
+                hsv: [0.0; 3],
+            });
         }
         let mut changed = false;
         let hover = over_field && self.ui.active.is_none();
@@ -791,6 +822,126 @@ impl<'a, A> Frame<'a, A> {
         self.p.set_on_top(false);
         if close {
             self.ui.menu = None;
+        }
+        changed
+    }
+
+    /// Where a popup `w` by `h` opens from `field`: below it, or above
+    /// when there's no room below, and moved in from the window's sides.
+    fn popup_box(&mut self, field: Rect, w: f32, h: f32) -> Rect {
+        let (sw, sh) = self.p.engine().size();
+        let edge = self.p.theme.metrics.gap;
+        let below = field.bottom() + 2.0;
+        let y = if below + h > sh - edge && field.y - 2.0 - h >= edge {
+            field.y - 2.0 - h
+        } else {
+            below
+        };
+        let x = field.x.min(sw - edge - w).max(edge);
+        Rect::new(x, y, w, h)
+    }
+
+    /// Tabs down the left of `r`, one per icon, each a square of the
+    /// strip's width: true when the chosen one changes.
+    pub fn tabs(&mut self, r: Rect, chosen: &mut usize, icons: &[stage::Icon]) -> bool {
+        let m = self.p.theme.metrics;
+        let side = r.w;
+        let mut changed = false;
+        for (i, &icon) in icons.iter().enumerate() {
+            let id = self.id_of(("tab", i));
+            let t = Rect::new(r.x, r.y + i as f32 * (side + m.gap), side, side);
+            let resp = self.interact(id, t);
+            if resp.pressed && *chosen != i {
+                *chosen = i;
+                changed = true;
+            }
+            widgets::tab_icon(&mut self.p, t, icon, *chosen == i, Self::state(resp));
+        }
+        changed
+    }
+
+    /// An icon that's on or off, such as whether a thing shows: true when
+    /// clicked, having flipped `on`. Named by `name`, which isn't shown.
+    pub fn icon_toggle(&mut self, name: &str, icon: stage::Icon, on: &mut bool) -> bool {
+        let id = self.id_of(name);
+        let m = self.p.theme.metrics;
+        let (r, _, _) = self.place("");
+        let r = Rect::new(r.x, r.y, m.row.min(r.w), r.h);
+        let resp = self.interact(id, r);
+        if resp.clicked {
+            *on = !*on;
+        }
+        widgets::icon_toggle(&mut self.p, r, icon, *on, Self::state(resp));
+        resp.clicked
+    }
+
+    /// A colour, picked from a square of shades and a bar of hues that
+    /// opens on a click, or typed as hex: true while it changes.
+    pub fn color(&mut self, label: &str, c: &mut crate::Color) -> bool {
+        let id = self.id_of(label);
+        let (r, corners, _) = self.place(label);
+        let m = self.p.theme.metrics;
+        let open = self.ui.menu.as_ref().is_some_and(|m| m.id == id);
+        let resp = self.interact(id, r);
+        if resp.clicked && open {
+            self.ui.menu = None;
+        } else if resp.clicked {
+            let w = r.w.max(m.row * 9.0);
+            let h = w - m.row * 0.8 + m.row + m.gap * 2.0;
+            self.ui.menu = Some(Menu {
+                id,
+                list: self.popup_box(r, w, h),
+                field: r,
+                hsv: c.to_hsv(),
+            });
+        }
+        widgets::swatch(&mut self.p, r, corners, *c, Self::state(resp));
+        let Some(menu) = self.ui.menu.as_ref().filter(|m| m.id == id) else {
+            return false;
+        };
+        self.ui.menu_seen = true;
+        let (list, field, mut hsv) = (menu.list, menu.field, menu.hsv);
+        let (x, y) = (self.input.x, self.input.y);
+        if list.contains(x, y) {
+            self.over = true;
+        }
+        let mut changed = false;
+        self.in_popup = true;
+        self.p.set_on_top(true);
+        let l = widgets::picker_layout(&self.p, list);
+        let sq = self.interact(id.child("square"), l.square);
+        if sq.held {
+            hsv[1] = ((x - l.square.x) / l.square.w).clamp(0.0, 1.0);
+            hsv[2] = 1.0 - ((y - l.square.y) / l.square.h).clamp(0.0, 1.0);
+            changed = true;
+        }
+        let hue = self.interact(id.child("hue"), l.hue);
+        if hue.held {
+            hsv[0] = ((y - l.hue.y) / l.hue.h).clamp(0.0, 0.9999) * 360.0;
+            changed = true;
+        }
+        if changed {
+            *c = crate::Color::from_hsv(hsv, c.alpha());
+        }
+        widgets::picker(&mut self.p, list, hsv);
+        let mut hex = c.to_hex();
+        let typing = self.ui.edit.is_some();
+        if self.text_in(id.child("hex"), l.hex, Corners::ALL, &mut hex, true) {
+            if let Some(typed) = crate::Color::parse_hex(&hex, c.alpha()) {
+                *c = typed;
+                hsv = typed.to_hsv();
+                changed = true;
+            }
+        }
+        self.p.set_on_top(false);
+        self.in_popup = false;
+        let away = self.input.pressed && !list.contains(x, y) && !field.contains(x, y);
+        // Escape while typing the hex cancels the typing alone.
+        let escape = self.input.key(Key::Escape) && !typing;
+        if away || escape {
+            self.ui.menu = None;
+        } else if let Some(m) = self.ui.menu.as_mut() {
+            m.hsv = hsv;
         }
         changed
     }
@@ -1064,6 +1215,76 @@ mod tests {
         );
         assert!(folded < open, "{folded} {open}");
         assert!(!on);
+    }
+
+    #[test]
+    fn a_colour_is_picked_in_its_square_and_typed_as_hex() {
+        let (mut stage, mut ui) = setup();
+        let mut c = crate::Color::rgb(0x4B7FD1);
+        let hue = c.to_hsv()[0];
+        let run = |stage: &mut Stage<u8>, ui: &mut Ui, ev: &[InputEvent], c: &mut crate::Color| {
+            frame(stage, ui, ev, |f| {
+                f.color("Tint", c);
+            });
+        };
+        run(
+            &mut stage,
+            &mut ui,
+            &[to(FIELD.0, FIELD.1), button(true), button(false)],
+            &mut c,
+        );
+        let list = ui.menu.as_ref().map(|m| m.list).expect("open");
+        // The square's top right: the pure hue, as bright as it goes.
+        let probe = Painter::new(&mut stage, ui.theme, ui.font);
+        let l = widgets::picker_layout(&probe, list);
+        probe.finish();
+        let corner = to(l.square.right() - 0.5, l.square.y + 0.5);
+        run(&mut stage, &mut ui, &[corner, button(true)], &mut c);
+        run(&mut stage, &mut ui, &[button(false)], &mut c);
+        let [h, s, v] = c.to_hsv();
+        assert!((h - hue).abs() < 2.0 && s > 0.98 && v > 0.98, "{h} {s} {v}");
+
+        // Typing a hex, Escape cancels the typing but leaves it open.
+        let hex = to(l.hex.x + 10.0, l.hex.y + 5.0);
+        run(
+            &mut stage,
+            &mut ui,
+            &[hex, button(true), button(false)],
+            &mut c,
+        );
+        run(&mut stage, &mut ui, &key(Key::Escape), &mut c);
+        assert!(ui.menu.is_some() && ui.edit.is_none());
+        run(&mut stage, &mut ui, &[button(true), button(false)], &mut c);
+        run(
+            &mut stage,
+            &mut ui,
+            &[InputEvent::Text("#102030".into())],
+            &mut c,
+        );
+        run(&mut stage, &mut ui, &key(Key::Enter), &mut c);
+        assert_eq!(c, crate::Color::rgb(0x102030));
+        // A press elsewhere closes it.
+        run(
+            &mut stage,
+            &mut ui,
+            &[to(5.0, 590.0), button(true), button(false)],
+            &mut c,
+        );
+        assert!(ui.menu.is_none());
+    }
+
+    #[test]
+    fn a_tab_is_chosen_on_press() {
+        let (mut stage, mut ui) = setup();
+        let icons = ui.icons;
+        let mut tab = 0;
+        let strip = Rect::new(0.0, 0.0, 28.0, 200.0);
+        let gap = ui.theme.metrics.gap;
+        let second = to(10.0, 28.0 + gap + 10.0);
+        frame(&mut stage, &mut ui, &[second, button(true)], |f| {
+            f.tabs(strip, &mut tab, &[icons.object, icons.material]);
+        });
+        assert_eq!(tab, 1);
     }
 
     #[test]

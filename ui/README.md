@@ -44,6 +44,9 @@ game's own values in place.
 | Text | Typed into after a click; Enter or a click elsewhere confirms it |
 | Menu | Opens a list on press; a release over a choice picks it |
 | Choice | Joined toggles, one of which is on |
+| Colour | A swatch; a click opens a picker of shades, hues and a hex field |
+| Tabs | Icons down an area's side, choosing what the area shows |
+| Icon toggle | An icon that's on or off, such as whether a thing shows |
 
 While a field is being typed into, `Ui::typing` is true, so a game can
 leave the keyboard to it. `Frame::wants_input` says the same of the
@@ -71,7 +74,12 @@ outlines stay one pixel wide at any UI scale on any display.
 | Pixel scale | Screen pixels per app pixel: the display's scale times the UI scale |
 | Joined | Widgets sharing edges, with only the group's outer corners round |
 
-## Typeface
+## Typeface and Icons
 
 It embeds Inter, which is clear at small sizes. Its licence, the SIL Open
 Font License, is in the assets folder beside it.
+
+Its icons are its own line drawings on a 16-pixel grid, kept as SVG in the
+assets folder. Stage draws them at the size they're shown, so they stay
+sharp at any UI scale. A game adds its own icons the same way and uses
+them in tabs and toggles alongside the toolkit's.

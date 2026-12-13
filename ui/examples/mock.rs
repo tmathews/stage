@@ -13,7 +13,7 @@ use stage::input::{InputMap, Key};
 use stage::{Align, Config, Corners, Engine, Filter, Fit, FontId, Stage, Vfs, Window};
 use stage_ui::paint::{joined_column, joined_row, Painter, Rect};
 use stage_ui::widgets::{self, State};
-use stage_ui::Theme;
+use stage_ui::{Icons, Theme};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Action {}
@@ -88,7 +88,7 @@ fn vector(
     }
 }
 
-fn properties(p: &mut Painter<Action>, body: Rect) {
+fn properties(p: &mut Painter<Action>, body: Rect, icons: &Icons) {
     let t = p.theme;
     let m = t.metrics;
     let tabs_w = m.row + 8.0;
@@ -96,11 +96,13 @@ fn properties(p: &mut Painter<Action>, body: Rect) {
 
     // Tabs down the side, letters standing in for icons.
     let mut y = tabs.y + m.gap * 2.0;
-    for (i, name) in ["T", "M", "P", "C"].iter().enumerate() {
-        let r = Rect::new(tabs.x + 4.0, y, tabs.w - 4.0, m.row + 6.0);
+    let tab_icons = [icons.object, icons.material, icons.physics, icons.scene];
+    for (i, &icon) in tab_icons.iter().enumerate() {
+        let side = tabs.w - 4.0;
+        let r = Rect::new(tabs.x + 4.0, y, side, side);
         let s = if i == 2 { State::HOVER } else { State::IDLE };
-        widgets::tab(p, r, name, i == 0, s);
-        y += m.row + 8.0;
+        widgets::tab_icon(p, r, icon, i == 0, s);
+        y += side + m.gap;
     }
 
     let mut y = content.y + m.gap * 2.0;
@@ -249,7 +251,7 @@ fn viewport(p: &mut Painter<Action>, header: Rect, body: Rect) {
     }
 }
 
-fn draw(stage: &mut Stage<Action>, theme: &Theme, font: FontId) {
+fn draw(stage: &mut Stage<Action>, theme: &Theme, font: FontId, icons: &Icons) {
     let (w, h) = stage.size();
     let gap = theme.metrics.area_gap;
     let props_w = 340.0_f32.min(w * 0.5);
@@ -263,7 +265,7 @@ fn draw(stage: &mut Stage<Action>, theme: &Theme, font: FontId) {
     let (header, body) = widgets::area(&mut p, props);
     let title = Rect::new(header.x + theme.metrics.pad, header.y, header.w, header.h);
     p.text(title, "Properties", theme.text, Align::Left);
-    properties(&mut p, body);
+    properties(&mut p, body, icons);
     p.finish();
 }
 
@@ -293,6 +295,7 @@ fn main() -> ExitCode {
         }
     };
     let theme = Theme::dark();
+    let icons = Icons::load(&mut stage);
     while window.poll(&mut stage) {
         let step = match stage.presses() {
             p if p.contains(&Key::Equal) => 0.25,
@@ -305,7 +308,7 @@ fn main() -> ExitCode {
         }
         stage.end_tick();
         stage.clear_draws();
-        draw(&mut stage, &theme, font);
+        draw(&mut stage, &theme, font, &icons);
         if let Err(e) = window.present(&stage) {
             eprintln!("{e}");
             return ExitCode::FAILURE;

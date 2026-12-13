@@ -11,7 +11,7 @@ use std::process::ExitCode;
 
 use stage::input::{InputMap, Key};
 use stage::{Config, Draw, Engine, Filter, Fit, Stage, Vfs, Window};
-use stage_ui::{widgets, Num, Rect, Theme, Ui};
+use stage_ui::{widgets, Color, Frame, Num, Rect, Theme, Ui};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Action {}
@@ -47,12 +47,17 @@ struct Thing {
     scale: [f32; 3],
     mode: usize,
     visible: bool,
+    locked: bool,
     shadow: bool,
     mirror: usize,
     surface: usize,
+    base: Color,
     name: String,
     roughness: f32,
     opacity: f32,
+    mass: f32,
+    simulate: bool,
+    background: Color,
     resets: u32,
 }
 
@@ -64,34 +69,59 @@ impl Default for Thing {
             scale: [1.0, 1.0, 1.0],
             mode: 0,
             visible: true,
+            locked: false,
             shadow: true,
             mirror: 0,
             surface: 0,
+            base: Color::rgb(COLOURS[0]),
             name: "Crate".to_string(),
             roughness: 0.35,
             opacity: 1.0,
+            mass: 12.0,
+            simulate: false,
+            background: Color::rgb(0x28282A),
             resets: 0,
         }
     }
 }
 
-fn properties(ui: &mut Ui, stage: &mut Stage<Action>, body: Rect, t: &mut Thing) -> bool {
+/// The properties area: tabs down its side, and the chosen tab's panels.
+fn properties(
+    ui: &mut Ui,
+    stage: &mut Stage<Action>,
+    body: Rect,
+    t: &mut Thing,
+    tab: &mut usize,
+) -> bool {
     let theme = ui.theme;
+    let icons = ui.icons;
     let m = theme.metrics;
     let mut f = ui.frame(stage);
-    let (header, rest) = body.cut_top(m.area_header);
     let p = f.painter();
-    let (header, _) = widgets::area(p, Rect::new(header.x, header.y, header.w, body.h));
+    let (header, rest) = widgets::area(p, body);
     let title = Rect::new(header.x + m.pad, header.y, header.w, header.h);
-    p.text(title, "Properties", theme.text, stage::Align::Left);
+    let names = ["Object", "Material", "Physics", "Scene"];
+    p.text(title, names[*tab], theme.text, stage::Align::Left);
 
     let pad = m.gap * 2.0;
-    f.begin_region(Rect::new(
-        rest.x + pad,
-        rest.y + pad,
-        rest.w - pad * 2.0,
-        rest.h,
-    ));
+    let strip = Rect::new(rest.x + 4.0, rest.y + pad, m.row + 6.0, rest.h);
+    let tab_icons = [icons.object, icons.material, icons.physics, icons.scene];
+    f.tabs(strip, tab, &tab_icons);
+    let x = strip.right() + m.gap;
+    f.begin_region(Rect::new(x, rest.y + pad, rest.right() - x - pad, rest.h));
+    match *tab {
+        0 => object(&mut f, t, &icons),
+        1 => material(&mut f, t),
+        2 => physics(&mut f, t),
+        _ => scene(&mut f, t),
+    }
+    f.end_region();
+    let wants = f.wants_input();
+    f.finish();
+    wants
+}
+
+fn object(f: &mut Frame<Action>, t: &mut Thing, icons: &stage_ui::Icons) {
     if f.begin_panel("Transform") {
         let metres = Num {
             unit: " m",
@@ -115,22 +145,27 @@ fn properties(ui: &mut Ui, stage: &mut Stage<Action>, body: Rect, t: &mut Thing)
         f.space();
         f.vector("Scale", &mut t.scale, scale);
         f.space();
-        f.menu(
-            "Mode",
-            &mut t.mode,
-            &["XYZ Euler", "Quaternion", "Axis angle"],
-        );
+        let modes = ["XYZ Euler", "Quaternion", "Axis angle"];
+        f.menu("Mode", &mut t.mode, &modes);
         f.end_panel();
     }
     if f.begin_panel("Visibility") {
-        f.checkbox("Show in viewports", &mut t.visible);
+        f.row("Shown, locked", 2);
+        f.icon_toggle("shown", icons.eye, &mut t.visible);
+        f.icon_toggle("locked", icons.lock, &mut t.locked);
         f.checkbox("Casts a shadow", &mut t.shadow);
         f.space();
         f.choice("Mirror", &mut t.mirror, &["None", "X", "Y"]);
         f.end_panel();
     }
-    if f.begin_panel("Material") {
-        f.menu("Surface", &mut t.surface, &SURFACES);
+}
+
+fn material(f: &mut Frame<Action>, t: &mut Thing) {
+    if f.begin_panel("Surface") {
+        if f.menu("Preset", &mut t.surface, &SURFACES) {
+            t.base = Color::rgb(COLOURS[t.surface]);
+        }
+        f.color("Base colour", &mut t.base);
         f.text("Name", &mut t.name);
         f.space();
         f.slider("Roughness", &mut t.roughness, 0.0, 1.0);
@@ -142,9 +177,9 @@ fn properties(ui: &mut Ui, stage: &mut Stage<Action>, body: Rect, t: &mut Thing)
                 ..Thing::default()
             };
         }
-        if f.button("Randomise") {
+        if f.button("Next preset") {
             t.surface = (t.surface + 1) % SURFACES.len();
-            t.roughness = (t.roughness + 0.37) % 1.0;
+            t.base = Color::rgb(COLOURS[t.surface]);
         }
         f.end_panel();
     }
@@ -152,17 +187,35 @@ fn properties(ui: &mut Ui, stage: &mut Stage<Action>, body: Rect, t: &mut Thing)
         f.label(&format!("Reset {} times", t.resets));
         f.end_panel();
     }
-    f.end_region();
-    let wants = f.wants_input();
-    f.finish();
-    wants
+}
+
+fn physics(f: &mut Frame<Action>, t: &mut Thing) {
+    if f.begin_panel("Body") {
+        f.checkbox("Simulate", &mut t.simulate);
+        let kg = Num {
+            unit: " kg",
+            decimals: 1,
+            speed: 0.1,
+            step: 1.0,
+            ..Num::range(0.0, 1000.0)
+        };
+        f.number("Mass", &mut t.mass, kg);
+        f.end_panel();
+    }
+}
+
+fn scene(f: &mut Frame<Action>, t: &mut Thing) {
+    if f.begin_panel("World") {
+        f.color("Background", &mut t.background);
+        f.end_panel();
+    }
 }
 
 fn viewport(stage: &mut Stage<Action>, theme: &Theme, r: Rect, t: &Thing) {
     let m = theme.metrics;
     stage.draw(Draw::RoundRect(stage::RoundRect {
         radius: m.panel_radius,
-        ..stage::RoundRect::new(r.x, r.y, r.w, r.h, theme.region.hex())
+        ..stage::RoundRect::new(r.x, r.y, r.w, r.h, t.background.hex())
     }));
     if !t.visible {
         return;
@@ -181,8 +234,7 @@ fn viewport(stage: &mut Stage<Action>, theme: &Theme, r: Rect, t: &Thing) {
         corner(w / 2.0, h / 2.0),
         corner(-w / 2.0, h / 2.0),
     ];
-    let col = COLOURS[t.surface];
-    let [_, cr, cg, cb] = col.to_be_bytes();
+    let [_, cr, cg, cb] = t.base.hex().to_be_bytes();
     let shine = 1.0 - t.roughness * 0.5;
     let rgba = [
         cr as f32 / 255.0 * shine,
@@ -252,6 +304,7 @@ fn main() -> ExitCode {
         }
     };
     let mut thing = Thing::default();
+    let mut tab = 0;
     while window.poll(&mut stage) {
         if !ui.typing() {
             let step = match stage.presses() {
@@ -271,7 +324,7 @@ fn main() -> ExitCode {
         let (props, rest) = screen.cut_right(340.0_f32.min(w * 0.5));
         let view = Rect::new(rest.x, rest.y, rest.w - gap, rest.h);
         viewport(&mut stage, &ui.theme, view, &thing);
-        properties(&mut ui, &mut stage, props, &mut thing);
+        properties(&mut ui, &mut stage, props, &mut thing, &mut tab);
         stage.end_tick();
         if let Err(e) = window.present(&stage) {
             eprintln!("{e}");

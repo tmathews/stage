@@ -392,3 +392,174 @@ pub fn menu_list<A>(
 pub fn menu_row(r: Rect, i: usize, row: f32, gap: f32) -> Rect {
     Rect::new(r.x + gap, r.y + gap + i as f32 * row, r.w - gap * 2.0, row)
 }
+
+/// A tab showing an icon, along an area's side.
+pub fn tab_icon<A>(p: &mut Painter<A>, r: Rect, icon: stage::Icon, chosen: bool, s: State) {
+    let c = p.theme.tab;
+    let s = State {
+        active: chosen,
+        ..s
+    };
+    p.fill(r, fill_of(&c, s), p.theme.metrics.radius, Corners::LEFT);
+    if chosen {
+        let bar = Rect::new(r.x, r.y + 3.0, 2.0, r.h - 6.0);
+        p.fill(bar, c.item, 1.0, Corners::ALL);
+    }
+    let side = p.theme.metrics.row * 0.75;
+    let ir = Rect::new(
+        r.x + (r.w - side) * 0.5,
+        r.y + (r.h - side) * 0.5,
+        side,
+        side,
+    );
+    let color = if s.hover && !chosen {
+        c.text.shade(24)
+    } else {
+        text_of(&c, s)
+    };
+    p.icon(ir, icon, color);
+}
+
+/// A square button showing an icon that stays down while `on`, such as
+/// whether a thing shows or can be picked.
+pub fn icon_toggle<A>(p: &mut Painter<A>, r: Rect, icon: stage::Icon, on: bool, s: State) {
+    let c = p.theme.toggle;
+    if s.hover {
+        p.fill(
+            r,
+            c.fill_hover.with_alpha(0.6),
+            p.theme.metrics.radius,
+            Corners::ALL,
+        );
+    }
+    let side = p.theme.metrics.row * 0.75;
+    let ir = Rect::new(
+        r.x + (r.w - side) * 0.5,
+        r.y + (r.h - side) * 0.5,
+        side,
+        side,
+    );
+    let color = if on { c.text } else { c.text.with_alpha(0.35) };
+    p.icon(ir, icon, fade(color, s));
+}
+
+/// A colour: its fill inside the widget's outline, the half to the right
+/// over a checkerboard when it's see-through, so its opacity shows.
+pub fn swatch<A>(p: &mut Painter<A>, r: Rect, corners: Corners, color: Color, s: State) {
+    let c = p.theme.button;
+    let radius = p.theme.metrics.radius;
+    let r = p.snap_rect(r);
+    let inner = r.shrink(p.hairline());
+    let inner_radius = (radius - p.hairline()).max(0.0);
+    let solid = color.with_alpha(1.0);
+    if color.alpha() < 1.0 {
+        let (left, right) = inner.cut_left((inner.w * 0.5).round());
+        p.fill(
+            left,
+            solid,
+            inner_radius,
+            Corners(corners.0 & Corners::LEFT.0),
+        );
+        let cell = (inner.h * 0.5).max(2.0);
+        let (light, dark) = (Color::rgb(0x9A9A9A), Color::rgb(0x666666));
+        p.fill(
+            right,
+            light,
+            inner_radius,
+            Corners(corners.0 & Corners::RIGHT.0),
+        );
+        let cols = (right.w / cell).ceil() as usize;
+        for i in 0..cols {
+            for j in 0..2 {
+                if (i + j) % 2 == 1 {
+                    let x = right.x + i as f32 * cell;
+                    let w = cell.min(right.right() - x);
+                    let sq = Rect::new(x, right.y + j as f32 * cell, w, cell.min(right.h));
+                    p.fill(sq, dark, 0.0, Corners::NONE);
+                }
+            }
+        }
+        p.fill(
+            right,
+            color,
+            inner_radius,
+            Corners(corners.0 & Corners::RIGHT.0),
+        );
+    } else {
+        p.fill(inner, solid, inner_radius, corners);
+    }
+    let outline = if s.hover {
+        c.outline.shade(40)
+    } else {
+        c.outline
+    };
+    p.shaded(r, Color(0), Color(0), Some(outline), radius, corners);
+}
+
+/// The parts of a colour picker in `r`: a square of saturation across and
+/// value up, and a bar of hues beside it, with the row below for its hex.
+pub struct PickerLayout {
+    pub square: Rect,
+    pub hue: Rect,
+    pub hex: Rect,
+}
+
+pub fn picker_layout<A>(p: &Painter<A>, r: Rect) -> PickerLayout {
+    let m = p.theme.metrics;
+    let pad = m.gap * 2.0;
+    let inner = r.shrink(pad);
+    let (hex, top) = (
+        Rect::new(inner.x, inner.bottom() - m.row, inner.w, m.row),
+        Rect::new(inner.x, inner.y, inner.w, inner.h - m.row - pad),
+    );
+    let bar = m.row * 0.8;
+    let (hue, square) = top.cut_right(bar);
+    let square = Rect::new(square.x, square.y, square.w - pad, square.h);
+    PickerLayout { square, hue, hex }
+}
+
+/// A colour picker's box, square and hue bar, marked at `hsv`.
+pub fn picker<A>(p: &mut Painter<A>, r: Rect, hsv: [f32; 3]) {
+    let t = p.theme;
+    let m = t.metrics;
+    let r = p.snap_rect(r);
+    p.draw(stage::Draw::Shadow {
+        x: r.x,
+        y: r.y + 2.0,
+        w: r.w,
+        h: r.h,
+        blur: 10.0,
+        color: 0x000000,
+        alpha: 0.5,
+    });
+    let fill = t.menu.fill.shade(-4);
+    p.shaded(r, fill, fill, Some(t.menu.outline), m.radius, Corners::ALL);
+    let l = picker_layout(p, r);
+
+    // Saturation across from white to the pure hue, value down to black.
+    let pure = Color::from_hsv([hsv[0], 1.0, 1.0], 1.0);
+    p.gradient(l.square, Color::WHITE, pure, false);
+    p.gradient(l.square, Color::BLACK.with_alpha(0.0), Color::BLACK, true);
+    let sx = l.square.x + hsv[1] * l.square.w;
+    let sy = l.square.y + (1.0 - hsv[2]) * l.square.h;
+    p.ring(sx, sy, m.row * 0.45);
+
+    // Hues from red round to red, top to bottom.
+    let seg = l.hue.h / 6.0;
+    for i in 0..6 {
+        let from = Color::from_hsv([i as f32 * 60.0, 1.0, 1.0], 1.0);
+        let to = Color::from_hsv([(i + 1) as f32 * 60.0, 1.0, 1.0], 1.0);
+        let y0 = l.hue.y + i as f32 * seg;
+        p.gradient(Rect::new(l.hue.x, y0, l.hue.w, seg + 0.5), from, to, true);
+    }
+    let hy = l.hue.y + hsv[0] / 360.0 * l.hue.h;
+    let mark = Rect::new(l.hue.x - 2.0, hy - 2.0, l.hue.w + 4.0, 4.0);
+    p.shaded(
+        mark,
+        Color::WHITE,
+        Color::WHITE,
+        Some(Color::BLACK),
+        1.0,
+        Corners::ALL,
+    );
+}

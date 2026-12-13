@@ -5,7 +5,7 @@
 //! is 1.875 screen pixels, so every edge the painter draws is snapped to
 //! the screen's grid through Stage's pixel scale.
 
-use stage::{Align, Corners, Draw, Engine, FontId, FontMetrics, Label, RoundRect};
+use stage::{Align, Corners, Draw, Engine, FontId, FontMetrics, Icon, Label, RoundRect};
 
 use crate::{Color, Theme};
 
@@ -297,6 +297,57 @@ impl<'a, A> Painter<'a, A> {
         label.align = align;
         label.font = Some(self.font);
         self.draw(Draw::Label(label));
+    }
+
+    /// An icon, as large as fits `r` and centred in it, in `color`.
+    pub fn icon(&mut self, r: Rect, icon: Icon, color: Color) {
+        self.draw(Draw::Icon {
+            icon,
+            x: r.x,
+            y: r.y,
+            w: r.w,
+            h: r.h,
+            color: color.hex(),
+            alpha: color.alpha(),
+        });
+    }
+
+    /// A box shaded from `from` to `to`, left to right, or top to bottom
+    /// when `down`.
+    pub fn gradient(&mut self, r: Rect, from: Color, to: Color, down: bool) {
+        let r = self.snap_rect(r);
+        self.draw(Draw::Gradient {
+            x: r.x,
+            y: r.y,
+            w: r.w,
+            h: r.h,
+            from: from.hex(),
+            to: to.hex(),
+            from_alpha: from.alpha(),
+            to_alpha: to.alpha(),
+            angle: if down {
+                std::f32::consts::FRAC_PI_2
+            } else {
+                0.0
+            },
+            radius: 0.0,
+        });
+    }
+
+    /// A ring `d` across centred on `(x, y)`: white inside black, so it
+    /// shows on any colour beneath.
+    pub fn ring(&mut self, x: f32, y: f32, d: f32) {
+        for (grow, color) in [(1.0, Color::BLACK), (0.0, Color::WHITE)] {
+            let s = d + grow * 2.0;
+            let r = Rect::new(x - s * 0.5, y - s * 0.5, s, s);
+            self.draw(Draw::RoundRect(RoundRect {
+                radius: s * 0.5,
+                alpha: 0.0,
+                outline: color.hex(),
+                outline_width: 1.5,
+                ..RoundRect::new(r.x, r.y, r.w, r.h, 0)
+            }));
+        }
     }
 
     /// How wide a line of text is.
