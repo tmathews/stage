@@ -732,6 +732,21 @@ impl<'a, A> Composer<'a, A> {
                 let rect = Rect::from_xywh(at.x, at.y, self.len(*w), self.len(*h));
                 ts.draw_icon(self.cur(), rect, app_icon(*icon), tint(*color, *alpha));
             }
+            Draw::RoundRect(b) => {
+                let at = self.at(b.x, b.y);
+                let rect = Rect::from_xywh(at.x, at.y, self.len(b.w), self.len(b.h));
+                let r = self.len(b.radius);
+                let rounded = b.corners.0;
+                if b.alpha > 0.0 {
+                    let (top, bottom) = (tint(b.top, b.alpha), tint(b.bottom, b.alpha));
+                    self.cur().rect_corners(rect, top, bottom, r, rounded);
+                }
+                if b.outline_width > 0.0 && b.outline_alpha > 0.0 {
+                    let color = tint(b.outline, b.outline_alpha);
+                    let w = self.len(b.outline_width);
+                    self.cur().rect_stroke_corners(rect, color, r, w, rounded);
+                }
+            }
             Draw::Clip(clip) => {
                 self.clip = clip.map(|[x, y, w, h]| {
                     let at = self.at(x, y);

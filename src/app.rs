@@ -144,6 +144,9 @@ pub trait Engine<A> {
     /// rasterised at each size it's drawn, so it stays sharp at any scale. A
     /// `mono` icon is drawn in the draw's colour; otherwise in its own.
     fn icon(&mut self, name: &str, svg: &'static [u8], mono: bool) -> Icon;
+    /// A font from bytes, once per name: for a library that embeds its own,
+    /// such as a UI toolkit.
+    fn font_bytes(&mut self, name: &str, bytes: &[u8]) -> Result<FontId, String>;
     /// Lay out a label as [`Draw::Label`] would draw it, without drawing:
     /// its size after fitting, its lines, and where each character falls.
     fn measure(&mut self, label: &Label) -> TextLayout;
@@ -388,6 +391,16 @@ impl<A: Copy + Eq + Hash> Stage<A> {
         &self.devices.presses
     }
 
+    /// Give the shaper a face, known from then on by `name`.
+    fn add_font(&mut self, name: &str, font: crate::shape::Font) -> FontId {
+        let Weight::Face(face) = self.shaper.borrow_mut().add_face(font) else {
+            unreachable!("an added face is a Face");
+        };
+        let id = FontId(face.index());
+        self.fonts.insert(name.to_string(), id);
+        id
+    }
+
     /// Start a frame's drawing over.
     pub fn clear_draws(&mut self) {
         self.draws.clear();
@@ -518,12 +531,16 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
             return Ok(id);
         }
         let font = read_font(&self.vfs, name)?;
-        let Weight::Face(face) = self.shaper.borrow_mut().add_face(font) else {
-            unreachable!("an added face is a Face");
-        };
-        let id = FontId(face.index());
-        self.fonts.insert(name.to_string(), id);
-        Ok(id)
+        Ok(self.add_font(name, font))
+    }
+
+    fn font_bytes(&mut self, name: &str, bytes: &[u8]) -> Result<FontId, String> {
+        if let Some(&id) = self.fonts.get(name) {
+            return Ok(id);
+        }
+        let font = crate::shape::Font::from_bytes(bytes.to_vec(), 0)
+            .ok_or(format!("{name} is not a font"))?;
+        Ok(self.add_font(name, font))
     }
 
     fn icon(&mut self, name: &str, svg: &'static [u8], mono: bool) -> Icon {
@@ -803,6 +820,75 @@ pub struct Pointer {
 /// An icon the app added with [`Engine::icon`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Icon(pub(crate) u32);
+/// Which corners of a [`RoundRect`] are round, one bit each from the top
+/// left, clockwise. Boxes joined edge to edge leave the joined corners
+/// square, as in a row of buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Corners(pub u8);
+
+impl Corners {
+    pub const NONE: Corners = Corners(0);
+    pub const TOP_LEFT: Corners = Corners(1);
+    pub const TOP_RIGHT: Corners = Corners(2);
+    pub const BOTTOM_RIGHT: Corners = Corners(4);
+    pub const BOTTOM_LEFT: Corners = Corners(8);
+    pub const TOP: Corners = Corners(1 | 2);
+    pub const RIGHT: Corners = Corners(2 | 4);
+    pub const BOTTOM: Corners = Corners(4 | 8);
+    pub const LEFT: Corners = Corners(1 | 8);
+    pub const ALL: Corners = Corners(15);
+}
+
+impl std::ops::BitOr for Corners {
+    type Output = Corners;
+    fn bitor(self, o: Corners) -> Corners {
+        Corners(self.0 | o.0)
+    }
+}
+
+/// A box for interfaces: a fill shaded from top to bottom, an outline
+/// wholly inside its edge, and only the chosen corners round. Edges land
+/// where they're placed, so drawing code that wants them crisp puts them on
+/// screen pixels (see [`Engine::pixel_scale`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoundRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub radius: f32,
+    pub corners: Corners,
+    /// 0xRRGGBB at the top and the bottom: the same for a flat fill.
+    pub top: u32,
+    pub bottom: u32,
+    /// The fill's opacity: 0 draws the outline alone.
+    pub alpha: f32,
+    /// 0xRRGGBB.
+    pub outline: u32,
+    pub outline_alpha: f32,
+    /// In app pixels: 0 draws no outline.
+    pub outline_width: f32,
+}
+
+impl RoundRect {
+    /// A flat, opaque box with square corners and no outline.
+    pub fn new(x: f32, y: f32, w: f32, h: f32, color: u32) -> RoundRect {
+        RoundRect {
+            x,
+            y,
+            w,
+            h,
+            radius: 0.0,
+            corners: Corners::ALL,
+            top: color,
+            bottom: color,
+            alpha: 1.0,
+            outline: 0,
+            outline_alpha: 1.0,
+            outline_width: 0.0,
+        }
+    }
+}
 
 /// Floats of parameters a material gets per draw: seven vec4s.
 pub const MATERIAL_PARAMS: usize = 28;
@@ -1158,6 +1244,8 @@ pub enum Draw {
         color: u32,
         alpha: f32,
     },
+    /// A box for interfaces: shaded, outlined, with chosen corners round.
+    RoundRect(RoundRect),
     /// Cut what follows to x, y, width and height, placed through the
     /// current view; `None` stops cutting. A group drawn while it is set
     /// is cut as a whole, and its draws as well.

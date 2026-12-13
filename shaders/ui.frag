@@ -25,8 +25,21 @@ const uint MODE_ICON = 6u;
 const uint MODE_RRECT_SHADOW = 7u;
 const uint MODE_ARC = 8u;
 
-// Signed distance to a rounded rect centered at origin.
-float rrect_sd(vec2 p, vec2 half_size, float radius) {
+// The mode's high bits: corners left square, for boxes joined edge to edge.
+const uint SQUARE_SHIFT = 8u;
+const uint SQUARE_TL = 1u;
+const uint SQUARE_TR = 2u;
+const uint SQUARE_BR = 4u;
+const uint SQUARE_BL = 8u;
+
+// Signed distance to a rounded rect centered at origin, y down, with the
+// corners in `square` left square.
+float rrect_sd(vec2 p, vec2 half_size, float radius, uint square) {
+    uint corner = p.x < 0.0 ? (p.y < 0.0 ? SQUARE_TL : SQUARE_BL)
+                            : (p.y < 0.0 ? SQUARE_TR : SQUARE_BR);
+    if ((square & corner) != 0u) {
+        radius = 0.0;
+    }
     vec2 q = abs(p) - half_size + radius;
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
 }
@@ -54,13 +67,15 @@ vec4 shade() {
     vec2 du = dFdx(v_uv);
     vec2 dv = dFdy(v_uv);
     vec4 c = v_color;
-    if (v_mode == MODE_RRECT_FILL) {
-        float sd = rrect_sd(v_uv, v_extra.xy, v_extra.z);
+    uint mode = v_mode & ((1u << SQUARE_SHIFT) - 1u);
+    uint square = v_mode >> SQUARE_SHIFT;
+    if (mode == MODE_RRECT_FILL) {
+        float sd = rrect_sd(v_uv, v_extra.xy, v_extra.z, square);
         c.a *= clamp(0.5 - sd, 0.0, 1.0);
-    } else if (v_mode == MODE_RRECT_BORDER) {
-        float sd = rrect_sd(v_uv, v_extra.xy, v_extra.z);
+    } else if (mode == MODE_RRECT_BORDER) {
+        float sd = rrect_sd(v_uv, v_extra.xy, v_extra.z, square);
         c.a *= clamp(0.5 - (abs(sd) - v_extra.w * 0.5), 0.0, 1.0);
-    } else if (v_mode == MODE_RRECT_SHADOW) {
+    } else if (mode == MODE_RRECT_SHADOW) {
         // A box blurred by a Gaussian of sigma w: exactly, as the product of
         // its blur along each axis — soft and round however wide, where a
         // falloff along the distance field keeps the box's straight sides.
@@ -72,28 +87,28 @@ vec4 shade() {
         vec2 hi = (v_uv - v_extra.xy) / s;
         c.a *= 0.25 * (erf_approx(lo.x) - erf_approx(hi.x)) * (erf_approx(lo.y) - erf_approx(hi.y));
         if (v_extra.z < 0.0) {
-            float sd = rrect_sd(v_uv, v_extra.xy, -v_extra.z);
+            float sd = rrect_sd(v_uv, v_extra.xy, -v_extra.z, square);
             c.a *= clamp(0.5 + sd, 0.0, 1.0);
         }
-    } else if (v_mode == MODE_ARC) {
+    } else if (mode == MODE_ARC) {
         float sd = arc_sd(v_uv, v_extra.xy, v_extra.z, v_extra.w);
         c.a *= clamp(0.5 - sd, 0.0, 1.0);
-    } else if (v_mode == MODE_GLYPH) {
+    } else if (mode == MODE_GLYPH) {
         c.a *= textureLod(tex, v_uv, 0.0).r;
-    } else if (v_mode == MODE_IMAGE) {
+    } else if (mode == MODE_IMAGE) {
         // Premultiplied texture; the vertex alpha fades it by scaling ALL
         // four channels (scaling only alpha would leave rgb full and the
         // image would read over-bright as it fades).
         return textureGrad(tex, v_uv, du, dv) * c.a;
-    } else if (v_mode == MODE_ICON) {
+    } else if (mode == MODE_ICON) {
         // Premultiplied icon texel times the (straight) tint, premultiplied.
         vec4 t = textureGrad(tex, v_uv, du, dv);
         return t * vec4(c.rgb * c.a, c.a);
-    } else if (v_mode == MODE_IMAGE_RRECT) {
+    } else if (mode == MODE_IMAGE_RRECT) {
         // Full-screen texture (UV from screen position) through a rounded mask.
         vec2 uv = gl_FragCoord.xy / pc.viewport;
         vec4 tc = textureLod(tex, uv, 0.0); // premultiplied
-        float sd = rrect_sd(v_uv, v_extra.xy, v_extra.z);
+        float sd = rrect_sd(v_uv, v_extra.xy, v_extra.z, square);
         return tc * clamp(0.5 - sd, 0.0, 1.0) * c.a;
     }
     return vec4(c.rgb * c.a, c.a);

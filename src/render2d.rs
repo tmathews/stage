@@ -41,6 +41,9 @@ pub const MODE_RRECT_SHADOW: u32 = 7;
 /// its sweep, its radius and half its width (physical px), `uv` the
 /// fragment about its centre with +y through the middle of the sweep.
 pub const MODE_ARC: u32 = 8;
+/// Where a mode's high bits start: the corners an SDF rect leaves square,
+/// one bit each from the top left, clockwise.
+pub const SQUARE_SHIFT: u32 = 8;
 
 /// Descriptor sets per pool. Pools are added as needed, so this is a
 /// growth granularity rather than a cap.
@@ -77,6 +80,11 @@ pub struct Vertex {
     /// `mask[1]`, and falls from 1 at `mask[2]` to 0 at `mask[3]`. See
     /// [`DrawList::set_fade`].
     pub mask: [f32; 4],
+}
+
+/// The mode bits that leave square the corners `rounded` doesn't name.
+fn square_bits(rounded: u8) -> u32 {
+    (!rounded as u32 & 0xF) << SQUARE_SHIFT
 }
 
 /// No fade: every row fully shown.
@@ -420,6 +428,57 @@ impl DrawList {
             colors,
             MODE_RRECT_FILL,
             [half[0], half[1], radius * s, 0.0],
+        );
+    }
+
+    /// Filled rounded rect shaded from `top` to `bottom`, with only the
+    /// corners in `rounded` round: one bit each from the top left,
+    /// clockwise. For boxes joined edge to edge, as in a row of buttons.
+    pub fn rect_corners(&mut self, r: Rect, top: Rgba, bottom: Rgba, radius: f32, rounded: u8) {
+        let s = self.scale;
+        let half = [r.width() * 0.5 * s, r.height() * 0.5 * s];
+        let center = [r.center().x * s, r.center().y * s];
+        let (hx, hy) = (half[0] + AA_MARGIN, half[1] + AA_MARGIN);
+        let uvs = [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]];
+        // The quad overhangs the rect, so its rows sit a little past the
+        // ends of the shading.
+        let t = |v: f32| ((v / half[1].max(1e-6)) * 0.5 + 0.5).clamp(0.0, 1.0);
+        let colors = uvs.map(|[_, v]| mix(top, bottom, t(v)));
+        let corners = uvs.map(|[u, v]| [center[0] + u, center[1] + v]);
+        self.push_quad_colors(
+            corners,
+            uvs,
+            colors,
+            MODE_RRECT_FILL | square_bits(rounded),
+            [half[0], half[1], radius * s, 0.0],
+        );
+    }
+
+    /// The outline of [`Self::rect_corners`]'s shape, `width` wide and
+    /// wholly inside it, so a fill and its outline share an edge.
+    pub fn rect_stroke_corners(
+        &mut self,
+        r: Rect,
+        color: Rgba,
+        radius: f32,
+        width: f32,
+        rounded: u8,
+    ) {
+        let s = self.scale;
+        let w_phys = (width * s).max(1.0);
+        let inset = w_phys * 0.5;
+        let half = [
+            (r.width() * 0.5 * s - inset).max(0.0),
+            (r.height() * 0.5 * s - inset).max(0.0),
+        ];
+        let center = [r.center().x * s, r.center().y * s];
+        self.sdf_quad(
+            center,
+            half,
+            inset + AA_MARGIN,
+            color,
+            MODE_RRECT_BORDER | square_bits(rounded),
+            [half[0], half[1], (radius * s - inset).max(0.0), w_phys],
         );
     }
 

@@ -105,9 +105,9 @@ pub mod vg;
 pub mod window;
 
 pub use app::{
-    Align, BlendMode, Config, Draw, Engine, Filter, Fit, Group, Icon, Label, Material, Mesh2d,
-    MeshVertex, Pointer, Ruby, Shade, Sprite, Stage, Status, View2d, MATERIAL_PARAMS, MAX_UI_SCALE,
-    MIN_UI_SCALE,
+    Align, BlendMode, Config, Corners, Draw, Engine, Filter, Fit, Group, Icon, Label, Material,
+    Mesh2d, MeshVertex, Pointer, RoundRect, Ruby, Shade, Sprite, Stage, Status, View2d,
+    MATERIAL_PARAMS, MAX_UI_SCALE, MIN_UI_SCALE,
 };
 pub use audio::{Audio, Bus, Mixer, Play, SoundHandle, SoundSource};
 pub use clock::{Clock, FixedStep, GameClock};
