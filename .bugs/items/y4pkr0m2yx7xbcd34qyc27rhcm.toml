@@ -12,9 +12,10 @@ The editor UI toolkit needs these from the window, through Engine.
 | Key repeat | Held backspace and arrows in a text field; unverified |"""
 author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 severity = 3
-state = "open"
+state = "closed"
+resolution = "fixed"
 created_at = "2026-12-13T18:48:19.406167994Z"
-updated_at = "2026-12-13T21:06:42.817400611Z"
+updated_at = "2026-12-13T21:37:46.004910979Z"
 
 [[notes]]
 timestamp = "2026-12-13T19:32:14.401451131Z"
@@ -30,3 +31,8 @@ body = "Cursor shapes, pointer hold and the clipboard are in. Each passed tests 
 timestamp = "2026-12-13T21:06:42.817399639Z"
 author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 body = "Checked in a real window: the clipboard and cursor shapes work. Holding the pointer during a drag hasn't been confirmed yet."
+
+[[notes]]
+timestamp = "2026-12-13T21:37:46.002652907Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = "Holding the pointer during a drag is confirmed in a real window too."
