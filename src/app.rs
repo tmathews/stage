@@ -2,12 +2,11 @@
 //! code is written against, and [`Stage`], the engine's state that
 //! implements it.
 
-use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::audio::Audio;
+use crate::audio::{Audio, Bus, Play, SoundHandle};
 use crate::clock::{self, GameClock};
 use crate::images::{Image, Images};
 use crate::input::{DeviceState, InputMap, Key, MouseButton, PadChoice, Player, State};
@@ -95,11 +94,23 @@ pub trait Engine<A> {
     fn image_size(&self, image: Image) -> Option<(u32, u32)>;
     /// Add to this frame's drawing.
     fn draw(&mut self, draw: Draw);
-    /// Play a sound from the audio folder.
-    fn sound(&mut self, name: &str) -> Result<(), String>;
-    /// Loop music from the audio folder, replacing what's playing.
-    fn music(&mut self, name: &str) -> Result<(), String>;
-    fn stop_music(&mut self);
+    /// Play a sound from the audio folder on the effects bus.
+    fn sound(&mut self, name: &str) -> Result<(), String> {
+        self.play(name, Play::default()).map(|_| ())
+    }
+    /// Play a sound with a bus, volume, pan, rate or looping: the handle
+    /// stops it or changes its volume.
+    fn play(&mut self, name: &str, opts: Play) -> Result<SoundHandle, String>;
+    /// Stop a sound, fading out over `fade` seconds.
+    fn stop(&mut self, sound: SoundHandle, fade: f32);
+    /// Loop music from the audio folder, crossfading from what's playing
+    /// over `fade` seconds. Asking for the track already playing does
+    /// nothing.
+    fn music(&mut self, name: &str, fade: f32) -> Result<(), String>;
+    /// Fade the music out over `fade` seconds.
+    fn stop_music(&mut self, fade: f32);
+    /// A bus's volume: 1.0 as mastered. For a settings screen's sliders.
+    fn set_volume(&mut self, bus: Bus, volume: f32);
     /// A random int with min <= n < max.
     fn random(&mut self, min: i64, max: i64) -> i64;
     /// Game seconds: stops while the window is hidden or the game paused.
@@ -118,8 +129,6 @@ pub struct Stage<A> {
     /// `None` runs silently: headless tests, or the app's mute variable.
     pub audio: Option<Audio>,
     audio_dir: String,
-    /// Sound files by name, so each is read once.
-    sounds: HashMap<String, Arc<[u8]>>,
     pub devices: DeviceState,
     /// The app's bindings: rebind here, or save and load them as text.
     pub input: InputMap<A>,
@@ -152,7 +161,6 @@ impl<A: Copy + Eq + Hash> Stage<A> {
             images: Images::new(vfs.clone(), config.images),
             audio: sound.then(|| Audio::new(config.volume)),
             audio_dir: config.audio.trim_matches('/').to_string(),
-            sounds: HashMap::new(),
             vfs,
             devices: DeviceState::default(),
             input,
@@ -198,18 +206,12 @@ impl<A: Copy + Eq + Hash> Stage<A> {
         })
     }
 
-    fn sound_bytes(&mut self, name: &str) -> Result<Arc<[u8]>, String> {
-        if let Some(b) = self.sounds.get(name) {
-            return Ok(b.clone());
-        }
-        let path = if self.audio_dir.is_empty() {
+    fn audio_path(&self, name: &str) -> String {
+        if self.audio_dir.is_empty() {
             name.to_string()
         } else {
             format!("{}/{name}", self.audio_dir)
-        };
-        let bytes: Arc<[u8]> = self.vfs.read(&path)?.into();
-        self.sounds.insert(name.to_string(), bytes.clone());
-        Ok(bytes)
+        }
     }
 }
 
@@ -261,31 +263,48 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
         self.draws.push(draw);
     }
 
-    fn sound(&mut self, name: &str) -> Result<(), String> {
-        if self.audio.is_none() {
+    fn play(&mut self, name: &str, opts: Play) -> Result<SoundHandle, String> {
+        let path = self.audio_path(name);
+        let Some(audio) = &mut self.audio else {
+            return Ok(SoundHandle::default());
+        };
+        // Decoded sounds are kept by name; only a first play reads the file.
+        let bytes: Arc<[u8]> = if audio.is_loaded(name) {
+            Arc::from([])
+        } else {
+            self.vfs.read(&path)?.into()
+        };
+        Ok(audio.play(name, bytes, opts))
+    }
+
+    fn stop(&mut self, sound: SoundHandle, fade: f32) {
+        if let Some(audio) = &mut self.audio {
+            audio.stop(sound, fade);
+        }
+    }
+
+    fn music(&mut self, name: &str, fade: f32) -> Result<(), String> {
+        let path = self.audio_path(name);
+        let Some(audio) = &mut self.audio else {
+            return Ok(());
+        };
+        if audio.music() == Some(name) {
             return Ok(());
         }
-        let bytes = self.sound_bytes(name)?;
-        if let Some(audio) = &mut self.audio {
-            audio.sound(name, bytes);
-        }
+        let bytes = self.vfs.read(&path)?;
+        audio.play_music(name, bytes.into(), fade);
         Ok(())
     }
 
-    fn music(&mut self, name: &str) -> Result<(), String> {
-        if self.audio.is_none() {
-            return Ok(());
-        }
-        let bytes = self.sound_bytes(name)?;
+    fn stop_music(&mut self, fade: f32) {
         if let Some(audio) = &mut self.audio {
-            audio.music(name, bytes);
+            audio.fade_out_music(fade);
         }
-        Ok(())
     }
 
-    fn stop_music(&mut self) {
+    fn set_volume(&mut self, bus: Bus, volume: f32) {
         if let Some(audio) = &mut self.audio {
-            audio.stop_music();
+            audio.set_volume(bus, volume);
         }
     }
 

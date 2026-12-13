@@ -88,7 +88,7 @@ pub mod vg;
 pub mod window;
 
 pub use app::{Config, Draw, Engine, Filter, Pointer, Stage, Status};
-pub use audio::Audio;
+pub use audio::{Audio, Bus, Mixer, Play, SoundHandle};
 pub use clock::{Clock, FixedStep, GameClock};
 pub use images::{Bitmap, Image, Images};
 pub use input::{Axis, Button, InputMap, Key, Source, Stick};

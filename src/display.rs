@@ -469,6 +469,9 @@ impl Window {
         }
         if !self.run_hidden && self.platform().is_some_and(|p| p.suspended) {
             stage.devices.release_keys();
+            if let Some(audio) = &mut stage.audio {
+                audio.pause();
+            }
             let hidden = Instant::now();
             while self.platform().is_some_and(|p| p.suspended) {
                 if !self.pump(Duration::from_millis(250)) {
@@ -476,6 +479,9 @@ impl Window {
                 }
             }
             clock::add_hidden(hidden.elapsed());
+            if let Some(audio) = &mut stage.audio {
+                audio.resume();
+            }
         }
         let Backend::Wayland { platform, .. } = &mut self.backend else {
             return true;
