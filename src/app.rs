@@ -2,18 +2,27 @@
 //! code is written against, and [`Stage`], the engine's state that
 //! implements it.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::audio::{Audio, Bus, Play, SoundHandle, SoundSource};
 use crate::clock::{self, GameClock};
-use crate::images::{Image, ImageOptions, ImageStats, Images};
+use crate::images::{AlphaMask, Image, ImageOptions, ImageStats, Images};
 use crate::input::{DeviceState, InputMap, Key, MouseButton, PadChoice, Player, State};
 use crate::model::Model;
 use crate::scene::{Instance, ModelId, Scene3d};
+use crate::shape::{FontId, FontMetrics, Shaper, TextLayout, Weight};
 use crate::vfs::Vfs;
+
+/// A font file from the app's files.
+fn read_font(vfs: &Vfs, name: &str) -> Result<crate::shape::Font, String> {
+    let bytes = vfs.read(name)?;
+    crate::shape::Font::from_bytes(bytes, 0).ok_or(format!("{name} is not a font"))
+}
 
 /// What makes one app different from another, to the engine. `A` is the
 /// app's action type: what its input means, such as jump or pause.
@@ -121,8 +130,18 @@ pub trait Engine<A> {
     fn image_stats(&self) -> ImageStats;
     /// An image's width and height in pixels, once ready to draw.
     fn image_size(&self, image: Image) -> Option<(u32, u32)>;
+    /// The alpha mask an image was loaded to keep (its options' `mask`),
+    /// once it has decoded.
+    fn image_mask(&self, image: Image) -> Option<Arc<AlphaMask>>;
     /// Add to this frame's drawing.
     fn draw(&mut self, draw: Draw);
+    /// Load a font file for labels, once per name.
+    fn font(&mut self, name: &str) -> Result<FontId, String>;
+    /// Lay out a label as [`Draw::Label`] would draw it, without drawing:
+    /// its size after fitting, its lines, and where each character falls.
+    fn measure(&mut self, label: &Label) -> TextLayout;
+    /// A font's lines at a size; `None` is the app's font.
+    fn font_metrics(&mut self, font: Option<FontId>, size: f32) -> FontMetrics;
     /// Play a sound from the audio folder on the effects bus.
     fn sound(&mut self, name: &str) -> Result<(), String> {
         self.play(name, Play::default()).map(|_| ())
@@ -140,6 +159,17 @@ pub trait Engine<A> {
     fn stop_music(&mut self, fade: f32);
     /// A bus's volume: 1.0 as mastered. For a settings screen's sliders.
     fn set_volume(&mut self, bus: Bus, volume: f32);
+    /// Ask for the window to fill its screen, or to be a window again. The
+    /// desktop may decline; [`Engine::fullscreen`] says what happened.
+    fn set_fullscreen(&mut self, on: bool);
+    /// Whether the window fills its screen.
+    fn fullscreen(&self) -> bool;
+    /// Show or hide the mouse cursor over the window: hidden while playing
+    /// with a pad, shown again when the mouse moves.
+    fn show_cursor(&mut self, show: bool);
+    /// Pause every sound and music where it is, fades included, for a pause
+    /// menu; false carries on. Sounds played while paused wait too.
+    fn pause_sound(&mut self, paused: bool);
     /// Load a material: a SPIR-V fragment shader in the app's files (see
     /// `shaders/blur.frag` for what it's given). Once per name.
     fn material(&mut self, name: &str) -> Result<Material, String>;
@@ -204,6 +234,17 @@ pub struct Stage<A> {
     pub(crate) motion: [bool; crate::input::MAX_PADS],
     pub(crate) status: Option<Status>,
     pub(crate) quit: bool,
+    /// The app paused sound, so showing the window again mustn't resume it.
+    pub(crate) sound_paused: bool,
+    /// Fullscreen as asked for and not yet passed on, and as it is.
+    pub(crate) fullscreen_request: Option<bool>,
+    pub(crate) fullscreen: bool,
+    pub(crate) cursor_shown: bool,
+    /// Fonts and shaping, shared with the window's text system.
+    pub(crate) shaper: Rc<RefCell<Shaper>>,
+    /// The app's font: the config's, or the embedded bold face.
+    pub(crate) face: Weight,
+    fonts: HashMap<String, FontId>,
     rng: u64,
 }
 
@@ -217,6 +258,22 @@ impl<A: Copy + Eq + Hash> Stage<A> {
         let vfs = Arc::new(vfs);
         let mut input = InputMap::new();
         (config.bindings)(&mut input);
+        let mut shaper = Shaper::new();
+        let face = match config.font.map(|name| read_font(&vfs, name)) {
+            None => Weight::Bold,
+            Some(Ok(font)) => shaper.add_face(font),
+            Some(Err(e)) => {
+                crate::log_w!("Text", "{e}; using the default face");
+                Weight::Bold
+            }
+        };
+        // The app's fallbacks come before the system's, so they win.
+        for name in config.fallback_fonts {
+            match read_font(&vfs, name) {
+                Ok(font) => shaper.add_fallback(font),
+                Err(e) => crate::log_w!("Text", "{e}"),
+            }
+        }
         Stage {
             images: Images::new(vfs.clone(), config.images),
             audio: sound.then(|| Audio::new(config.volume)),
@@ -238,6 +295,13 @@ impl<A: Copy + Eq + Hash> Stage<A> {
             motion: [false; crate::input::MAX_PADS],
             status: None,
             quit: false,
+            sound_paused: false,
+            fullscreen_request: None,
+            fullscreen: false,
+            cursor_shown: true,
+            shaper: Rc::new(RefCell::new(shaper)),
+            face,
+            fonts: HashMap::new(),
             rng: seed | 1,
         }
     }
@@ -368,12 +432,38 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
         self.images.stats()
     }
 
+    fn image_mask(&self, image: Image) -> Option<Arc<AlphaMask>> {
+        self.images.mask(image)
+    }
+
     fn image_size(&self, image: Image) -> Option<(u32, u32)> {
         self.images.size(image)
     }
 
     fn draw(&mut self, draw: Draw) {
         self.draws.push(draw);
+    }
+
+    fn font(&mut self, name: &str) -> Result<FontId, String> {
+        if let Some(&id) = self.fonts.get(name) {
+            return Ok(id);
+        }
+        let font = read_font(&self.vfs, name)?;
+        let Weight::Face(face) = self.shaper.borrow_mut().add_face(font) else {
+            unreachable!("an added face is a Face");
+        };
+        let id = FontId(face.index());
+        self.fonts.insert(name.to_string(), id);
+        Ok(id)
+    }
+
+    fn measure(&mut self, label: &Label) -> TextLayout {
+        self.shaper.borrow_mut().label(label, self.face)
+    }
+
+    fn font_metrics(&mut self, font: Option<FontId>, size: f32) -> FontMetrics {
+        let face = font.map_or(self.face, FontId::weight);
+        self.shaper.borrow().metrics(face, size)
     }
 
     fn play(&mut self, name: &str, opts: Play) -> Result<SoundHandle, String> {
@@ -424,6 +514,29 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
     fn set_volume(&mut self, bus: Bus, volume: f32) {
         if let Some(audio) = &mut self.audio {
             audio.set_volume(bus, volume);
+        }
+    }
+
+    fn set_fullscreen(&mut self, on: bool) {
+        self.fullscreen_request = Some(on);
+    }
+
+    fn fullscreen(&self) -> bool {
+        self.fullscreen
+    }
+
+    fn show_cursor(&mut self, show: bool) {
+        self.cursor_shown = show;
+    }
+
+    fn pause_sound(&mut self, paused: bool) {
+        self.sound_paused = paused;
+        if let Some(audio) = &mut self.audio {
+            if paused {
+                audio.pause();
+            } else {
+                audio.resume();
+            }
         }
     }
 
@@ -609,9 +722,11 @@ impl Shade {
 /// Triangles cut from an image, for art that bends rather than turns:
 /// skeletal animation (such as Spine), deformed images and trails. Each
 /// three indices make a triangle; one naming a missing vertex is skipped.
+/// Without an image the triangles fill with their corners' colours: shapes
+/// built at run time, such as a torn paper outline.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mesh2d {
-    pub image: Image,
+    pub image: Option<Image>,
     pub vertices: Vec<MeshVertex>,
     pub indices: Vec<u32>,
     pub blend: BlendMode,
@@ -724,6 +839,14 @@ pub struct Label {
     pub ruby: Vec<Ruby>,
     /// Line spacing as a multiple of the font's line height.
     pub spacing: f32,
+    /// A font from [`Engine::font`]; `None` is the app's.
+    pub font: Option<FontId>,
+    /// Space added between characters, as a fraction of the size: 0.1 adds
+    /// a tenth. Negative draws them closer.
+    pub tracking: f32,
+    /// Widens the glyphs and their spacing: 1.2 is a fifth wider, below 1
+    /// narrower. Heights stay as they are.
+    pub stretch: f32,
 }
 
 impl Label {
@@ -741,6 +864,9 @@ impl Label {
             reveal: None,
             ruby: Vec::new(),
             spacing: 1.0,
+            font: None,
+            tracking: 0.0,
+            stretch: 1.0,
         }
     }
 }
@@ -756,6 +882,11 @@ pub struct Group {
     pub shade: Option<Shade>,
     /// The layer's size against the window: 0.5 draws at half size.
     pub resolution: f32,
+    /// Where the group's draws are, as x, y, width and height through the
+    /// current view. Only this part is drawn onto what's beneath, and a
+    /// material's position runs 0 to 1 across it, so a pattern stays on a
+    /// sprite as it moves. `None` is the whole window.
+    pub bounds: Option<[f32; 4]>,
 }
 
 impl Default for Group {
@@ -765,6 +896,7 @@ impl Default for Group {
             blend: BlendMode::Normal,
             shade: None,
             resolution: 1.0,
+            bounds: None,
         }
     }
 }
@@ -870,6 +1002,26 @@ pub enum Draw {
         h: f32,
         alpha: f32,
     },
+    /// A rectangle shaded from one colour to another, with rounded corners.
+    /// `angle` is the way it runs, clockwise from left to right in radians:
+    /// a quarter turn runs top to bottom.
+    Gradient {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        /// 0xRRGGBB at the start and the end.
+        from: u32,
+        to: u32,
+        from_alpha: f32,
+        to_alpha: f32,
+        angle: f32,
+        radius: f32,
+    },
+    /// Cut what follows to x, y, width and height, placed through the
+    /// current view; `None` stops cutting. A group drawn while it is set
+    /// is cut as a whole, and its draws as well.
+    Clip(Option<[f32; 4]>),
     /// Draw what follows through a camera; `None` goes back to app pixels.
     View(Option<View2d>),
     /// Start a [`Group`].

@@ -1,0 +1,15 @@
+id = "n47v0y9cqd0js0yw7xmvp55rxw"
+kind = "todo"
+title = "Label fonts, letter spacing and stretch"
+description = "Labels draw in the one app font. Games set headings in their own faces, with letter spacing and a horizontal stretch. Line metrics should come from the face drawn with, not the embedded one."
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 2
+state = "closed"
+resolution = "done"
+created_at = "2026-12-13T17:37:09.280566545Z"
+updated_at = "2026-12-13T17:48:19.037207626Z"
+
+[[notes]]
+timestamp = "2026-12-13T17:48:19.020517893Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = "Label.font, tracking (fraction of size) and stretch; line metrics come from the label's face. Fonts load in Stage, so measuring needs no window."

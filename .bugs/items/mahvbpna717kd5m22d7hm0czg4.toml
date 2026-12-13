@@ -1,0 +1,15 @@
+id = "mahvbpna717kd5m22d7hm0czg4"
+kind = "todo"
+title = "Fullscreen toggle and hiding the cursor"
+description = "Apps can't switch between a window and fullscreen, or hide the mouse cursor while a pad is in use. Both are settings menu staples."
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 2
+state = "closed"
+resolution = "done"
+created_at = "2026-12-13T17:37:09.276257659Z"
+updated_at = "2026-12-13T17:48:19.033241848Z"
+
+[[notes]]
+timestamp = "2026-12-13T17:48:19.016228858Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = "Engine::set_fullscreen, fullscreen and show_cursor, applied on Wayland each poll."

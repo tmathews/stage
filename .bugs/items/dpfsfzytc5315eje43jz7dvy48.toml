@@ -1,0 +1,15 @@
+id = "dpfsfzytc5315eje43jz7dvy48"
+kind = "todo"
+title = "Clip rectangles for 2D draws"
+description = "Draws can't be cut to a rectangle, so a scrolling list or a panel's contents spill past their box. A draw that sets a clip for what follows, and one that clears it, covers menus, manual pages and maps."
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 2
+state = "closed"
+resolution = "done"
+created_at = "2026-12-13T17:37:09.267746028Z"
+updated_at = "2026-12-13T17:48:19.025038773Z"
+
+[[notes]]
+timestamp = "2026-12-13T17:48:19.008530340Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = "Draw::Clip sets a scissor for what follows, through the current view; groups keep the clip of where they began."

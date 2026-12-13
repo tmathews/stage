@@ -238,7 +238,7 @@ impl Scene {
             }
         }
         Mesh2d {
-            image: self.panel,
+            image: Some(self.panel),
             vertices,
             indices,
             blend: BlendMode::Normal,

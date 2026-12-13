@@ -1,0 +1,15 @@
+id = "6yce4wtma53n3fbyx905my3vnr"
+kind = "todo"
+title = "Gradient rectangles and meshes without an image"
+description = "Backdrops and fades want a rectangle shaded from one colour to another at an angle. Shapes built at run time (paper cutouts, trails) want triangles coloured per corner with no image behind them; a mesh needs an image today."
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 2
+state = "closed"
+resolution = "done"
+created_at = "2026-12-13T17:37:09.270088805Z"
+updated_at = "2026-12-13T17:48:19.026810681Z"
+
+[[notes]]
+timestamp = "2026-12-13T17:48:19.010586722Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = "Draw::Gradient runs at an angle with rounded corners; Mesh2d's image is optional, filling with corner colours without one."

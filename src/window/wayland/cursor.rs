@@ -135,7 +135,25 @@ impl Platform {
         }
     }
 
+    /// Hide the cursor over this window, or show it again: hidden while a
+    /// game is played with a pad, say.
+    pub fn set_cursor_hidden(&mut self, hidden: bool) {
+        if self.cursor_hidden == hidden {
+            return;
+        }
+        self.cursor_hidden = hidden;
+        if let Some(serial) = self.cursor_serial {
+            self.apply_cursor(serial);
+        }
+    }
+
     pub(super) fn apply_cursor(&mut self, serial: u32) {
+        if self.cursor_hidden {
+            if let Some(pointer) = &self.pointer {
+                pointer.set_cursor(serial, None, 0, 0);
+            }
+            return;
+        }
         if let Some(dev) = &self.cursor_shape_device {
             dev.set_shape(serial, self.cursor.shape());
             return;

@@ -83,6 +83,19 @@ memory twice. Moving to another GPU loads every image again from its file.
 | Alpha | Straight | Premultiplied for art exported that way (a Spine page with `pma: true`) |
 | Mipmaps | Off | On for art drawn well below its size; costs a third more GPU memory |
 | Filter | The app's | Nearest for pixel art in an otherwise smooth game, or the reverse |
+| Mask | None | A size, to keep the image's alpha at that size on its long side |
+
+## Alpha Masks
+
+A game tracing an outline around art, or testing a point against its
+shape, needs the image's alpha after its pixels are let go. The mask option
+keeps a reduced copy, made on the worker that decodes the image, so the
+full image is never held for it. `image_mask` gives it once the image has
+decoded, and freeing the image drops it.
+
+Each value is the average alpha of the pixels it covers. A BC7 texture's
+mask is decoded from its smallest mip level still at least the mask's
+size.
 
 ## Compressed Textures
 

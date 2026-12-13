@@ -54,6 +54,60 @@ pub struct ImageOptions {
     pub mipmaps: bool,
     /// Sample it this way rather than with the app's filter.
     pub filter: Option<Filter>,
+    /// Keep its alpha at this size on its long side, for tracing its
+    /// outline or testing a point against its shape after its pixels are
+    /// let go. 0 keeps none.
+    pub mask: u32,
+}
+
+/// An image's alpha, reduced: each value the average of the pixels it
+/// covers, row by row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AlphaMask {
+    pub width: u32,
+    pub height: u32,
+    pub alpha: Vec<u8>,
+}
+
+impl AlphaMask {
+    /// The alpha at `u` and `v`, each 0 to 1 across the image; 0 outside.
+    pub fn at(&self, u: f32, v: f32) -> u8 {
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return 0;
+        }
+        let x = ((u * self.width as f32) as u32).min(self.width - 1);
+        let y = ((v * self.height as f32) as u32).min(self.height - 1);
+        self.alpha[(y * self.width + x) as usize]
+    }
+
+    /// `rgba`'s alpha averaged down to `long` on its long side, or left at
+    /// its size if that is smaller.
+    fn reduce(rgba: &[u8], width: u32, height: u32, long: u32) -> AlphaMask {
+        let k = (long as f32 / width.max(height) as f32).min(1.0);
+        let mw = ((width as f32 * k).round() as u32).max(1);
+        let mh = ((height as f32 * k).round() as u32).max(1);
+        let mut sum = vec![0u32; (mw * mh) as usize];
+        let mut count = vec![0u32; (mw * mh) as usize];
+        for y in 0..height {
+            let my = (y as u64 * mh as u64 / height as u64) as u32;
+            for x in 0..width {
+                let mx = (x as u64 * mw as u64 / width as u64) as u32;
+                let i = (my * mw + mx) as usize;
+                sum[i] += rgba[((y * width + x) * 4 + 3) as usize] as u32;
+                count[i] += 1;
+            }
+        }
+        let alpha = sum
+            .iter()
+            .zip(&count)
+            .map(|(s, c)| (s + c / 2).checked_div(*c).unwrap_or(0) as u8)
+            .collect();
+        AlphaMask {
+            width: mw,
+            height: mh,
+            alpha,
+        }
+    }
 }
 
 /// Running totals of image loading, in milliseconds. Take one before a
@@ -101,6 +155,8 @@ pub struct Bitmap {
     pub width: u32,
     pub height: u32,
     pub(crate) pixels: Pixels,
+    /// Kept apart from the pixels once decoded: it outlives them.
+    mask: Option<AlphaMask>,
 }
 
 impl Bitmap {
@@ -166,6 +222,8 @@ struct Entry {
     slot: Slot,
     name: String,
     opts: ImageOptions,
+    /// The alpha mask asked for in the options, once decoded.
+    mask: Option<Arc<AlphaMask>>,
     /// Loaded with [`Images::load`]: the window uploads it before the next
     /// frame draws, rather than in the background.
     now: bool,
@@ -195,7 +253,7 @@ impl Budget {
 struct Job {
     id: usize,
     path: String,
-    alpha: Alpha,
+    opts: ImageOptions,
     cancel: Arc<AtomicBool>,
 }
 
@@ -257,7 +315,7 @@ impl Loader {
                         let bytes = vfs.read(&job.path);
                         done.read_ms = ms(started);
                         let started = Instant::now();
-                        done.result = bytes.and_then(|b| decode(&job.path, b, job.alpha));
+                        done.result = bytes.and_then(|b| decode(&job.path, b, job.opts));
                         done.decode_ms = ms(started);
                         if let Ok(b) = &done.result {
                             *budget.used.lock().unwrap_or_else(|p| p.into_inner()) += b.bytes();
@@ -281,7 +339,31 @@ const KTX2_ID: [u8; 12] = [
 ];
 const VK_FORMAT_BC7_UNORM_BLOCK: u32 = 145;
 
-fn decode(name: &str, bytes: Vec<u8>, alpha: Alpha) -> Result<Bitmap, String> {
+fn decode(name: &str, bytes: Vec<u8>, opts: ImageOptions) -> Result<Bitmap, String> {
+    let mut bitmap = decode_pixels(name, bytes, opts.alpha)?;
+    if opts.mask > 0 {
+        bitmap.mask = Some(match &bitmap.pixels {
+            Pixels::Rgba(p) => AlphaMask::reduce(p, bitmap.width, bitmap.height, opts.mask),
+            // The smallest level still at least the mask's size, decoded.
+            Pixels::Bc7 { file, levels } => {
+                let long = bitmap.width.max(bitmap.height);
+                let level = (0..levels.len())
+                    .rev()
+                    .find(|&i| (long >> i).max(1) >= opts.mask)
+                    .unwrap_or(0);
+                let (w, h) = (
+                    (bitmap.width >> level).max(1),
+                    (bitmap.height >> level).max(1),
+                );
+                let rgba = bc7_to_rgba(&file[levels[level].clone()], w, h);
+                AlphaMask::reduce(&rgba, w, h, opts.mask)
+            }
+        });
+    }
+    Ok(bitmap)
+}
+
+fn decode_pixels(name: &str, bytes: Vec<u8>, alpha: Alpha) -> Result<Bitmap, String> {
     if bytes.starts_with(&KTX2_ID) {
         return read_ktx2(name, bytes);
     }
@@ -303,6 +385,7 @@ fn decode(name: &str, bytes: Vec<u8>, alpha: Alpha) -> Result<Bitmap, String> {
         width,
         height,
         pixels: Pixels::Rgba(pixels),
+        mask: None,
     })
 }
 
@@ -342,6 +425,7 @@ fn read_ktx2(name: &str, file: Vec<u8>) -> Result<Bitmap, String> {
         width,
         height,
         pixels: Pixels::Bc7 { file, levels },
+        mask: None,
     })
 }
 
@@ -413,6 +497,15 @@ impl Images {
         }
     }
 
+    /// The alpha mask an image was loaded to keep, once it has decoded.
+    pub fn mask(&self, id: Image) -> Option<Arc<AlphaMask>> {
+        let entry = self.list.get(id.0)?;
+        if matches!(entry.slot, Slot::Freed) {
+            return None;
+        }
+        entry.mask.clone()
+    }
+
     /// How many images were asked for; their ids run from 0.
     pub fn len(&self) -> usize {
         self.list.len()
@@ -447,9 +540,10 @@ impl Images {
             };
         }
         let path = self.path(name);
-        let bitmap = decode(&path, self.vfs.read(&path)?, opts.alpha)?;
+        let mut bitmap = decode(&path, self.vfs.read(&path)?, opts)?;
         let id = self.list.len();
         self.list.push(Entry {
+            mask: bitmap.mask.take().map(Arc::new),
             slot: Slot::Decoded(bitmap),
             name: name.to_string(),
             opts,
@@ -475,6 +569,7 @@ impl Images {
         }
         let id = self.list.len();
         self.list.push(Entry {
+            mask: None,
             slot: Slot::Failed,
             name: name.to_string(),
             opts,
@@ -493,7 +588,7 @@ impl Images {
         let job = Job {
             id,
             path: self.path(&self.list[id].name),
-            alpha: self.list[id].opts.alpha,
+            opts: self.list[id].opts,
             cancel: cancel.clone(),
         };
         let vfs = self.vfs.clone();
@@ -524,6 +619,7 @@ impl Images {
             Slot::Decoded(_) | Slot::Uploading { .. } => self.waiting -= 1,
             Slot::Ready { .. } | Slot::Failed => {}
         }
+        entry.mask = None;
         let budgeted = std::mem::take(&mut entry.budgeted);
         if let Some(l) = &self.loader {
             l.budget.give_back(budgeted);
@@ -578,8 +674,11 @@ impl Images {
             self.stats.decode_ms += done.decode_ms;
             self.stats.stalled_ms += done.stalled_ms;
             entry.slot = match done.result {
-                Ok(b) => {
+                Ok(mut b) => {
                     entry.budgeted = b.bytes();
+                    if let Some(mask) = b.mask.take() {
+                        entry.mask = Some(Arc::new(mask));
+                    }
                     Slot::Decoded(b)
                 }
                 Err(e) => {
@@ -799,6 +898,49 @@ mod tests {
             images.collect(true);
         }
         assert_eq!(&images.rgba(queued).unwrap()[..4], &[255, 0, 0, 128]);
+    }
+
+    #[test]
+    fn masks_outlive_the_pixels() {
+        let mut images = Images::new(vfs("masks_outlive_the_pixels"), "img");
+        let opts = ImageOptions {
+            mask: 2,
+            ..ImageOptions::default()
+        };
+        // 7x4 halves to 2x1, every pixel half see-through.
+        let id = images.preload_with("3.png", opts);
+        let tex = images.preload_with("tex.ktx2", opts);
+        assert_eq!(images.mask(id), None);
+        settle(&mut images);
+        let mask = images.mask(id).unwrap();
+        assert_eq!((mask.width, mask.height), (2, 1));
+        assert_eq!(mask.alpha, vec![128, 128]);
+        assert_eq!(mask.at(0.9, 0.5), 128);
+        assert_eq!(mask.at(1.5, 0.5), 0);
+        // BC7 from the smallest level at least that size: transparent.
+        let mask = images.mask(tex).unwrap();
+        assert_eq!((mask.width, mask.height), (2, 1));
+        assert_eq!(mask.alpha, vec![0, 0]);
+        // No mask unless asked; none once freed.
+        let plain = images.load("0.png").unwrap();
+        assert_eq!(images.mask(plain), None);
+        images.free(id);
+        assert_eq!(images.mask(id), None);
+    }
+
+    #[test]
+    fn reduce_averages_what_each_value_covers() {
+        // 4x2: left half opaque, right half clear, reduced to 2x1.
+        let mut rgba = vec![0u8; 4 * 2 * 4];
+        for y in 0..2 {
+            for x in 0..2 {
+                rgba[(y * 4 + x) * 4 + 3] = 255;
+            }
+        }
+        let m = AlphaMask::reduce(&rgba, 4, 2, 2);
+        assert_eq!((m.width, m.height, m.alpha), (2, 1, vec![255, 0]));
+        // Never larger than the image.
+        assert_eq!(AlphaMask::reduce(&rgba, 4, 2, 64).width, 4);
     }
 
     #[test]

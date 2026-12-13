@@ -132,6 +132,7 @@ pub struct Platform {
     /// lets one be made at any moment rather than only on the way in.
     cursor: Cursor,
     cursor_serial: Option<u32>,
+    cursor_hidden: bool,
     /// Every bound output: the proxy, its integer scale, its registry name
     /// (so a `GlobalRemove` can be matched) and its connector.
     outputs: Vec<OutputEntry>,
@@ -145,6 +146,8 @@ pub struct Platform {
     /// The compositor says nothing of the window can be seen (minimised,
     /// on another workspace, or the screen locked), so drawing is wasted.
     pub suspended: bool,
+    /// The compositor has the window fullscreen.
+    pub fullscreen: bool,
     pub configured: bool,
     pub logical_size: (u32, u32),
     pending_size: Option<(u32, u32)>,
@@ -320,6 +323,8 @@ pub fn init(title: &str, app_id: &str, logical: (u32, u32)) -> Result<Init, Stri
         entered: Vec::new(),
         running: true,
         suspended: false,
+        fullscreen: false,
+        cursor_hidden: false,
         configured: false,
         logical_size: logical,
         pending_size: None,
@@ -610,6 +615,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Platform {
                 };
                 state.pending_resizing = has(xdg_toplevel::State::Resizing);
                 state.suspended = has(xdg_toplevel::State::Suspended);
+                state.fullscreen = has(xdg_toplevel::State::Fullscreen);
             }
             xdg_toplevel::Event::Close => state.running = false,
             _ => {}

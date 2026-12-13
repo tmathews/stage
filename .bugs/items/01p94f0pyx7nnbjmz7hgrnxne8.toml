@@ -1,0 +1,15 @@
+id = "01p94f0pyx7nnbjmz7hgrnxne8"
+kind = "todo"
+title = "Pausing all sound from the app"
+description = "The mixer pauses when the window hides, but an app can't pause every sound for its own pause menu and resume them where they stopped."
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 3
+state = "closed"
+resolution = "done"
+created_at = "2026-12-13T17:37:09.278423614Z"
+updated_at = "2026-12-13T17:48:19.034901966Z"
+
+[[notes]]
+timestamp = "2026-12-13T17:48:19.018521183Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = "Engine::pause_sound pauses the whole mixer; showing a hidden window no longer resumes sound the app paused."

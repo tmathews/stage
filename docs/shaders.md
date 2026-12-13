@@ -75,7 +75,14 @@ layout(location = 0) out vec4 out_color;  // premultiplied
 | `tex` | The sprite's image, a group's layer, or the frame for a post effect |
 | `tex2` | The `Shade`'s second texture; declare it only when it's set |
 | `v_color` | The sprite's tint and alpha, or a mesh corner's colour; multiply it in to honour them |
+| `v_extra.xy` | Where the fragment is on the sprite or group, 0 to 1 from its top-left corner |
 | `pc.params` | The `Shade`'s 28 floats, in order: `params[0].x` is the first |
+
+A sprite's `v_uv` is its place in the image, which for a frame of a sprite
+sheet says nothing of where on the frame it is. A group's layer covers the
+window, so its `v_uv` runs across the window. `v_extra.xy` gives both a
+position of their own, so a pattern (a dissolve, a wipe) stays put on the
+art as it moves. A group with bounds runs it across those bounds.
 
 Textures hold premultiplied colour and the output must be premultiplied
 too. A tinted texel is `texel * vec4(v_color.rgb * v_color.a, v_color.a)`.

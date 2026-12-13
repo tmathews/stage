@@ -140,6 +140,8 @@ struct Range {
     count: u32,
     tex: TexSlot,
     style: Style,
+    /// The scissor, physical px: x, y, width, height. `None` draws anywhere.
+    clip: Option<[u32; 4]>,
 }
 
 /// How a range of draws is shaded and blended, beyond its texture.
@@ -169,6 +171,8 @@ pub struct DrawList {
     pub opacity: f32,
     /// The fade applied to everything pushed while it is set (physical px).
     mask: [f32; 4],
+    /// The scissor for what is pushed from now on.
+    clip: Option<[u32; 4]>,
 }
 
 impl DrawList {
@@ -180,11 +184,44 @@ impl DrawList {
                 count: 0,
                 tex: TexSlot::Atlas,
                 style: Style::default(),
+                clip: None,
             }],
             params: vec![[0.0; PARAMS]],
             scale,
             opacity: 1.0,
             mask: NO_MASK,
+            clip: None,
+        }
+    }
+
+    /// Cut what is pushed from now on to `r` (logical px), or stop cutting
+    /// with `None`. Unlike [`set_fade`](Self::set_fade) it cuts every side,
+    /// and costs a scissor change on the GPU rather than per-vertex data.
+    pub fn set_clip(&mut self, r: Option<Rect>) {
+        let s = self.scale;
+        let clip = r.map(|r| {
+            let x0 = (r.min.x * s).round().max(0.0);
+            let y0 = (r.min.y * s).round().max(0.0);
+            let x1 = (r.max.x * s).round().max(x0);
+            let y1 = (r.max.y * s).round().max(y0);
+            [x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32]
+        });
+        if clip == self.clip {
+            return;
+        }
+        self.clip = clip;
+        let cur = self.ranges.last_mut().unwrap();
+        if cur.count == 0 {
+            cur.clip = clip;
+        } else {
+            let (first, tex, style) = (cur.first + cur.count, cur.tex, cur.style);
+            self.ranges.push(Range {
+                first,
+                count: 0,
+                tex,
+                style,
+                clip,
+            });
         }
     }
 
@@ -223,12 +260,13 @@ impl DrawList {
             if cur.count == 0 {
                 cur.tex = tex;
             } else {
-                let (first, style) = (cur.first + cur.count, cur.style);
+                let (first, style, clip) = (cur.first + cur.count, cur.style, cur.clip);
                 self.ranges.push(Range {
                     first,
                     count: 0,
                     tex,
                     style,
+                    clip,
                 });
             }
         }
@@ -264,12 +302,13 @@ impl DrawList {
         if cur.count == 0 {
             cur.style = style;
         } else {
-            let (first, tex) = (cur.first + cur.count, cur.tex);
+            let (first, tex, clip) = (cur.first + cur.count, cur.tex, cur.clip);
             self.ranges.push(Range {
                 first,
                 count: 0,
                 tex,
                 style,
+                clip,
             });
         }
     }
@@ -704,7 +743,9 @@ impl DrawList {
 
     /// A tinted image on any four corners (TL, TR, BR, BL, logical px), for
     /// sprites turned, scaled or skewed. The tint multiplies the
-    /// premultiplied texel, so white draws the image as it is.
+    /// premultiplied texel, so white draws the image as it is. A material
+    /// gets the quad's own position, 0 to 1 from its top-left corner, in
+    /// `extra.xy`: atlas UVs don't tell it where on the sprite it is.
     pub fn image_quad(
         &mut self,
         corners: [Point; 4],
@@ -714,13 +755,20 @@ impl DrawList {
     ) {
         self.require_tex(slot);
         let s = self.scale;
-        self.push_quad(
-            corners.map(|p| [p.x * s, p.y * s]),
-            uv,
-            tint,
-            MODE_ICON,
-            [0.0; 4],
-        );
+        let local = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let shaded = self.shade(tint);
+        let mask = self.mask;
+        let v = |i: usize| Vertex {
+            pos: [corners[i].x * s, corners[i].y * s],
+            uv: uv[i],
+            color: shaded,
+            mode: MODE_ICON,
+            extra: [local[i][0], local[i][1], 0.0, 0.0],
+            mask,
+        };
+        self.verts
+            .extend_from_slice(&[v(0), v(1), v(2), v(0), v(2), v(3)]);
+        self.ranges.last_mut().unwrap().count += 6;
     }
 
     /// One triangle of an image (logical px), each corner with its own UV
@@ -1432,9 +1480,30 @@ impl Renderer2d {
             let ycbcr = self.ycbcr.borrow();
             let ycbcr_sets = self.ycbcr_sets.borrow();
             let mut bound: Option<(vk::Pipeline, u32)> = None;
+            let mut scissor: Option<[u32; 4]> = None;
             for range in &list.ranges {
                 if range.count == 0 {
                     continue;
+                }
+                if range.clip != scissor {
+                    let [x, y, w, h] = range.clip.unwrap_or([0, 0, extent.width, extent.height]);
+                    let x = x.min(extent.width);
+                    let y = y.min(extent.height);
+                    device.cmd_set_scissor(
+                        cmd,
+                        0,
+                        &[vk::Rect2D {
+                            offset: vk::Offset2D {
+                                x: x as i32,
+                                y: y as i32,
+                            },
+                            extent: vk::Extent2D {
+                                width: w.min(extent.width - x),
+                                height: h.min(extent.height - y),
+                            },
+                        }],
+                    );
+                    scissor = range.clip;
                 }
                 let set = sets.get(range.tex);
                 let yuv = ycbcr_sets.get(&set).and_then(|k| ycbcr.get(k));
@@ -1573,6 +1642,22 @@ mod tests {
         assert_eq!(list.ranges[1].style.blend, BlendMode::Add);
         assert_eq!(list.params.len(), 2);
         assert_eq!(list.ranges[2].style, Style::default());
+    }
+
+    #[test]
+    fn a_clip_carries_through_later_ranges_until_cleared() {
+        let mut list = DrawList::new(2.0);
+        let unit = Rect::from_xywh(0.0, 0.0, 1.0, 1.0);
+        list.solid(unit, Rgba::WHITE);
+        list.set_clip(Some(Rect::from_xywh(1.0, 2.0, 3.0, 4.0)));
+        list.solid(unit, Rgba::WHITE);
+        list.set_style(BlendMode::Add, 0, None, None);
+        list.solid(unit, Rgba::WHITE);
+        list.set_clip(None);
+        list.solid(unit, Rgba::WHITE);
+        let clips: Vec<_> = list.ranges.iter().map(|r| r.clip).collect();
+        let cut = Some([2, 4, 6, 8]);
+        assert_eq!(clips, vec![None, cut, cut, None]);
     }
 
     #[test]

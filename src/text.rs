@@ -29,7 +29,6 @@
 //! ```
 
 use std::collections::HashMap;
-use std::ops::Range;
 use std::os::fd::RawFd;
 use std::rc::Rc;
 use std::sync::{mpsc, Arc};
@@ -37,151 +36,18 @@ use std::sync::{mpsc, Arc};
 use ash::vk;
 use resvg::{tiny_skia, usvg};
 
+use std::cell::RefCell;
+
 use crate::geom::{Point, Rect};
 use crate::gpu::upload::{self, PendingUpload, Texture};
 use crate::render2d::{DrawList, Rgba};
+use crate::shape::{size_key, Layout, Spacing, FONT_BYTES};
+pub use crate::shape::{FaceId, Font, Shaper, Weight};
 
 pub const FONT_SIZE: f32 = 18.0; // logical px, matches Pango absolute size 18
 
 const ATLAS_SIZE: u32 = 1024;
 const PAD: u32 = 1;
-
-/// The primary font is embedded, while the CJK fallback is loaded from the
-/// system. That asymmetry is deliberate:
-///
-/// - **Bootstrap.** Something has to draw the first frame. The embedded font is
-///   available synchronously — no fontconfig, no `fc-match` subprocess, no file
-///   I/O. The CJK font can be asynchronous precisely because it is an
-///   *enhancement*: text renders immediately in Latin and CJK folds in later via
-///   [`TextSystem::add_fallback`]. A system-loaded primary would have to block
-///   startup on a subprocess, a read and a parse, or leave nothing to draw with.
-/// - **Size.** This file is ~600 KB; Noto Sans CJK is ~19 MB, over 30× larger.
-///   Embedding that in every binary would cost far more than the scripts most
-///   sessions render.
-/// - **Stable metrics.** Layout is measured, not fixed — yggdrasil sizes its
-///   nodes from [`TextSystem::measure`] and [`TextSystem::line_height`]. Pinning
-///   the primary font pins that geometry. A fallback perturbs far less, since it
-///   only supplies glyphs the primary lacks.
-///
-/// The cost is that on a normally-provisioned desktop this duplicates a font
-/// already installed system-wide. That is judged worth a guaranteed first frame,
-/// especially for apps that may run before a session is fully up.
-///
-/// Switching the primary font to a system one is therefore not just a loader
-/// change: swapping it mid-run changes text metrics, so every consumer with
-/// measured layout needs a relayout hook first.
-static FONT_BYTES: &[u8] = include_bytes!("../assets/NotoSans-Regular.ttf");
-/// Bold face, embedded alongside the regular one.
-///
-/// Synthesising bold (drawing the same glyphs offset) looks visibly wrong at UI
-/// sizes, and resolving a system face would reintroduce the fontconfig lookup
-/// the regular face is embedded to avoid. ~630 KB is the honest cost.
-static BOLD_BYTES: &[u8] = include_bytes!("../assets/NotoSans-Bold.ttf");
-/// Medium and ExtraBold, for the same reasons (~620 KB each): the weights
-/// a heading or a label between regular and bold is drawn in.
-static MEDIUM_BYTES: &[u8] = include_bytes!("../assets/NotoSans-Medium.ttf");
-static EXTRA_BOLD_BYTES: &[u8] = include_bytes!("../assets/NotoSans-ExtraBold.ttf");
-/// The embedded faces' slots in `fonts`, one per [`Weight`]; fallbacks
-/// follow.
-const FACES: usize = 4;
-
-/// A font face — shared bytes and a face index — ready to shape (harfrust)
-/// and rasterize (swash). Cheap to clone. The fallback loader delivers these
-/// for [`TextSystem::add_fallback`].
-#[derive(Clone)]
-pub struct Font {
-    shaper: harfrust::Font,
-    data: Arc<dyn AsRef<[u8]> + Send + Sync>,
-    index: u32,
-}
-
-impl Font {
-    /// Face `index` of a font file's bytes; `None` if it isn't a font.
-    pub fn from_bytes(data: Vec<u8>, index: u32) -> Option<Font> {
-        Self::from_shared(Arc::new(data), index)
-    }
-
-    fn from_shared(data: Arc<dyn AsRef<[u8]> + Send + Sync>, index: u32) -> Option<Font> {
-        swash::FontRef::from_index((*data).as_ref(), index as usize)?;
-        let shaper = harfrust::Font::new(data.clone(), index)?;
-        Some(Font {
-            shaper,
-            data,
-            index,
-        })
-    }
-
-    fn swash(&self) -> swash::FontRef<'_> {
-        swash::FontRef::from_index((*self.data).as_ref(), self.index as usize)
-            .expect("validated in from_shared")
-    }
-
-    fn covers(&self, ch: char) -> bool {
-        self.swash().charmap().map(ch) != 0
-    }
-
-    /// Carries colour glyphs: bitmap strikes (CBDT, sbix) or COLR layers.
-    fn has_color(&self) -> bool {
-        let f = self.swash();
-        [b"CBDT", b"sbix", b"COLR"]
-            .iter()
-            .any(|t| f.table(swash::tag_from_bytes(t)).is_some())
-    }
-}
-
-/// The emoji font's slot in glyph keys and layouts (the others index `fonts`).
-const EMOJI_SLOT: u16 = u16::MAX;
-/// Faces from [`TextSystem::add_face`] take the slots from here up, so
-/// adding one never moves a fallback's slot.
-const FACE_SLOT_BASE: u16 = 0x8000;
-
-/// One shaped glyph, in logical px at the size it was laid out for, in visual
-/// order. `pen` is where the pen stood; `x`/`y` add the glyph's offset.
-#[derive(Clone, Copy, Debug)]
-struct Placed {
-    font: u16,
-    gid: u32,
-    pen: f32,
-    x: f32,
-    y: f32,
-    adv: f32,
-    /// Byte index of the cluster's first character in the laid-out string.
-    cluster: u32,
-    rtl: bool,
-}
-
-struct Layout {
-    glyphs: Vec<Placed>,
-    width: f32,
-}
-
-/// Characters that belong to the run before them, whatever covers them:
-/// joiners, variation selectors, skin tones, tags, the keycap, and the common
-/// combining-mark blocks. Splitting a sequence across fonts would break it.
-fn joins_previous(ch: char) -> bool {
-    matches!(ch as u32,
-        0x200C | 0x200D | 0x20E3 | 0xFE00..=0xFE0F | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F
-        | 0x0300..=0x036F | 0x0483..=0x0489 | 0x0591..=0x05BD | 0x064B..=0x065F | 0x0670
-        | 0x0900..=0x0903 | 0x093A..=0x094F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF
-        | 0xFE20..=0xFE2F)
-}
-
-/// A face added with [`TextSystem::add_face`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct FaceId(u16);
-
-/// Which face to draw with: an embedded weight, or a face the app added.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub enum Weight {
-    #[default]
-    Regular,
-    Bold,
-    Medium,
-    ExtraBold,
-    /// A face from [`TextSystem::add_face`]: a game's pixel font, a brand
-    /// typeface.
-    Face(FaceId),
-}
 
 /// Base icon raster size in logical px (multiplied by the output scale).
 pub const ICON_RASTER: f32 = 48.0;
@@ -286,20 +152,9 @@ struct IconSource {
 }
 
 pub struct TextSystem {
-    /// The shaping chain: regular, bold, medium, extra bold, then fallbacks (e.g. Noto Sans CJK)
-    /// consulted in order for characters the face lacks. Fallbacks arrive from
-    /// the background loader; there are none until then.
-    fonts: Vec<Font>,
-    /// Faces the app added ([`TextSystem::add_face`]), at slots from
-    /// [`FACE_SLOT_BASE`].
-    faces: Vec<Font>,
-    /// The colour-emoji font, consulted last (and first for a character with
-    /// emoji presentation, U+FE0F). `None` until the loader delivers it.
-    emoji: Option<Font>,
-    scaler: swash::scale::ScaleContext,
-    /// Shaped strings, by text, weight and size; cleared when the fallback
-    /// chain changes (and when it grows past a bound).
-    layouts: HashMap<(String, Weight, u16), Rc<Layout>>,
+    /// Fonts and shaped text, shared with the app's [`crate::Stage`] so it
+    /// measures text as it draws.
+    shaper: Rc<RefCell<Shaper>>,
     /// R8 atlas for text glyphs.
     pub texture: Texture,
     /// RGBA atlas for (colour-capable) icons, sampled via MODE_ICON.
@@ -332,11 +187,17 @@ impl TextSystem {
         mem_props: &vk::PhysicalDeviceMemoryProperties,
         scale: f32,
     ) -> Result<TextSystem, String> {
-        let font = Font::from_shared(Arc::new(FONT_BYTES), 0).ok_or("load font")?;
-        let bold = Font::from_shared(Arc::new(BOLD_BYTES), 0).ok_or("load bold font")?;
-        let medium = Font::from_shared(Arc::new(MEDIUM_BYTES), 0).ok_or("load medium font")?;
-        let extra_bold =
-            Font::from_shared(Arc::new(EXTRA_BOLD_BYTES), 0).ok_or("load extra bold font")?;
+        Self::with_shaper(device, mem_props, scale, Rc::default())
+    }
+
+    /// [`new`](Self::new), shaping with `shaper`: one shared with whatever
+    /// else measures text.
+    pub fn with_shaper(
+        device: &ash::Device,
+        mem_props: &vk::PhysicalDeviceMemoryProperties,
+        scale: f32,
+        shaper: Rc<RefCell<Shaper>>,
+    ) -> Result<TextSystem, String> {
         // Fallback (CJK) fonts are large and slow to find and read, so they
         // are loaded on a background thread and folded in via `add_fallback`.
         let texture = upload::create_texture(
@@ -355,11 +216,7 @@ impl TextSystem {
         )?;
 
         let mut ts = TextSystem {
-            fonts: vec![font, bold, medium, extra_bold],
-            faces: Vec::new(),
-            emoji: None,
-            scaler: swash::scale::ScaleContext::new(),
-            layouts: HashMap::new(),
+            shaper,
             texture,
             icon_texture,
             packer: Packer::new(),
@@ -535,9 +392,13 @@ impl TextSystem {
     /// finishes. Clears the glyph cache so any characters that were rendered as
     /// tofu re-rasterize using the new font.
     pub fn add_fallback(&mut self, font: Font) {
-        self.fonts.push(font);
-        self.layouts.clear();
+        self.shaper.borrow_mut().add_fallback(font);
         self.reset();
+    }
+
+    /// The shaper this draws with.
+    pub fn shaper(&self) -> &Rc<RefCell<Shaper>> {
+        &self.shaper
     }
 
     /// Add a face to draw with, read from a font file by the app:
@@ -553,10 +414,7 @@ impl TextSystem {
     /// ([`line_height_sized`](Self::line_height_sized),
     /// [`ascent_sized`](Self::ascent_sized)) stay the embedded face's.
     pub fn add_face(&mut self, font: Font) -> Weight {
-        let id = FaceId(self.faces.len() as u16);
-        assert!(FACE_SLOT_BASE + id.0 < EMOJI_SLOT, "too many faces");
-        self.faces.push(font);
-        Weight::Face(id)
+        self.shaper.borrow_mut().add_face(font)
     }
 
     /// Add the colour-emoji font once its background load finishes; emoji
@@ -564,8 +422,7 @@ impl TextSystem {
     /// icon atlas are not reclaimed until the next DPI repack — bounded by
     /// how many distinct emoji a session renders, which is small.
     pub fn add_emoji(&mut self, data: Vec<u8>) {
-        self.emoji = Font::from_bytes(data, 0);
-        self.layouts.clear();
+        self.shaper.borrow_mut().add_emoji(data);
         self.reset();
     }
 
@@ -687,8 +544,10 @@ impl TextSystem {
 
     /// [`line_height`](Self::line_height) at a specific size.
     pub fn line_height_sized(&self, size: f32) -> f32 {
-        let m = self.fonts[0].swash().metrics(&[]).scale(size);
-        m.ascent + m.descent + m.leading
+        self.shaper
+            .borrow()
+            .metrics(Weight::Regular, size)
+            .line_height
     }
 
     /// Distance in logical px from the top of a line to its baseline.
@@ -703,144 +562,11 @@ impl TextSystem {
 
     /// [`ascent`](Self::ascent) at a specific size.
     pub fn ascent_sized(&self, size: f32) -> f32 {
-        self.fonts[0].swash().metrics(&[]).scale(size).ascent
+        self.shaper.borrow().metrics(Weight::Regular, size).ascent
     }
 
-    /// The font slot for `ch` in a run whose face is `base` (0 regular, 1
-    /// bold): the face if it has the character, else the first fallback that
-    /// does, else the emoji font — which comes first for an emoji presentation
-    /// sequence (`next` is U+FE0F). Fallbacks are regular-only: CJK drawn bold
-    /// renders in the regular fallback rather than as tofu. Nothing covers it:
-    /// the face's tofu box.
-    fn pick(&self, ch: char, next: Option<char>, base: u16) -> u16 {
-        let emoji = self.emoji.as_ref().is_some_and(|e| e.covers(ch));
-        if emoji && next == Some('\u{FE0F}') {
-            return EMOJI_SLOT;
-        }
-        if self.font(base).is_some_and(|f| f.covers(ch)) {
-            return base;
-        }
-        // An added face missing a character (a pixel font without accents)
-        // borrows it from the embedded face before the fallbacks.
-        if base >= FACE_SLOT_BASE && self.fonts[0].covers(ch) {
-            return 0;
-        }
-        if let Some(i) = (FACES..self.fonts.len()).find(|&i| self.fonts[i].covers(ch)) {
-            return i as u16;
-        }
-        if emoji {
-            EMOJI_SLOT
-        } else {
-            base
-        }
-    }
-
-    fn font(&self, slot: u16) -> Option<&Font> {
-        match slot {
-            EMOJI_SLOT => self.emoji.as_ref(),
-            s if s >= FACE_SLOT_BASE => self.faces.get((s - FACE_SLOT_BASE) as usize),
-            s => self.fonts.get(s as usize),
-        }
-    }
-
-    /// Split `text` (logical order) into runs of one font each.
-    fn font_runs(&self, text: &str, base: u16) -> Vec<(u16, Range<usize>)> {
-        let mut runs: Vec<(u16, Range<usize>)> = Vec::new();
-        let mut it = text.char_indices().peekable();
-        while let Some((i, ch)) = it.next() {
-            let next = it.peek().map(|&(_, c)| c);
-            let end = i + ch.len_utf8();
-            let slot = match runs.last() {
-                Some(&(prev, _)) if joins_previous(ch) => prev,
-                // A fallback keeps punctuation and spaces it covers, so a CJK
-                // run's punctuation stays in the CJK face. Letters and digits
-                // the face has go back to it: CJK fonts carry Latin too, and
-                // keeping it would draw what follows CJK in the wrong weight.
-                Some(&(prev, _))
-                    if prev != base
-                        && prev != EMOJI_SLOT
-                        && self.font(prev).is_some_and(|f| f.covers(ch))
-                        && (!ch.is_alphanumeric()
-                            || !self.font(base).is_some_and(|f| f.covers(ch))) =>
-                {
-                    prev
-                }
-                _ => self.pick(ch, next, base),
-            };
-            match runs.last_mut() {
-                Some((prev, r)) if *prev == slot => r.end = end,
-                _ => runs.push((slot, i..end)),
-            }
-        }
-        runs
-    }
-
-    /// Shape `s` at `size` logical px: bidi runs in visual order, each split
-    /// into font runs and shaped with harfrust. Cached.
     fn layout(&mut self, s: &str, weight: Weight, size: f32) -> Rc<Layout> {
-        let key = (s.to_string(), weight, size_key(size));
-        if let Some(l) = self.layouts.get(&key) {
-            return l.clone();
-        }
-        let base = match weight {
-            Weight::Regular => 0,
-            Weight::Bold => 1,
-            Weight::Medium => 2,
-            Weight::ExtraBold => 3,
-            Weight::Face(id) => FACE_SLOT_BASE + id.0,
-        };
-        let mut glyphs = Vec::new();
-        let mut pen = 0.0f32;
-        let bidi = unicode_bidi::BidiInfo::new(s, None);
-        for para in &bidi.paragraphs {
-            let (levels, runs) = bidi.visual_runs(para, para.range.clone());
-            for run in runs {
-                let rtl = levels[run.start].is_rtl();
-                let mut subs = self.font_runs(&s[run.clone()], base);
-                if rtl {
-                    subs.reverse();
-                }
-                for (slot, r) in subs {
-                    let Some(font) = self.font(slot) else {
-                        continue;
-                    };
-                    let text = &s[run.start + r.start..run.start + r.end];
-                    let sf = harfrust::ShaperFont::new(&font.shaper);
-                    let mut buf = harfrust::Buffer::new();
-                    buf.push_str(text);
-                    buf.set_direction(if rtl {
-                        harfrust::Direction::RightToLeft
-                    } else {
-                        harfrust::Direction::LeftToRight
-                    });
-                    buf.guess_segment_properties();
-                    if harfrust::shape(&sf, &mut buf, harfrust::ShapeOptions::new()).is_err() {
-                        continue;
-                    }
-                    let k = size / f32::from(font.shaper.units_per_em());
-                    for (info, p) in buf.glyph_infos().iter().zip(buf.glyph_positions()) {
-                        let adv = p.x_advance as f32 * k;
-                        glyphs.push(Placed {
-                            font: slot,
-                            gid: info.glyph_id,
-                            pen,
-                            x: pen + p.x_offset as f32 * k,
-                            y: -(p.y_offset as f32) * k,
-                            adv,
-                            cluster: (run.start + r.start) as u32 + info.cluster,
-                            rtl,
-                        });
-                        pen += adv;
-                    }
-                }
-            }
-        }
-        let layout = Rc::new(Layout { glyphs, width: pen });
-        if self.layouts.len() > 4096 {
-            self.layouts.clear();
-        }
-        self.layouts.insert(key, layout.clone());
-        layout
+        self.shaper.borrow_mut().layout(s, weight, size)
     }
 
     /// Rasterize glyph `gid` of font `slot` at `size` logical px into an atlas:
@@ -1049,6 +775,7 @@ impl TextSystem {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_impl(
         &mut self,
         list: &mut DrawList,
@@ -1059,6 +786,49 @@ impl TextSystem {
         zoom: f32,
         weight: Weight,
         size: f32,
+    ) -> f32 {
+        self.draw_spaced(
+            list,
+            origin,
+            s,
+            color,
+            clip,
+            zoom,
+            weight,
+            size,
+            Spacing::PLAIN,
+        )
+    }
+
+    /// Baseline-anchored draw at a size, spread by `spacing`: letter
+    /// spacing, and glyphs stretched wider or narrower.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_spaced_baseline(
+        &mut self,
+        list: &mut DrawList,
+        baseline: Point,
+        s: &str,
+        color: Rgba,
+        weight: Weight,
+        size: f32,
+        spacing: Spacing,
+    ) -> f32 {
+        let top = Point::new(baseline.x, baseline.y - self.ascent_sized(size));
+        self.draw_spaced(list, top, s, color, None, 1.0, weight, size, spacing)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_spaced(
+        &mut self,
+        list: &mut DrawList,
+        origin: Point,
+        s: &str,
+        color: Rgba,
+        clip: Option<crate::geom::Rect>,
+        zoom: f32,
+        weight: Weight,
+        size: f32,
+        spacing: Spacing,
     ) -> f32 {
         let scale = self.scale;
         let clip_phys = clip.map(|c| {
@@ -1074,7 +844,8 @@ impl TextSystem {
         // snaps to a pixel once, for the whole run.
         let baseline_y = (origin.y * scale + self.ascent_sized(size) * scale * zoom).round();
         let start_x = origin.x * scale;
-        let layout = self.layout(s, weight, size);
+        let layout = self.shaper.borrow_mut().shape(s, weight, size, spacing);
+        let wide = spacing.stretch;
         // Which size the glyph bitmaps are rasterized at, and how much they
         // are stretched (`stretch`) to reach the zoomed size. Crisp: the
         // zoomed size to the nearest physical pixel, drawn 1:1 — the sliver
@@ -1102,11 +873,13 @@ impl TextSystem {
             let pen_y = baseline_y + p.y * scale * zoom;
             if g.w > 0.0 && g.h > 0.0 {
                 // Glyph metrics are physical px at the raster size.
-                let (gw, gh) = (g.w * stretch, g.h * stretch);
-                let mut x = pen_x + g.xmin * stretch;
+                let (gw, gh) = (g.w * stretch * wide, g.h * stretch);
+                let mut x = pen_x + g.xmin * stretch * wide;
                 let mut y = pen_y + g.ytop * stretch;
                 if snap {
-                    x = x.round();
+                    if wide == 1.0 {
+                        x = x.round();
+                    }
                     y = y.round();
                 }
                 let mut r = [x, y, x + gw, y + gh];
@@ -1147,28 +920,8 @@ impl TextSystem {
         layout.width * zoom
     }
 
-    /// Glyph `gid` of font `slot` at `px` physical pixels, as swash renders it
-    /// (alpha coverage, or straight-alpha colour for emoji).
     fn render_glyph(&mut self, slot: u16, gid: u32, px: f32) -> Option<swash::scale::image::Image> {
-        // By field, not `self.font`: the scaler below borrows `self` mutably.
-        let font = match slot {
-            EMOJI_SLOT => self.emoji.as_ref()?,
-            s if s >= FACE_SLOT_BASE => self.faces.get((s - FACE_SLOT_BASE) as usize)?,
-            s => self.fonts.get(s as usize)?,
-        };
-        let mut scaler = self
-            .scaler
-            .builder(font.swash())
-            .size(px)
-            .hint(false)
-            .build();
-        swash::scale::Render::new(&[
-            swash::scale::Source::ColorOutline(0),
-            swash::scale::Source::ColorBitmap(swash::scale::StrikeWith::BestFit),
-            swash::scale::Source::Outline,
-        ])
-        .format(swash::zeno::Format::Alpha)
-        .render(&mut scaler, gid as u16)
+        self.shaper.borrow_mut().render_glyph(slot, gid, px)
     }
 
     /// `s` on one line at `size` logical px, rasterized on the CPU at
@@ -1264,27 +1017,7 @@ impl TextSystem {
     /// size the field draws in.
     pub fn caret_x_sized(&mut self, s: &str, index: usize, weight: Weight, size: f32) -> f32 {
         let l = self.layout(s, weight, size);
-        // The glyph of the first cluster at or after `index`: the caret sits
-        // on its leading edge (left in LTR, right in RTL). A ligature is one
-        // cluster, so a caret inside it goes to its end.
-        let at = l
-            .glyphs
-            .iter()
-            .filter(|g| g.cluster as usize >= index)
-            .min_by_key(|g| g.cluster);
-        match at {
-            Some(g) if g.rtl => g.pen + g.adv,
-            Some(g) => g.pen,
-            None if l
-                .glyphs
-                .iter()
-                .min_by_key(|g| g.cluster)
-                .is_some_and(|g| g.rtl) =>
-            {
-                0.0
-            }
-            None => l.width,
-        }
+        Shaper::caret_x(&l, index)
     }
 
     /// Byte index of the caret position nearest to `x` (logical px from the
@@ -1298,28 +1031,7 @@ impl TextSystem {
     /// [`caret_x_sized`](Self::caret_x_sized).
     pub fn caret_index_sized(&mut self, s: &str, x: f32, weight: Weight, size: f32) -> usize {
         let l = self.layout(s, weight, size);
-        let next = |c: u32| {
-            l.glyphs
-                .iter()
-                .map(|g| g.cluster)
-                .filter(|&k| k > c)
-                .min()
-                .map_or(s.len(), |k| k as usize)
-        };
-        for g in &l.glyphs {
-            if x < g.pen + g.adv {
-                let after = x >= g.pen + g.adv * 0.5;
-                return if after != g.rtl {
-                    next(g.cluster)
-                } else {
-                    g.cluster as usize
-                };
-            }
-        }
-        match l.glyphs.last() {
-            Some(g) if g.rtl => g.cluster as usize,
-            _ => s.len(),
-        }
+        Shaper::caret_index(&l, s, x)
     }
 }
 
@@ -1527,14 +1239,6 @@ fn load_fallback_fonts(db: &fontdb::Database, mut found: impl FnMut(Font)) {
     }
 }
 
-/// Quantize a logical font size to quarter-pixels for the glyph-cache key.
-/// Sizes are transcribed integer constants, so collisions are theoretical; the
-/// quantization just keeps float noise from splitting one size into two cache
-/// entries.
-fn size_key(size: f32) -> u16 {
-    (size * 4.0).round().clamp(0.0, u16::MAX as f32) as u16
-}
-
 /// The raster size [`TextSystem::draw_icon`] uses for an icon `want`
 /// physical px across: that size, to the nearest pixel, up to
 /// [`SIZED_EXACT`]; above it the next step up, so it is only ever shrunk.
@@ -1645,6 +1349,7 @@ fn spinner_source(id: IconId) -> IconSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shape::{BOLD_BYTES, EMOJI_SLOT, EXTRA_BOLD_BYTES, FACES, FACE_SLOT_BASE};
 
     /// A TextSystem on a headless device, or None without a GPU (skipped).
     fn ts() -> Option<(crate::Gfx, TextSystem)> {
@@ -1779,7 +1484,7 @@ mod tests {
                 .is_some_and(|g| g.w > 0.0));
             // Latin after CJK returns to the asked-for weight; the CJK
             // punctuation and the space before it stay in the fallback.
-            let runs = t.font_runs("漢字。 Bold 12", 1);
+            let runs = t.shaper.borrow().font_runs("漢字。 Bold 12", 1);
             let slots: Vec<u16> = runs.iter().map(|(f, _)| *f).collect();
             assert_eq!(slots, vec![FACES as u16, 1], "{runs:?}");
             assert_eq!(&"漢字。 Bold 12"[runs[1].1.clone()], "Bold 12");

@@ -8,11 +8,22 @@ on their own, but an app laying out a menu around text needs widths,
 line counts and substring rectangles."""
 author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 severity = 2
-state = "open"
+state = "closed"
+resolution = "done"
 created_at = "2026-12-13T02:46:25.861470024Z"
-updated_at = "2026-12-13T02:55:55.276001045Z"
+updated_at = "2026-12-13T17:48:19.040014578Z"
 
 [[notes]]
 timestamp = "2026-12-13T02:55:55.276000273Z"
 author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 body = "Fixed the weight change after CJK separately; this item is now only text measuring."
+
+[[notes]]
+timestamp = "2026-12-13T17:37:09.283084813Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = "Scope: a layout call that measures a label exactly as it draws (size after fit, lines, substring rectangles, carets, hit testing, ink bounds) and font line metrics (ascent, descent, line height, cap and x height). Covers getTextSize, substringRect and ink padding in Jisho Warrior, and the common calls in LÖVE, Godot and canvas measureText."
+
+[[notes]]
+timestamp = "2026-12-13T17:48:19.022731370Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = "Engine::measure lays out a label with the same code that draws it (size after fit, bounds, ink, lines, caret, index_at, rects); font_metrics gives ascent, descent, line, cap and x height. Shaping moved to a portable shaper the Stage owns and the window shares."

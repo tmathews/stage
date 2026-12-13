@@ -1,0 +1,15 @@
+id = "rxpbw15w5914n253cp5fpjm4kr"
+kind = "todo"
+title = "Alpha masks kept from images"
+description = "Pixels are let go after upload, so a game can't trace an image's silhouette (an outline cut around art, hit testing by shape). An option to keep a reduced alpha mask, made on the decode worker, gives that without holding the full image."
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 3
+state = "closed"
+resolution = "done"
+created_at = "2026-12-13T17:37:09.273950209Z"
+updated_at = "2026-12-13T17:48:19.031301725Z"
+
+[[notes]]
+timestamp = "2026-12-13T17:48:19.014335302Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = "ImageOptions.mask keeps an averaged alpha mask made on the decode worker (BC7 from the smallest fitting mip level); Engine::image_mask reads it."

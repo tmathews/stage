@@ -24,7 +24,8 @@ use crate::images::{Image, Images};
 use crate::input::{InputEvent, Key, MouseButton, PadEvent, PointerState, Script, Step, MAX_PADS};
 use crate::render2d::{DrawList, Filter, Renderer2d, Rgba, TexSets, TexSlot};
 use crate::render3d::Renderer3d;
-use crate::text::{Font, TextSystem, Weight};
+use crate::shape::{Spacing, TextLayout, TextLine};
+use crate::text::{TextSystem, Weight};
 use crate::window::wayland::{self, Platform};
 use crate::{Gfx, Screen};
 
@@ -389,11 +390,13 @@ struct Composer<'a, A> {
     /// Each image's descriptor set: null until it can draw.
     sets: &'a [vk::DescriptorSet],
     segs: Vec<Seg>,
-    /// Open groups: the group and its layer.
-    stack: Vec<(crate::Group, usize)>,
+    /// Open groups: the group, its layer, and its bounds in window px.
+    stack: Vec<(crate::Group, usize, Option<Rect>)>,
     /// The layers this frame needs, by key.
     layers: Vec<LayerKey>,
     camera: Option<crate::View2d>,
+    /// The clip in window px, kept so each new pass starts with it.
+    clip: Option<Rect>,
 }
 
 impl<'a, A> Composer<'a, A> {
@@ -415,6 +418,7 @@ impl<'a, A> Composer<'a, A> {
             stack: Vec::new(),
             layers: Vec::new(),
             camera: None,
+            clip: None,
         }
     }
 
@@ -458,42 +462,51 @@ impl<'a, A> Composer<'a, A> {
                 self.layers.len() - 1
             }
         };
-        self.stack.push((g, layer));
+        let bounds = g.bounds.map(|[x, y, w, h]| {
+            let at = self.at(x, y);
+            Rect::from_xywh(at.x, at.y, self.len(w), self.len(h))
+        });
+        self.stack.push((g, layer, bounds));
+        let mut list = DrawList::new(self.frame.scale * res);
+        list.set_clip(self.clip);
         self.segs.push(Seg {
             dst: Dst::Layer(layer),
             clear: true,
-            list: DrawList::new(self.frame.scale * res),
+            list,
             reads: Vec::new(),
         });
     }
 
     fn end(&mut self) {
-        let Some((g, layer)) = self.stack.pop() else {
+        let Some((g, layer, bounds)) = self.stack.pop() else {
             return;
         };
         let (dst, scale) = match self.stack.last() {
-            Some((pg, pl)) => (
+            Some((pg, pl, _)) => (
                 Dst::Layer(*pl),
                 self.frame.scale * pg.resolution.clamp(0.05, 1.0),
             ),
             None => (Dst::Root, self.frame.scale),
         };
+        let mut list = DrawList::new(scale);
+        list.set_clip(self.clip);
         self.segs.push(Seg {
             dst,
             clear: false,
-            list: DrawList::new(scale),
+            list,
             reads: vec![layer],
         });
         let w = self.frame.window;
         let slot = TexSlot::Tex(self.frame.layer_base + layer as u32);
         self.style(g.blend, g.shade.as_ref());
+        let r = bounds.unwrap_or(Rect::from_xywh(0.0, 0.0, w.x, w.y));
         let corners = [
-            Point::new(0.0, 0.0),
-            Point::new(w.x, 0.0),
-            Point::new(w.x, w.y),
-            Point::new(0.0, w.y),
+            Point::new(r.min.x, r.min.y),
+            Point::new(r.max.x, r.min.y),
+            Point::new(r.max.x, r.max.y),
+            Point::new(r.min.x, r.max.y),
         ];
-        let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let uv = corners.map(|p| [p.x / w.x, p.y / w.y]);
         self.cur()
             .image_quad(corners, slot, uv, Rgba::new(1.0, 1.0, 1.0, g.alpha));
         self.cur().reset_style();
@@ -654,6 +667,33 @@ impl<'a, A> Composer<'a, A> {
                     }
                 }
             }
+            Draw::Gradient {
+                x,
+                y,
+                w,
+                h,
+                from,
+                to,
+                from_alpha,
+                to_alpha,
+                angle,
+                radius,
+            } => {
+                let at = self.at(*x, *y);
+                let rect = Rect::from_xywh(at.x, at.y, self.len(*w), self.len(*h));
+                let dir = Point::new(angle.cos(), angle.sin());
+                let (a, b) = (tint(*from, *from_alpha), tint(*to, *to_alpha));
+                let r = self.len(*radius);
+                self.cur().rect_gradient(rect, a, b, dir, r);
+            }
+            Draw::Clip(clip) => {
+                self.clip = clip.map(|[x, y, w, h]| {
+                    let at = self.at(x, y);
+                    Rect::from_xywh(at.x, at.y, self.len(w), self.len(h))
+                });
+                let clip = self.clip;
+                self.cur().set_clip(clip);
+            }
             Draw::View(view) => self.camera = *view,
             Draw::Begin(g) => self.begin(*g),
             Draw::End => self.end(),
@@ -696,14 +736,14 @@ impl<'a, A> Composer<'a, A> {
     }
 
     fn mesh(&mut self, m: &crate::Mesh2d) {
-        if self.drawable(m.image).is_none() {
+        if m.image.is_some_and(|i| self.drawable(i).is_none()) {
             return;
         }
         let styled = m.blend != crate::BlendMode::Normal || m.shade.is_some();
         if styled {
             self.style(m.blend, m.shade.as_ref());
         }
-        let slot = Self::slot(m.image);
+        let slot = m.image.map(Self::slot);
         for tri in m.indices.chunks_exact(3) {
             let at = |k: usize| m.vertices.get(tri[k] as usize);
             let (Some(a), Some(b), Some(c)) = (at(0), at(1), at(2)) else {
@@ -716,53 +756,38 @@ impl<'a, A> Composer<'a, A> {
                 let [r, g, b, a] = v[i].color;
                 Rgba::new(r, g, b, a)
             });
-            self.cur().image_tri(corners, slot, uv, tints);
+            match slot {
+                Some(slot) => self.cur().image_tri(corners, slot, uv, tints),
+                None => {
+                    let [a, b, c] = corners;
+                    self.cur().tri(a, b, c, tints);
+                }
+            }
         }
         if styled {
             self.cur().reset_style();
         }
     }
 
+    /// A label, drawn from the layout [`Engine::measure`](crate::Engine::measure)
+    /// gives, so it lands where the app measured it.
     fn label(&mut self, ts: &mut TextSystem, l: &crate::Label) {
-        let face = self.frame.face;
-        let mut size = l.size;
-        let wrap = l.wrap.or(l.fit.map(|f| f[0]));
-        let mut lines = wrap_lines(ts, &l.text, face, size, wrap);
-        if let Some([fw, fh]) = l.fit {
-            let ruby = if l.ruby.is_empty() { 0.0 } else { 0.5 };
-            // Shrink a step at a time until it fits; ten percent steps reach
-            // a quarter size in about a dozen layouts.
-            while size > 4.0 {
-                let line_h = ts.line_height_sized(size) * (l.spacing + ruby);
-                let widest = lines
-                    .iter()
-                    .map(|&(a, b)| ts.measure_sized(&l.text[a..b], face, size).x)
-                    .fold(0.0, f32::max);
-                if widest <= fw && line_h * lines.len() as f32 <= fh {
-                    break;
-                }
-                size *= 0.9;
-                lines = wrap_lines(ts, &l.text, face, size, wrap);
-            }
-        }
-        let px = self.len(size);
-        let ruby_h = if l.ruby.is_empty() { 0.0 } else { px * 0.5 };
-        let line_h = ts.line_height_sized(px) * l.spacing + ruby_h;
-        let ascent = ts.ascent_sized(px);
-        let origin = self.at(l.x, l.y);
+        let layout = ts.shaper().borrow_mut().label(l, self.frame.face);
+        let face = l.font.map_or(self.frame.face, |f| f.weight());
+        let spacing = Spacing {
+            tracking: l.tracking,
+            stretch: l.stretch.max(0.01),
+        };
+        // App units to window ones.
+        let k = self.len(1.0);
+        let px = layout.size * k;
         let color = tint(l.color, l.alpha);
         // Characters shown so far, for the reveal.
         let mut shown = 0usize;
         let reveal = l.reveal.map(|r| r.max(0.0));
-        for (i, &(start, end)) in lines.iter().enumerate() {
-            let text = &l.text[start..end];
-            let width = ts.measure_sized(text, face, px).x;
-            let x = match l.align {
-                crate::Align::Left => origin.x,
-                crate::Align::Center => origin.x - width / 2.0,
-                crate::Align::Right => origin.x - width,
-            };
-            let baseline = Point::new(x, origin.y + i as f32 * line_h + ruby_h + ascent);
+        for line in &layout.lines {
+            let text = &l.text[line.start..line.end];
+            let baseline = self.at(line.x, line.baseline);
             let chars = text.chars().count();
             match reveal {
                 Some(r) if (shown + chars) as f32 > r => {
@@ -771,65 +796,59 @@ impl<'a, A> Composer<'a, A> {
                         .char_indices()
                         .nth(whole)
                         .map_or(text.len(), |(b, _)| b);
-                    ts.draw_baseline_sized(self.cur(), baseline, &text[..cut], color, face, px);
+                    let list = self.cur();
+                    ts.draw_spaced_baseline(list, baseline, &text[..cut], color, face, px, spacing);
                     let frac = r - (shown + whole) as f32;
                     if let Some(ch) = text[cut..].chars().next().filter(|_| frac > 0.0) {
-                        let cx = ts.caret_x_sized(text, cut, face, px);
+                        let cx = (layout.caret(line.start + cut)[0] - line.x) * k;
                         let mut c = color;
                         c.0[3] = (c.0[3] as f32 * frac.min(1.0)) as u8;
                         let next = &text[cut..cut + ch.len_utf8()];
                         let at = Point::new(baseline.x + cx, baseline.y);
-                        ts.draw_baseline_sized(self.cur(), at, next, c, face, px);
+                        ts.draw_spaced_baseline(self.cur(), at, next, c, face, px, spacing);
                     }
                     // Readings show with the text they read.
-                    self.ruby(ts, l, start, start + cut, text, baseline, px, color);
+                    self.ruby(ts, l, &layout, line, line.start + cut, face, color);
                     break;
                 }
                 _ => {
-                    ts.draw_baseline_sized(self.cur(), baseline, text, color, face, px);
+                    ts.draw_spaced_baseline(self.cur(), baseline, text, color, face, px, spacing);
                     shown += chars;
-                    self.ruby(ts, l, start, end, text, baseline, px, color);
+                    self.ruby(ts, l, &layout, line, line.end, face, color);
                 }
             }
         }
     }
 
-    /// The readings over the part of a line from byte `start` to `end` of
-    /// the label's text, centred over what they read.
+    /// The readings over `line` up to byte `upto` of the label's text,
+    /// centred over what they read.
     #[allow(clippy::too_many_arguments)]
     fn ruby(
         &mut self,
         ts: &mut TextSystem,
         l: &crate::Label,
-        start: usize,
-        end: usize,
-        line: &str,
-        baseline: Point,
-        px: f32,
+        layout: &TextLayout,
+        line: &TextLine,
+        upto: usize,
+        face: Weight,
         color: Rgba,
     ) {
-        let face = self.frame.face;
-        let small = px * 0.5;
+        let small = layout.size * 0.5;
         for r in &l.ruby {
-            if r.start < start || r.end > end || r.start >= r.end {
+            if r.start < line.start || r.end > upto || r.start >= r.end {
                 continue;
             }
-            let (a, b) = (r.start - start, r.end - start);
-            if !line.is_char_boundary(a) || !line.is_char_boundary(b) {
+            if !l.text.is_char_boundary(r.start) || !l.text.is_char_boundary(r.end) {
                 continue;
             }
-            let x0 = ts.caret_x_sized(line, a, face, px);
-            let x1 = if b >= line.len() {
-                ts.measure_sized(line, face, px).x
-            } else {
-                ts.caret_x_sized(line, b, face, px)
+            let Some(&[x, _, w, _]) = layout.rects(r.start, r.end).first() else {
+                continue;
             };
-            let w = ts.measure_sized(&r.text, face, small).x;
-            let at = Point::new(
-                baseline.x + (x0 + x1) / 2.0 - w / 2.0,
-                baseline.y - ts.ascent_sized(px) - small * 0.15,
-            );
-            ts.draw_baseline_sized(self.cur(), at, &r.text, color, face, small);
+            let rw = ts.measure_sized(&r.text, face, small).x;
+            let y = line.baseline - layout.metrics.ascent - small * 0.15;
+            let at = self.at(x + w / 2.0 - rw / 2.0, y);
+            let px = self.len(small);
+            ts.draw_spaced_baseline(self.cur(), at, &r.text, color, face, px, Spacing::PLAIN);
         }
     }
 
@@ -840,10 +859,12 @@ impl<'a, A> Composer<'a, A> {
             self.end();
         }
         self.camera = None;
+        self.clip = None;
         let frame = self.frame;
         let view = &frame.view;
         let list = self.cur();
         list.reset_style();
+        list.set_clip(None);
         // Cover what spills into the letterbox: art wider than the screen,
         // or drawn near its edge.
         let [r, g, b, a] = frame.clear;
@@ -883,85 +904,6 @@ impl<'a, A> Composer<'a, A> {
             );
         }
         (self.segs, self.layers)
-    }
-}
-
-/// Byte ranges of `text`'s lines, wrapped at `wrap` logical pixels. Lines
-/// break at newlines, after spaces, and between CJK characters, which have
-/// no spaces to break at.
-fn wrap_lines(
-    ts: &mut TextSystem,
-    text: &str,
-    face: Weight,
-    size: f32,
-    wrap: Option<f32>,
-) -> Vec<(usize, usize)> {
-    let mut lines = Vec::new();
-    let mut start = 0;
-    for para in text.split_inclusive('\n') {
-        let end_para = start + para.len();
-        let body_end = end_para - para.ends_with('\n') as usize;
-        let Some(max) = wrap else {
-            lines.push((start, body_end));
-            start = end_para;
-            continue;
-        };
-        let mut line = start;
-        // The last place the line could break, and where the next begins.
-        let mut fit_end = line;
-        for (i, ch) in text[start..body_end].char_indices() {
-            let at = start + i;
-            let next = at + ch.len_utf8();
-            let cjk = is_cjk(ch);
-            let breakable_after = ch == ' ' || cjk;
-            let breakable_before = cjk && at > line;
-            if breakable_before {
-                fit_end = at;
-            }
-            let width = ts.measure_sized(text[line..next].trim_end(), face, size).x;
-            if width > max && fit_end > line {
-                lines.push((line, text[line..fit_end].trim_end().len() + line));
-                line = fit_end;
-                while text[line..].starts_with(' ') {
-                    line += 1;
-                }
-            }
-            if breakable_after {
-                fit_end = next;
-            }
-        }
-        lines.push((line, body_end));
-        start = end_para;
-    }
-    if lines.is_empty() {
-        lines.push((0, 0));
-    }
-    lines
-}
-
-/// Scripts written without spaces between words, which break anywhere.
-fn is_cjk(c: char) -> bool {
-    matches!(c as u32,
-        0x3000..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
-        | 0xFF00..=0xFFEF | 0xAC00..=0xD7AF | 0x20000..=0x2FFFF)
-}
-
-/// The app's font, or the engine's bold face if it has none or it can't be
-/// read.
-fn load_font<A>(ts: &mut TextSystem, stage: &Stage<A>, name: Option<&str>) -> Weight {
-    let Some(name) = name else {
-        return Weight::Bold;
-    };
-    match stage
-        .vfs
-        .read(name)
-        .and_then(|bytes| Font::from_bytes(bytes, 0).ok_or("not a font".to_string()))
-    {
-        Ok(font) => ts.add_face(font),
-        Err(e) => {
-            crate::log_w!("Text", "{name}: {e}; using the default face");
-            Weight::Bold
-        }
     }
 }
 
@@ -1180,20 +1122,10 @@ impl Window {
         (w, h): (u32, u32),
     ) -> Result<Window, String> {
         let renderer = Renderer2d::new(&gfx.device, gfx.mem_props, gfx.format())?;
-        let mut ts = TextSystem::new(&gfx.device, &gfx.mem_props, scale)?;
+        let shaper = stage.shaper.clone();
+        let ts = TextSystem::with_shaper(&gfx.device, &gfx.mem_props, scale, shaper)?;
         let atlas_set = renderer.register_texture(&gfx.device, &ts.texture)?;
-        let face = load_font(&mut ts, stage, config.font);
-        // The app's fallbacks come before the system's, so they win.
-        for name in config.fallback_fonts {
-            match stage
-                .vfs
-                .read(name)
-                .and_then(|b| Font::from_bytes(b, 0).ok_or("not a font".to_string()))
-            {
-                Ok(font) => ts.add_fallback(font),
-                Err(e) => crate::log_w!("Text", "{name}: {e}"),
-            }
-        }
+        let face = stage.face;
         let game_size = (config.width, config.height);
         Ok(Window {
             backend,
@@ -1271,6 +1203,15 @@ impl Window {
         }
         if let Backend::Wayland { platform, .. } = &mut self.backend {
             platform.take_pad_events(&mut self.pad_events);
+            if let Some(on) = stage.fullscreen_request.take() {
+                if on {
+                    platform.set_fullscreen(None);
+                } else {
+                    platform.unset_fullscreen();
+                }
+            }
+            platform.set_cursor_hidden(!stage.cursor_shown);
+            stage.fullscreen = platform.fullscreen;
         }
         for ev in self.pad_events.drain(..) {
             // A pad new to its slot starts with its sensors off.
@@ -1343,7 +1284,7 @@ impl Window {
                 }
             }
             clock::add_hidden(hidden.elapsed());
-            if let Some(audio) = &mut stage.audio {
+            if let Some(audio) = stage.audio.as_mut().filter(|_| !stage.sound_paused) {
                 audio.resume();
             }
         }

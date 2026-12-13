@@ -68,6 +68,7 @@
 mod app;
 mod audio;
 mod images;
+mod shape;
 
 pub mod args;
 pub mod camera;
@@ -107,8 +108,9 @@ pub use app::{
 };
 pub use audio::{Audio, Bus, Mixer, Play, SoundHandle, SoundSource};
 pub use clock::{Clock, FixedStep, GameClock};
-pub use images::{Alpha, Bitmap, Image, ImageOptions, ImageStats, Images};
+pub use images::{Alpha, AlphaMask, Bitmap, Image, ImageOptions, ImageStats, Images};
 pub use input::{Axis, Button, InputMap, Key, Source, Stick};
+pub use shape::{FontId, FontMetrics, TextLayout, TextLine};
 pub use vfs::Vfs;
 
 #[cfg(target_os = "linux")]

@@ -1,0 +1,15 @@
+id = "30srmmg08h4f7066tnd30846ac"
+kind = "todo"
+title = "Materials can't place a pattern on a group"
+description = "A group's material sees the layer's coordinates across the whole window, so a pattern meant to sit on one sprite (a dissolve, a wipe) slides as the sprite moves. Groups need bounds, and materials a 0 to 1 position across them, as a sprite's material needs across the sprite."
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 2
+state = "closed"
+resolution = "done"
+created_at = "2026-12-13T17:37:09.271859406Z"
+updated_at = "2026-12-13T17:48:19.028985635Z"
+
+[[notes]]
+timestamp = "2026-12-13T17:48:19.012801061Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = "Groups take bounds, composited over just that part; materials get the position across a sprite or group's bounds in v_extra.xy. Parameters were already enough: Jisho's largest material uses 7 of the 7 vec4s."
