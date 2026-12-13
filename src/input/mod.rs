@@ -9,12 +9,14 @@
 mod device;
 mod keys;
 mod map;
+pub mod mapping;
 mod pad;
 mod script;
 
 pub use device::{Device, DeviceState, InputEvent, Mouse, MouseButton, ALL_MOUSE_BUTTONS};
 pub use keys::{Key, ALL_KEYS};
 pub use map::{InputMap, PadChoice, Player, Source, State, Stick};
+pub use mapping::add_mappings;
 pub use pad::{Axis, Button, Family, Pad, PadEvent, ALL_AXES, ALL_BUTTONS, MAX_PADS};
 pub use script::{Script, Step};
 

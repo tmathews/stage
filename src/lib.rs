@@ -57,7 +57,7 @@
 //!
 //! | Linux Module | What It Holds |
 //! | --- | --- |
-//! | [`window`] | The Wayland connection, window, keyboard and pointer |
+//! | [`window`] | The Wayland connection, window, keyboard, pointer and compositor pads |
 //! | [`gamepad`] | Gamepads read from the kernel's event devices |
 //! | [`gpu`] | Vulkan device, swapchain, targets, uploads, pipelines, frames |
 //! | [`render2d`] | An immediate-mode quad batcher fed by a [`render2d::DrawList`] |

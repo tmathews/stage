@@ -1,0 +1,15 @@
+id = "jc0sn2fjmd61931bmwsm4aj8x0"
+kind = "todo"
+title = "Gamepad battery, touchpad, lights and trigger rumble"
+description = """
+The compositor protocol carries a pad's battery and link, and has room
+for touchpad contacts, a colour light and trigger rumble; the kernel
+gives batteries through the power-supply class and player lamps through
+LEDs. Stage drops all of these today. Exposing them needs a place on Pad
+(battery, touches) and requests like rumble (light colour, trigger
+rumble)."""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 4
+state = "open"
+created_at = "2026-12-13T15:03:32.311869292Z"
+updated_at = "2026-12-13T15:03:32.311905670Z"

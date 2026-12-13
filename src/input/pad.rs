@@ -34,6 +34,20 @@ pub enum Button {
     DpadDown,
     DpadLeft,
     DpadRight,
+    /// A further centre button: Share on an Xbox Series pad, Capture on a
+    /// Nintendo one.
+    Misc,
+    /// Back paddles: upper right, upper left, lower right, lower left.
+    Paddle1,
+    Paddle2,
+    Paddle3,
+    Paddle4,
+    /// Pressing the touchpad in.
+    Touchpad,
+    /// A further button on the top edge beside the left shoulder (L4).
+    LeftExtra,
+    /// The same beside the right shoulder (R4).
+    RightExtra,
 }
 
 pub const ALL_BUTTONS: &[Button] = &[
@@ -54,6 +68,14 @@ pub const ALL_BUTTONS: &[Button] = &[
     Button::DpadDown,
     Button::DpadLeft,
     Button::DpadRight,
+    Button::Misc,
+    Button::Paddle1,
+    Button::Paddle2,
+    Button::Paddle3,
+    Button::Paddle4,
+    Button::Touchpad,
+    Button::LeftExtra,
+    Button::RightExtra,
 ];
 
 impl Button {
@@ -118,6 +140,21 @@ impl Button {
             (DpadDown, _) => "Down",
             (DpadLeft, _) => "Left",
             (DpadRight, _) => "Right",
+            (Misc, Nintendo) => "Capture",
+            (Misc, PlayStation) => "Mute",
+            (Misc, _) => "Share",
+            // The Deck's back buttons: L4 and R4 above, L5 and R5 below.
+            (Paddle1, SteamDeck) => "R4",
+            (Paddle2, SteamDeck) => "L4",
+            (Paddle3, SteamDeck) => "R5",
+            (Paddle4, SteamDeck) => "L5",
+            (Paddle1, _) => "P1",
+            (Paddle2, _) => "P2",
+            (Paddle3, _) => "P3",
+            (Paddle4, _) => "P4",
+            (Touchpad, _) => "Touchpad",
+            (LeftExtra, _) => "L4",
+            (RightExtra, _) => "R4",
         }
     }
 
@@ -210,6 +247,21 @@ pub struct Pad {
     pub released: u32,
     /// Indexed by [`Axis`], deadzone not applied.
     pub axes: [f32; 6],
+    /// It has an accelerometer and a gyroscope, read once
+    /// [`Engine::motion`](crate::Engine::motion) turns them on.
+    pub motion: bool,
+    /// The last accelerometer reading in m/s², as the sensor feels it: at
+    /// rest face up, y reads about +9.8. Axes are the pad's own, held as
+    /// played: x to the player's right, y up through the face, z towards
+    /// the player.
+    pub accel: [f32; 3],
+    /// The last gyroscope reading in radians a second, about the same
+    /// axes.
+    pub gyro: [f32; 3],
+    /// How far the pad turned since the previous tick, in radians about
+    /// each axis: every reading in between, each over its own interval.
+    /// For aiming, where the last reading alone would miss most of them.
+    pub turned: [f32; 3],
 }
 
 impl Pad {
@@ -234,10 +286,14 @@ impl Pad {
 /// A change to a pad, from whatever reads the hardware.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PadEvent {
+    /// A pad took the slot. Sent again for a pad already there when more is
+    /// learned of it (its motion sensors), which keeps what it holds.
     Connected {
         slot: usize,
         name: String,
         family: Family,
+        /// It has motion sensors.
+        motion: bool,
     },
     Disconnected {
         slot: usize,
@@ -251,5 +307,17 @@ pub enum PadEvent {
         slot: usize,
         axis: Axis,
         value: f32,
+    },
+    /// An accelerometer reading, in m/s².
+    Accel {
+        slot: usize,
+        value: [f32; 3],
+    },
+    /// A gyroscope reading in radians a second, held for `seconds` since
+    /// the reading before it.
+    Gyro {
+        slot: usize,
+        value: [f32; 3],
+        seconds: f32,
     },
 }

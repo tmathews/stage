@@ -474,6 +474,7 @@ mod tests {
                 slot: 0,
                 name: "p".into(),
                 family: Family::Xbox,
+                motion: false,
             },
         );
         pad(
@@ -500,6 +501,7 @@ mod tests {
                     slot,
                     name: "p".into(),
                     family: Family::Xbox,
+                    motion: false,
                 },
             );
         }
@@ -546,6 +548,7 @@ mod tests {
                 slot: 0,
                 name: "p".into(),
                 family: Family::Xbox,
+                motion: false,
             },
         );
         pad(

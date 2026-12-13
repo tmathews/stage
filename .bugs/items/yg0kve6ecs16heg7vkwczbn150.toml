@@ -2,11 +2,16 @@ id = "yg0kve6ecs16heg7vkwczbn150"
 kind = "bug"
 title = "Gamepad edge cases on Linux"
 description = """
-With Steam running, a pad can appear twice: the device and Steam's
-virtual one. Third-party Switch-style pads on the generic HID driver use
-their own face-button order. Rumble is untested on real hardware."""
+With Steam running, a pad read from the devices can appear twice: the
+device and Steam's virtual one. Not yet seen on real hardware: rumble,
+the kernel's motion node (Sony and Nintendo drivers, and Nintendo's axis
+turn), the extra-button codes (share, capture, grip paddles, the 8BitDo's
+paddles and L4/R4), and SDL mappings for generic pads. Through the
+compositor protocol, a pad connecting and the window taking pad focus are
+checked on a headless compositor; button, axis, motion and rumble traffic
+is checked only by unit tests."""
 author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 severity = 3
 state = "open"
 created_at = "2026-12-13T02:46:28.511544081Z"
-updated_at = "2026-12-13T02:46:28.511580469Z"
+updated_at = "2026-12-13T15:03:32.310160380Z"

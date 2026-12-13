@@ -93,10 +93,12 @@ opening the window, with its line number in the error.
 | `text <text>` | `42 text hello there` | Type text, to the end of the line |
 | `mouse <x> <y>` | `40 mouse 120 80` | Move the mouse, in app pixels |
 | `click <Button> down\|up` | `41 click Left down` | Press or release a mouse button |
-| `pad <n> connect [family]` | `0 pad 0 connect playstation` | Plug in gamepad `n` (0 to 3) |
+| `pad <n> connect [family] [motion]` | `0 pad 0 connect playstation motion` | Plug in gamepad `n` (0 to 3), with motion sensors when `motion` is given |
 | `pad <n> disconnect` | `90 pad 0 disconnect` | Unplug gamepad `n` |
 | `pad <n> <Button> down\|up` | `32 pad 0 South down` | Press or release a pad button |
 | `pad <n> axis <Axis> <value>` | `34 pad 0 axis LeftX -1` | Move a stick or trigger |
+| `pad <n> gyro <x> <y> <z>` | `35 pad 0 gyro 0 1.5 0` | Turn the pad, in radians a second, for one frame |
+| `pad <n> accel <x> <y> <z>` | `36 pad 0 accel 0 9.8 0` | Set the accelerometer reading, in m/s² |
 | `shot <path>` | `60 shot out/frame.png` | Save this frame as a PNG |
 | `quit` | `61 quit` | End the run |
 
@@ -106,13 +108,16 @@ Names follow Stage's input types and ignore case:
 | --- | --- |
 | Keys | Letters, `Num0` to `Num9`, `F1` to `F12`, `Left`, `Enter`, `Space`, `Escape`, `LeftShift`… |
 | Mouse buttons | `Left`, `Right`, `Middle`, `Back`, `Forward` |
-| Pad buttons | `South`, `East`, `West`, `North`, `LeftShoulder`, `Start`, `DpadUp`… |
+| Pad buttons | `South`, `East`, `West`, `North`, `LeftShoulder`, `Start`, `DpadUp`, `Misc`, `Paddle1`, `LeftExtra`… |
 | Pad axes | `LeftX`, `LeftY`, `RightX`, `RightY`, `LeftTrigger`, `RightTrigger` |
 | Pad families | `xbox`, `playstation`, `nintendo`, `steamdeck` |
 
 Keys are named by position on a US keyboard, so a script plays the same
 under any layout. Pad buttons are named by position too: `South` is the
 bottom face button whatever is printed on it.
+
+A scripted gyroscope reading lasts one frame, so a steady turn takes one
+line a frame. A run's frames are each 1/60 of a second.
 
 Scripted input takes the same path as a player's, through the app's
 bindings. A script that presses `Enter` triggers whatever action `Enter`

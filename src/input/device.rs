@@ -193,14 +193,26 @@ impl DeviceState {
 
     fn apply_pad(&mut self, ev: &PadEvent) {
         match ev {
-            PadEvent::Connected { slot, name, family } => {
+            PadEvent::Connected {
+                slot,
+                name,
+                family,
+                motion,
+            } => {
                 let Some(pad) = self.pads.get_mut(*slot) else {
                     return;
                 };
+                if pad.connected {
+                    pad.name = name.clone();
+                    pad.family = *family;
+                    pad.motion = *motion;
+                    return;
+                }
                 *pad = Pad {
                     connected: true,
                     family: *family,
                     name: name.clone(),
+                    motion: *motion,
                     ..Pad::default()
                 };
                 self.prev_axes[*slot] = [0.0; 6];
@@ -210,6 +222,7 @@ impl DeviceState {
                     pad.released |= pad.held;
                     pad.held = 0;
                     pad.axes = [0.0; 6];
+                    pad.gyro = [0.0; 3];
                     pad.connected = false;
                 }
             }
@@ -239,6 +252,23 @@ impl DeviceState {
                     self.last = Device::Pad(*slot);
                 }
             }
+            PadEvent::Accel { slot, value } => {
+                if let Some(pad) = self.pads.get_mut(*slot) {
+                    pad.accel = *value;
+                }
+            }
+            PadEvent::Gyro {
+                slot,
+                value,
+                seconds,
+            } => {
+                if let Some(pad) = self.pads.get_mut(*slot) {
+                    pad.gyro = *value;
+                    for (t, v) in pad.turned.iter_mut().zip(value) {
+                        *t += v * seconds;
+                    }
+                }
+            }
         }
     }
 
@@ -255,6 +285,7 @@ impl DeviceState {
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             pad.pressed = 0;
             pad.released = 0;
+            pad.turned = [0.0; 3];
             self.prev_axes[slot] = pad.axes;
         }
     }
@@ -320,6 +351,7 @@ mod tests {
             slot: 1,
             name: "pad".into(),
             family: Default::default(),
+            motion: false,
         }));
         d.apply(&InputEvent::Pad(PadEvent::Button {
             slot: 1,

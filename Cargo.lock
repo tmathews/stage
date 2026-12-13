@@ -1143,6 +1143,7 @@ name = "stage"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "bitflags",
  "bytemuck",
  "cpal",
  "fontdb",
@@ -1162,6 +1163,7 @@ dependencies = [
  "wayland-client",
  "wayland-cursor",
  "wayland-protocols",
+ "wayland-scanner",
  "xkbcommon",
 ]
 

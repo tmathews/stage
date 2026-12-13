@@ -14,6 +14,13 @@
 //! | D-pad | A hat, four d-pad buttons, or four high buttons on some wireless receivers |
 //! | Triggers | Analog axes, whose button codes are then ignored, or buttons only |
 //! | N64 pad | Its four C buttons are the right stick pushed fully |
+//! | Extra buttons | Named per driver: capture, share, back paddles, L4 and R4 |
+//! | Motion | A second event device beside the pad's, in units its axes give |
+//!
+//! Pads on the generic HID driver report numbered buttons in their maker's
+//! order, so those take a mapping from [`crate::input::mapping`] when one
+//! fits. A mapping the app added applies to any pad; Stage's own only to
+//! generic ones, since a dedicated driver already names its buttons.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -24,6 +31,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::input::mapping::{self, Guid, Half, Input, Mapping, Output};
 use crate::input::{Axis, Button, Family, PadEvent, MAX_PADS};
 
 const DIR: &str = "/dev/input";
@@ -35,7 +43,8 @@ const EV_FF: u16 = 0x15;
 const SYN_REPORT: u16 = 0;
 const SYN_DROPPED: u16 = 3;
 
-const BTN_MISC: u16 = 0x100;
+/// Where SDL starts numbering a device's buttons.
+const BTN_JOYSTICK: u16 = 0x120;
 /// Also `BTN_GAMEPAD`: every gamepad driver reports it.
 const BTN_SOUTH: u16 = 0x130;
 const BTN_EAST: u16 = 0x131;
@@ -44,6 +53,7 @@ const BTN_C: u16 = 0x132;
 const BTN_133: u16 = 0x133;
 /// Named both `BTN_WEST` and `BTN_Y`.
 const BTN_134: u16 = 0x134;
+const BTN_Z: u16 = 0x135;
 const BTN_TL: u16 = 0x136;
 const BTN_TR: u16 = 0x137;
 const BTN_TL2: u16 = 0x138;
@@ -54,7 +64,15 @@ const BTN_MODE: u16 = 0x13c;
 const BTN_THUMBL: u16 = 0x13d;
 const BTN_THUMBR: u16 = 0x13e;
 const BTN_DPAD_UP: u16 = 0x220;
+/// Back paddles, as the Steam Deck's and Elite pads' drivers send them.
+const BTN_GRIPL: u16 = 0x224;
+const BTN_GRIPR: u16 = 0x225;
+const BTN_GRIPL2: u16 = 0x226;
+const BTN_GRIPR2: u16 = 0x227;
 const BTN_TRIGGER_HAPPY1: u16 = 0x2c0;
+const BTN_TRIGGER_HAPPY2: u16 = 0x2c1;
+/// The share button on an Xbox Series pad.
+const KEY_RECORD: u16 = 0xa7;
 const KEY_MAX: u16 = 0x2ff;
 
 const ABS_X: u16 = 0x00;
@@ -67,6 +85,7 @@ const ABS_GAS: u16 = 0x09;
 const ABS_BRAKE: u16 = 0x0a;
 const ABS_HAT0X: u16 = 0x10;
 const ABS_HAT0Y: u16 = 0x11;
+const ABS_HAT3Y: u16 = 0x17;
 const ABS_MAX: u16 = 0x3f;
 
 const FF_RUMBLE: u16 = 0x50;
@@ -79,6 +98,15 @@ const INPUT_PROP_ACCELEROMETER: u16 = 0x06;
 const VENDOR_SONY: u16 = 0x054c;
 const VENDOR_NINTENDO: u16 = 0x057e;
 const PRODUCT_N64: u16 = 0x2019;
+const VENDOR_8BITDO: u16 = 0x2dc8;
+/// The 8BitDo Ultimate 2 over Bluetooth in its own mode, on the generic
+/// driver: its paddles and the buttons beside its shoulders come under
+/// codes that say nothing.
+const PRODUCT_8BITDO_BT: u16 = 0x6012;
+/// The 8BitDo 64 in its own mode: one further centre button.
+const PRODUCT_8BITDO_64: u16 = 0x3019;
+/// Standard gravity, in m/s².
+const G: f32 = 9.80665;
 /// The N64 pad's C buttons as its driver sends them: up, down, left, right.
 const N64_C: [u16; 4] = [BTN_SELECT, BTN_133, BTN_134, BTN_C];
 
@@ -198,13 +226,49 @@ struct Abs {
     max: i32,
 }
 
+/// An absolute axis as the device describes it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Range {
+    code: u16,
+    min: i32,
+    max: i32,
+    /// No fuzz, flat or resolution: what SDL takes for a digital hat.
+    plain: bool,
+}
+
+/// A mapping's binds, by the device's own codes.
+#[derive(Clone, Debug, Default)]
+struct Table {
+    keys: Vec<(u16, Output)>,
+    /// Code, range, which half, inverted.
+    axes: Vec<(u16, i32, i32, Half, bool, Output)>,
+    /// Hat number (0 is `ABS_HAT0X` and `ABS_HAT0Y`), direction mask.
+    hats: Vec<(u8, u8, Output)>,
+    /// The hats' codes and ranges.
+    hat_ranges: Vec<(u16, i32, i32)>,
+}
+
+/// An input's reading, for driving an output.
+#[derive(Clone, Copy, Debug)]
+enum Value {
+    /// 0 to 1: a button, a hat direction or half an axis.
+    Unit(f32),
+    /// -1 to 1: a whole axis.
+    Signed(f32),
+}
+
 /// Turns one device's evdev events into [`PadEvent`]s. It keeps the pad's
 /// logical state and emits only changes, so a resync can replay the full
 /// device state through it without repeating events.
 #[derive(Debug)]
 struct Mapper {
     layout: Layout,
+    vendor: u16,
+    product: u16,
     n64: bool,
+    /// From a mapping, in place of the rules below.
+    table: Option<Table>,
+    hats: [(i32, i32); 4],
     /// Some wireless receivers send the d-pad as the first four high
     /// buttons (left, right, up, down) instead of a hat.
     happy_dpad: bool,
@@ -258,6 +322,10 @@ impl Mapper {
             && (BTN_TRIGGER_HAPPY1..BTN_TRIGGER_HAPPY1 + 4).all(|c| keys.contains(&c));
         Mapper {
             layout,
+            vendor,
+            product,
+            table: None,
+            hats: [(0, 0); 4],
             n64: vendor == VENDOR_NINTENDO && product == PRODUCT_N64,
             happy_dpad,
             analog_triggers: abs.iter().any(|a| is_trigger(a.axis)),
@@ -269,10 +337,93 @@ impl Mapper {
         }
     }
 
+    /// A mapper that follows a mapping. `keys` are every key code the
+    /// device has, and `abs` every axis, each in code order: SDL numbers
+    /// buttons, axes and hats from these.
+    fn mapped(vendor: u16, product: u16, mapping: &Mapping, keys: &[u16], abs: &[Range]) -> Mapper {
+        let mut m = Mapper::new(vendor, product, &[], &[]);
+        // Buttons count from BTN_JOYSTICK, then the codes below it.
+        let buttons: Vec<u16> = keys
+            .iter()
+            .filter(|&&c| c >= BTN_JOYSTICK)
+            .chain(keys.iter().filter(|&&c| c < BTN_JOYSTICK))
+            .copied()
+            .collect();
+        let find = |code: u16| abs.iter().find(|r| r.code == code);
+        let mut hats = Vec::new();
+        let mut table = Table::default();
+        for h in 0..4u8 {
+            let x = ABS_HAT0X + 2 * h as u16;
+            let pair: Vec<&Range> = [find(x), find(x + 1)].into_iter().flatten().collect();
+            let digital = !pair.is_empty()
+                && (pair.iter().all(|r| r.min == -1 && r.max == 1) || pair.iter().all(|r| r.plain));
+            if digital {
+                hats.push(h);
+                table
+                    .hat_ranges
+                    .extend(pair.iter().map(|r| (r.code, r.min, r.max)));
+            }
+        }
+        let is_hat = |code: u16| {
+            (ABS_HAT0X..=ABS_HAT3Y).contains(&code)
+                && hats.contains(&((code - ABS_HAT0X) as u8 / 2))
+        };
+        let axes: Vec<&Range> = abs
+            .iter()
+            .filter(|r| r.code < ABS_MAX && !is_hat(r.code))
+            .collect();
+        for &(input, output) in &mapping.binds {
+            match input {
+                Input::Button(i) => {
+                    if let Some(&code) = buttons.get(i as usize) {
+                        table.keys.push((code, output));
+                    }
+                }
+                Input::Axis {
+                    index,
+                    half,
+                    invert,
+                } => {
+                    if let Some(r) = axes.get(index as usize) {
+                        table
+                            .axes
+                            .push((r.code, r.min, r.max, half, invert, output));
+                    }
+                }
+                Input::Hat { index, mask } => {
+                    if let Some(&h) = hats.get(index as usize) {
+                        table.hats.push((h, mask, output));
+                    }
+                }
+            }
+        }
+        m.table = Some(table);
+        m
+    }
+
+    fn is(&self, vendor: u16, product: u16) -> bool {
+        (self.vendor, self.product) == (vendor, product)
+    }
+
     /// The button a key code is on this pad.
     fn button(&self, code: u16) -> Option<Button> {
         use Button::*;
+        let ultimate = self.is(VENDOR_8BITDO, PRODUCT_8BITDO_BT);
         Some(match code {
+            // The 8BitDo's paddles (PR, PL), then the buttons beside its
+            // shoulders (L4, R4), in its report's order as SDL reads it.
+            BTN_C if ultimate => Paddle1,
+            BTN_Z if ultimate => Paddle2,
+            BTN_TRIGGER_HAPPY1 if ultimate => LeftExtra,
+            BTN_TRIGGER_HAPPY2 if ultimate => RightExtra,
+            BTN_TRIGGER_HAPPY2 if self.is(VENDOR_8BITDO, PRODUCT_8BITDO_64) => Misc,
+            // Nintendo's driver sends the capture button as BTN_Z.
+            BTN_Z if self.vendor == VENDOR_NINTENDO => Misc,
+            KEY_RECORD => Misc,
+            BTN_GRIPR => Paddle1,
+            BTN_GRIPL => Paddle2,
+            BTN_GRIPR2 => Paddle3,
+            BTN_GRIPL2 => Paddle4,
             BTN_SOUTH => South,
             BTN_EAST => East,
             BTN_133 if self.layout == Layout::Positional => North,
@@ -300,6 +451,11 @@ impl Mapper {
 
     /// One evdev event, with any resulting changes pushed onto `out`.
     fn event(&mut self, slot: usize, ty: u16, code: u16, value: i32, out: &mut Vec<PadEvent>) {
+        if let Some(table) = self.table.take() {
+            self.mapped_event(&table, slot, ty, code, value, out);
+            self.table = Some(table);
+            return;
+        }
         match ty {
             // 2 is the kernel's autorepeat, not the pad's.
             EV_KEY if value == 2 => {}
@@ -366,6 +522,81 @@ impl Mapper {
         }
     }
 
+    /// One evdev event through a mapping's binds.
+    fn mapped_event(
+        &mut self,
+        t: &Table,
+        slot: usize,
+        ty: u16,
+        code: u16,
+        value: i32,
+        out: &mut Vec<PadEvent>,
+    ) {
+        match ty {
+            EV_KEY if value != 2 => {
+                for &(_, o) in t.keys.iter().filter(|k| k.0 == code) {
+                    self.drive(slot, o, Value::Unit((value != 0) as u8 as f32), out);
+                }
+            }
+            EV_ABS => {
+                if let Some(&(_, min, max)) = t.hat_ranges.iter().find(|h| h.0 == code) {
+                    let h = ((code - ABS_HAT0X) / 2) as usize;
+                    let dir = (2 * value as i64 - (min as i64 + max as i64)).signum() as i32;
+                    if (code - ABS_HAT0X).is_multiple_of(2) {
+                        self.hats[h].0 = dir;
+                    } else {
+                        self.hats[h].1 = dir;
+                    }
+                    let (x, y) = self.hats[h];
+                    let held = (y < 0) as u8
+                        | ((x > 0) as u8) << 1
+                        | ((y > 0) as u8) << 2
+                        | ((x < 0) as u8) << 3;
+                    // Releases first, so a roll never reads as opposites held.
+                    for want in [false, true] {
+                        for &(_, mask, o) in t.hats.iter().filter(|b| b.0 as usize == h) {
+                            let on = mask != 0 && held & mask == mask;
+                            if on == want {
+                                self.drive(slot, o, Value::Unit(on as u8 as f32), out);
+                            }
+                        }
+                    }
+                    return;
+                }
+                for &(_, min, max, half, invert, o) in t.axes.iter().filter(|a| a.0 == code) {
+                    let v = stick(value, min, max) * if invert { -1.0 } else { 1.0 };
+                    let v = match half {
+                        Half::Full => Value::Signed(v),
+                        Half::Positive => Value::Unit(v.max(0.0)),
+                        Half::Negative => Value::Unit((-v).max(0.0)),
+                    };
+                    self.drive(slot, o, v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Sets a mapping's output from one of its inputs.
+    fn drive(&mut self, slot: usize, o: Output, v: Value, out: &mut Vec<PadEvent>) {
+        let unit = match v {
+            Value::Unit(u) => u,
+            Value::Signed(s) => (s + 1.0) / 2.0,
+        };
+        match o {
+            Output::Button(b) => self.set_button(slot, b, unit > 0.5, out),
+            Output::Axis { axis, .. } if is_trigger(axis) => self.set_axis(slot, axis, unit, out),
+            Output::Axis { axis, half } => {
+                let v = match (half, v) {
+                    (Half::Full, Value::Signed(s)) => s,
+                    (Half::Negative, _) => -unit,
+                    _ => unit,
+                };
+                self.set_axis(slot, axis, v, out);
+            }
+        }
+    }
+
     fn set_button(&mut self, slot: usize, button: Button, down: bool, out: &mut Vec<PadEvent>) {
         if (self.held & button.bit() != 0) == down {
             return;
@@ -403,6 +634,7 @@ impl Mapper {
             self.set_button(slot, button, false, out);
         }
         self.hat = (0, 0);
+        self.hats = [(0, 0); 4];
         self.c = [false; 4];
     }
 }
@@ -420,6 +652,152 @@ struct Device {
     rumble: Option<i16>,
     /// Events were dropped; skip until the next report, then resync.
     dropped: bool,
+    /// The pad's motion sensors, when its driver gives them.
+    motion: Option<Motion>,
+    name: String,
+    family: Family,
+}
+
+/// A pad's motion node: the accelerometer on `ABS_X` to `Z` and the
+/// gyroscope on `ABS_RX` to `RZ`, each axis's resolution saying how many
+/// counts make a g, or a degree a second. Opened only while the app wants
+/// motion.
+struct Motion {
+    path: PathBuf,
+    fd: Option<OwnedFd>,
+    /// Counts per unit, the six axes in code order.
+    res: [f32; 6],
+    /// Nintendo's driver keeps the pad's own axes, which are (-y, z, -x) of
+    /// ours; Sony's already gives x right, y up, z to the player.
+    turned: bool,
+    raw: [i32; 6],
+    /// When the last report was, in seconds on the kernel's clock.
+    last: Option<f64>,
+}
+
+impl Motion {
+    fn open(&mut self) -> io::Result<()> {
+        if self.fd.is_some() {
+            return Ok(());
+        }
+        let fd = open_node(&self.path, libc::O_RDONLY)?;
+        for code in 0..6u16 {
+            // SAFETY: plain C struct, valid when zeroed.
+            let mut info: libc::input_absinfo = unsafe { zeroed() };
+            ioctl(fd.as_raw_fd(), eviocgabs(code), &mut info)?;
+            self.res[code as usize] = info.resolution.max(1) as f32;
+            self.raw[code as usize] = info.value;
+        }
+        self.fd = Some(fd);
+        self.last = None;
+        Ok(())
+    }
+
+    /// Reads every report queued, as readings in m/s² and radians a second
+    /// on our axes. False when the node is gone.
+    fn read(&mut self, slot: usize, out: &mut Vec<PadEvent>) -> bool {
+        let Some(fd) = self.fd.as_ref().map(AsRawFd::as_raw_fd) else {
+            return true;
+        };
+        // SAFETY: plain C struct, valid when zeroed.
+        let mut buf: [libc::input_event; 64] = unsafe { zeroed() };
+        loop {
+            // SAFETY: `buf` is writable for its full size.
+            let n = unsafe {
+                libc::read(
+                    fd,
+                    buf.as_mut_ptr().cast(),
+                    size_of::<[libc::input_event; 64]>(),
+                )
+            };
+            if n < 0 {
+                let e = io::Error::last_os_error();
+                match e.raw_os_error() {
+                    Some(libc::EAGAIN) => return true,
+                    Some(libc::EINTR) => continue,
+                    _ => {
+                        self.fd = None;
+                        return false;
+                    }
+                }
+            }
+            let count = n as usize / size_of::<libc::input_event>();
+            for ev in &buf[..count] {
+                if ev.type_ == EV_ABS && ev.code < 6 {
+                    self.raw[ev.code as usize] = ev.value;
+                } else if ev.type_ == EV_SYN && ev.code == SYN_REPORT {
+                    let t = ev.time.tv_sec as f64 + ev.time.tv_usec as f64 / 1e6;
+                    self.report(slot, t, out);
+                }
+            }
+            if count < buf.len() {
+                return true;
+            }
+        }
+    }
+
+    fn report(&mut self, slot: usize, t: f64, out: &mut Vec<PadEvent>) {
+        // The first reading covers no time; a gap (the sensors were off)
+        // isn't counted as turning.
+        let seconds = self.last.map_or(0.0, |l| (t - l).clamp(0.0, 0.1)) as f32;
+        self.last = Some(t);
+        let unit = |i: usize, per: f32| self.raw[i] as f32 / self.res[i] * per;
+        let accel = [unit(0, G), unit(1, G), unit(2, G)];
+        let rad = std::f32::consts::PI / 180.0;
+        let gyro = [unit(3, rad), unit(4, rad), unit(5, rad)];
+        let turn = |v: [f32; 3]| {
+            if self.turned {
+                [-v[1], v[2], -v[0]]
+            } else {
+                v
+            }
+        };
+        out.push(PadEvent::Accel {
+            slot,
+            value: turn(accel),
+        });
+        out.push(PadEvent::Gyro {
+            slot,
+            value: turn(gyro),
+            seconds,
+        });
+    }
+}
+
+/// The motion node beside a pad's event node (`event7`): an input device
+/// of the same HID device with the accelerometer property.
+fn motion_node(node: &std::ffi::OsStr) -> Option<PathBuf> {
+    let hid = Path::new("/sys/class/input")
+        .join(node)
+        .join("device/device");
+    let children = |dir: PathBuf| {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+    };
+    children(hid.join("input"))
+        .find(|input| {
+            let props = std::fs::read_to_string(input.join("properties")).unwrap_or_default();
+            u64::from_str_radix(props.trim(), 16)
+                .is_ok_and(|p| p & (1 << INPUT_PROP_ACCELEROMETER) != 0)
+        })
+        .and_then(|input| {
+            children(input).find_map(|p| {
+                let name = p.file_name()?;
+                is_event_node(name.as_bytes()).then(|| Path::new(DIR).join(name))
+            })
+        })
+}
+
+/// The kernel driver that has a pad (`xpad`, `hid-generic`), if sysfs says.
+fn driver(node: &std::ffi::OsStr) -> Option<String> {
+    let link = Path::new("/sys/class/input")
+        .join(node)
+        .join("device/device/driver");
+    let target = std::fs::read_link(link).ok()?;
+    Some(target.file_name()?.to_string_lossy().into_owned())
 }
 
 enum Opened {
@@ -495,29 +873,60 @@ fn open_device(path: &Path) -> Opened {
     let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
     let name = String::from_utf8_lossy(&name[..end]).into_owned();
 
-    let key_codes: Vec<u16> = (BTN_MISC..=KEY_MAX).filter(|&c| bit(&keys, c)).collect();
+    // Every code, below the gamepad range too: SDL numbers buttons from
+    // all of them, and some pads send keys (share is KEY_RECORD).
+    let key_codes: Vec<u16> = (1..KEY_MAX).filter(|&c| bit(&keys, c)).collect();
     let mut abs_codes = Vec::new();
     let mut ranges = Vec::new();
-    for code in (ABS_X..=ABS_HAT0Y).filter(|&c| bit(&abs, c)) {
+    for code in (ABS_X..ABS_MAX).filter(|&c| bit(&abs, c)) {
         // SAFETY: as above.
         let mut info: libc::input_absinfo = unsafe { zeroed() };
         if ioctl(raw, eviocgabs(code), &mut info).is_ok() {
             abs_codes.push(code);
-            ranges.push((code, info.minimum, info.maximum));
+            ranges.push(Range {
+                code,
+                min: info.minimum,
+                max: info.maximum,
+                plain: info.fuzz == 0 && info.flat == 0 && info.resolution == 0,
+            });
         }
     }
     let rumble = (writable
         && ioctl(raw, eviocgbit(EV_FF, ff.len()), ff.as_mut_ptr()).is_ok()
         && bit(&ff, FF_RUMBLE))
     .then_some(-1);
-    let mapper = Mapper::new(id.vendor, id.product, &key_codes, &ranges);
+    let node = path.file_name().unwrap_or_default();
+    let guid = Guid::new(id.bustype, id.vendor, id.product, id.version, &name);
+    // Stage's own mappings are for pads only the generic driver has; a
+    // uinput device (a virtual pad) has no driver and copies a real one.
+    let generic = driver(node).is_none_or(|d| d == "hid-generic");
+    let mapping = mapping::find(&guid).filter(|m| m.added || generic);
+    let mut family = Family::from_usb(id.vendor, id.product);
+    let mapper = match &mapping {
+        Some(m) => {
+            crate::log_i!("Input", "{name}: mapped as {} ({guid})", m.name);
+            family = m.family.unwrap_or(family);
+            Mapper::mapped(id.vendor, id.product, m, &key_codes, &ranges)
+        }
+        None => {
+            let ranges: Vec<(u16, i32, i32)> =
+                ranges.iter().map(|r| (r.code, r.min, r.max)).collect();
+            Mapper::new(id.vendor, id.product, &key_codes, &ranges)
+        }
+    };
     // The N64 pad's A and B sit where an Xbox pad's do, so its prompts
     // read right with Xbox labels.
-    let family = if mapper.n64 {
-        Family::Xbox
-    } else {
-        Family::from_usb(id.vendor, id.product)
-    };
+    if mapper.n64 {
+        family = Family::Xbox;
+    }
+    let motion = motion_node(node).map(|path| Motion {
+        path,
+        fd: None,
+        res: [1.0; 6],
+        turned: id.vendor == VENDOR_NINTENDO,
+        raw: [0; 6],
+        last: None,
+    });
     let device = Device {
         path: path.to_path_buf(),
         fd,
@@ -526,6 +935,9 @@ fn open_device(path: &Path) -> Opened {
         abs: abs_codes,
         rumble,
         dropped: false,
+        motion,
+        name: name.clone(),
+        family,
     };
     Opened::Pad(Box::new(device), name, family)
 }
@@ -721,6 +1133,10 @@ impl Pads {
             };
             if !alive {
                 self.disconnect(slot, out);
+                continue;
+            }
+            if let Some(m) = self.slots[slot].as_mut().and_then(|d| d.motion.as_mut()) {
+                m.read(slot, out);
             }
         }
         if self.overflow && self.slots.iter().any(Option::is_none) {
@@ -751,6 +1167,59 @@ impl Pads {
             if let Err(e) = d.rumble(strong, weak, seconds) {
                 crate::log_d!("Input", "{}: rumble: {e}", d.path.display());
             }
+        }
+    }
+
+    /// Whether the pad in this slot has motion sensors.
+    pub fn has_motion(&self, slot: usize) -> bool {
+        self.slots
+            .get(slot)
+            .and_then(Option::as_ref)
+            .is_some_and(|d| d.motion.is_some())
+    }
+
+    /// Starts or stops reading a pad's motion sensors. Off by default:
+    /// they report hundreds of times a second.
+    pub fn set_motion(&mut self, slot: usize, on: bool) {
+        let Some(m) = self
+            .slots
+            .get_mut(slot)
+            .and_then(Option::as_mut)
+            .and_then(|d| d.motion.as_mut())
+        else {
+            return;
+        };
+        if !on {
+            m.fd = None;
+        } else if let Err(e) = m.open() {
+            crate::log_w!("Input", "{}: motion: {e}", m.path.display());
+        }
+    }
+
+    /// Looks again for the motion node of each pad without one, and
+    /// describes the pads that now have it.
+    fn find_motion(&mut self, out: &mut Vec<PadEvent>) {
+        for (slot, d) in self.slots.iter_mut().enumerate() {
+            let Some(d) = d.as_mut().filter(|d| d.motion.is_none()) else {
+                continue;
+            };
+            let Some(path) = d.path.file_name().and_then(motion_node) else {
+                continue;
+            };
+            d.motion = Some(Motion {
+                path,
+                fd: None,
+                res: [1.0; 6],
+                turned: d.mapper.vendor == VENDOR_NINTENDO,
+                raw: [0; 6],
+                last: None,
+            });
+            out.push(PadEvent::Connected {
+                slot,
+                name: d.name.clone(),
+                family: d.family,
+                motion: true,
+            });
         }
     }
 
@@ -794,13 +1263,21 @@ impl Pads {
                     return;
                 };
                 crate::log_i!("Input", "pad {slot}: {name} ({})", family.name());
-                out.push(PadEvent::Connected { slot, name, family });
+                let motion = device.motion.is_some();
+                out.push(PadEvent::Connected {
+                    slot,
+                    name,
+                    family,
+                    motion,
+                });
                 let device = self.slots[slot].insert(device);
                 device.resync(slot, out);
             }
             Opened::NotPad => {
                 self.pending.remove(path);
                 self.ignored.insert(path.to_path_buf());
+                // A pad's motion node can appear just after the pad's.
+                self.find_motion(out);
             }
             Opened::Denied => {
                 let until = *self
@@ -1292,5 +1769,142 @@ mod tests {
         assert_eq!(eviocgabs(ABS_X), 0x8018_4540);
         #[cfg(target_pointer_width = "64")]
         assert_eq!(EVIOCSFF, 0x4030_4580);
+    }
+
+    #[test]
+    fn extra_buttons_are_named_per_driver() {
+        let mut m = xpad();
+        assert_eq!(
+            one(&mut m, EV_KEY, KEY_RECORD, 1),
+            [btn(Button::Misc, true)]
+        );
+        assert_eq!(
+            one(&mut m, EV_KEY, BTN_GRIPR, 1),
+            [btn(Button::Paddle1, true)]
+        );
+        assert_eq!(
+            one(&mut m, EV_KEY, BTN_GRIPL2, 1),
+            [btn(Button::Paddle4, true)]
+        );
+        let mut m = Mapper::new(VENDOR_NINTENDO, 0x2009, &[BTN_SOUTH, BTN_Z], &[]);
+        assert_eq!(one(&mut m, EV_KEY, BTN_Z, 1), [btn(Button::Misc, true)]);
+        let keys = [
+            BTN_SOUTH,
+            BTN_C,
+            BTN_Z,
+            BTN_TRIGGER_HAPPY1,
+            BTN_TRIGGER_HAPPY2,
+        ];
+        let mut m = Mapper::new(VENDOR_8BITDO, PRODUCT_8BITDO_BT, &keys, &[]);
+        assert_eq!(one(&mut m, EV_KEY, BTN_C, 1), [btn(Button::Paddle1, true)]);
+        assert_eq!(one(&mut m, EV_KEY, BTN_Z, 1), [btn(Button::Paddle2, true)]);
+        assert_eq!(
+            one(&mut m, EV_KEY, BTN_TRIGGER_HAPPY1, 1),
+            [btn(Button::LeftExtra, true)]
+        );
+        assert_eq!(
+            one(&mut m, EV_KEY, BTN_TRIGGER_HAPPY2, 1),
+            [btn(Button::RightExtra, true)]
+        );
+    }
+
+    /// A generic HID pad whose first two buttons are B and A, with its
+    /// d-pad on a hat and its triggers on full axes.
+    fn mapped() -> Mapper {
+        let m = Mapping::parse(
+            "03000000c82d00000660000011010000,Test,a:b1,b:b0,dpup:h0.1,dpright:h0.2,\
+             leftx:a0,lefttrigger:a2,-lefty:-a1,back:b9,misc1:b10,",
+        )
+        .unwrap()
+        .unwrap();
+        // b0..: BTN_SOUTH, BTN_EAST, BTN_C, ... then KEY_RECORD last, as it
+        // sits below BTN_JOYSTICK.
+        let keys: Vec<u16> = (0x130..0x13a).chain([KEY_RECORD]).collect();
+        let r = |code, min, max| Range {
+            code,
+            min,
+            max,
+            plain: false,
+        };
+        let abs = [
+            r(ABS_X, 0, 255),
+            r(ABS_Y, 0, 255),
+            r(ABS_Z, 0, 255),
+            r(ABS_HAT0X, -1, 1),
+            r(ABS_HAT0Y, -1, 1),
+        ];
+        Mapper::mapped(0x2dc8, 0x6006, &m, &keys, &abs)
+    }
+
+    #[test]
+    fn a_mapping_names_numbered_inputs() {
+        let mut m = mapped();
+        assert_eq!(one(&mut m, EV_KEY, BTN_EAST, 1), [btn(Button::South, true)]);
+        assert_eq!(one(&mut m, EV_KEY, BTN_SOUTH, 1), [btn(Button::East, true)]);
+        assert_eq!(
+            one(&mut m, EV_KEY, KEY_RECORD, 1),
+            [btn(Button::Misc, true)]
+        );
+        assert_eq!(one(&mut m, EV_ABS, ABS_X, 255), [axis(Axis::LeftX, 1.0)]);
+        // A trigger on a whole axis: its minimum is released.
+        assert_eq!(one(&mut m, EV_ABS, ABS_Z, 0), []);
+        assert_eq!(
+            one(&mut m, EV_ABS, ABS_Z, 255),
+            [axis(Axis::LeftTrigger, 1.0), btn(Button::LeftTrigger, true)]
+        );
+        // Half an axis onto half a stick.
+        assert_eq!(one(&mut m, EV_ABS, ABS_Y, 0), [axis(Axis::LeftY, -1.0)]);
+        assert_eq!(one(&mut m, EV_ABS, ABS_Y, 255), [axis(Axis::LeftY, 0.0)]);
+    }
+
+    #[test]
+    fn a_mapped_hat_rolls_without_holding_opposites() {
+        let mut m = mapped();
+        assert_eq!(
+            one(&mut m, EV_ABS, ABS_HAT0Y, -1),
+            [btn(Button::DpadUp, true)]
+        );
+        assert_eq!(
+            one(&mut m, EV_ABS, ABS_HAT0X, 1),
+            [btn(Button::DpadRight, true)]
+        );
+        assert_eq!(
+            one(&mut m, EV_ABS, ABS_HAT0Y, 0),
+            [btn(Button::DpadUp, false)]
+        );
+    }
+
+    #[test]
+    fn motion_is_in_si_units_on_our_axes() {
+        let mut m = Motion {
+            path: PathBuf::new(),
+            fd: None,
+            res: [4096.0, 4096.0, 4096.0, 1000.0, 1000.0, 1000.0],
+            turned: false,
+            raw: [0, 4096, 0, 0, 0, 180_000],
+            last: None,
+        };
+        let mut out = Vec::new();
+        m.report(0, 10.0, &mut out);
+        m.report(0, 10.005, &mut out);
+        let PadEvent::Accel { value, .. } = out[0] else {
+            panic!()
+        };
+        assert!((value[1] - G).abs() < 1e-4, "{value:?}");
+        let PadEvent::Gyro { value, seconds, .. } = out[3] else {
+            panic!()
+        };
+        assert!((value[2] - std::f32::consts::PI).abs() < 1e-4, "{value:?}");
+        assert!((seconds - 0.005).abs() < 1e-6, "{seconds}");
+        // Nintendo's axes are turned onto ours.
+        m.turned = true;
+        m.raw = [1, 2, 3, 0, 0, 0];
+        out.clear();
+        m.report(0, 10.01, &mut out);
+        let PadEvent::Accel { value, .. } = out[0] else {
+            panic!()
+        };
+        let g = G / 4096.0;
+        assert_eq!(value, [-2.0 * g, 3.0 * g, -g]);
     }
 }

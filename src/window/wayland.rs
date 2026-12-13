@@ -31,6 +31,7 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 use xkbcommon::xkb;
 
 mod cursor;
+mod gamepad;
 
 pub const BTN_LEFT: u32 = 272;
 pub const BTN_RIGHT: u32 = 273;
@@ -180,6 +181,9 @@ pub struct Platform {
     pub gpu_changed: bool,
 
     pub pointer_state: PointerState,
+
+    /// The seat's gamepads, when the compositor hands them out itself.
+    gamepads: Option<gamepad::Pads>,
 }
 
 /// Did this error kill the connection, or is it just "not right now"?
@@ -288,6 +292,10 @@ pub fn init(title: &str, app_id: &str, logical: (u32, u32)) -> Result<Init, Stri
     };
     let cursor_surface = matches!(cursor_source, cursor::Source::Theme(_))
         .then(|| compositor.create_surface(&qh, ()));
+    let gamepads = globals
+        .bind::<gamepad::Manager, _, _>(&qh, 1..=1, ())
+        .ok()
+        .map(|m| gamepad::Pads::new(m, &seat, &surface, &qh));
 
     let mut platform = Platform {
         surface,
@@ -330,6 +338,7 @@ pub fn init(title: &str, app_id: &str, logical: (u32, u32)) -> Result<Init, Stri
         main_device: None,
         gpu_changed: false,
         pointer_state: PointerState::default(),
+        gamepads,
     };
 
     while !platform.configured {

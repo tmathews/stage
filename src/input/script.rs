@@ -11,6 +11,8 @@
 //! 32  pad 0 South down
 //! 33  pad 0 South up
 //! 34  pad 0 axis LeftX -1
+//! 35  pad 0 gyro 0 1.5 0
+//! 36  pad 0 accel 0 9.8 0
 //! 40  mouse 120 80
 //! 41  click Left down
 //! 42  text hello
@@ -83,7 +85,14 @@ impl Script {
                     button: MouseButton::from_name(b).ok_or_else(bad)?,
                     down: down(d)?,
                 }),
-                ["pad", s, "connect", family @ ..] => {
+                ["pad", s, "connect", more @ ..] => {
+                    // Either word may come, in this order: a family, then
+                    // "motion" for a pad with sensors.
+                    let motion = more.last() == Some(&"motion");
+                    let family = &more[..more.len() - motion as usize];
+                    if family.len() > 1 {
+                        return Err(bad());
+                    }
                     let family = match family.first().map(|f| f.to_ascii_lowercase()) {
                         None => Family::Xbox,
                         Some(f) => [
@@ -100,6 +109,7 @@ impl Script {
                         slot: slot(s)?,
                         name: "Scripted pad".into(),
                         family,
+                        motion,
                     }))
                 }
                 ["pad", s, "disconnect"] => {
@@ -109,6 +119,16 @@ impl Script {
                     slot: slot(s)?,
                     axis: Axis::from_name(a).ok_or_else(bad)?,
                     value: num(v)?.clamp(-1.0, 1.0),
+                })),
+                ["pad", s, "accel", x, y, z] => Step::Input(InputEvent::Pad(PadEvent::Accel {
+                    slot: slot(s)?,
+                    value: [num(x)?, num(y)?, num(z)?],
+                })),
+                // A reading held for one frame of a scripted run.
+                ["pad", s, "gyro", x, y, z] => Step::Input(InputEvent::Pad(PadEvent::Gyro {
+                    slot: slot(s)?,
+                    value: [num(x)?, num(y)?, num(z)?],
+                    seconds: 1.0 / 60.0,
                 })),
                 ["pad", s, b, d] => Step::Input(InputEvent::Pad(PadEvent::Button {
                     slot: slot(s)?,
@@ -147,7 +167,7 @@ mod tests {
     #[test]
     fn parses_and_plays_in_order() {
         let mut s = Script::parse(
-            "# hi\n5 key Space down\n0 pad 1 connect nintendo\n5 text a b\n9 shot x.png\n9 quit\n",
+            "# hi\n5 key Space down\n0 pad 1 connect nintendo motion\n5 text a b\n9 shot x.png\n9 quit\n",
         )
         .unwrap();
         let first: Vec<_> = s.due(0).to_vec();
@@ -157,6 +177,7 @@ mod tests {
             Step::Input(InputEvent::Pad(PadEvent::Connected {
                 slot: 1,
                 family: Family::Nintendo,
+                motion: true,
                 ..
             }))
         ));
@@ -165,6 +186,38 @@ mod tests {
         assert_eq!(five[1].1, Step::Input(InputEvent::Text("a b".into())));
         assert_eq!(s.due(100).len(), 2);
         assert!(s.finished());
+    }
+
+    #[test]
+    fn motion_and_extra_buttons() {
+        let mut s = Script::parse(
+            "0 pad 0 connect motion\n0 pad 0 gyro 0 3 0\n0 pad 0 accel 0 9.8 0\n0 pad 0 Paddle2 down",
+        )
+        .unwrap();
+        let steps: Vec<_> = s.due(0).iter().map(|s| s.1.clone()).collect();
+        assert!(matches!(
+            steps[0],
+            Step::Input(InputEvent::Pad(PadEvent::Connected {
+                family: Family::Xbox,
+                motion: true,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            steps[1],
+            Step::Input(InputEvent::Pad(PadEvent::Gyro {
+                value: [0.0, 3.0, 0.0],
+                ..
+            }))
+        ));
+        assert!(matches!(
+            steps[3],
+            Step::Input(InputEvent::Pad(PadEvent::Button {
+                button: Button::Paddle2,
+                down: true,
+                ..
+            }))
+        ));
     }
 
     #[test]

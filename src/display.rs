@@ -20,7 +20,7 @@ use crate::geom::{Point, Rect};
 use crate::gpu::upload::{self, Texture, TextureDesc};
 use crate::gpu::Target;
 use crate::images::Images;
-use crate::input::{InputEvent, Key, MouseButton, PointerState, Script, Step};
+use crate::input::{InputEvent, Key, MouseButton, PadEvent, PointerState, Script, Step, MAX_PADS};
 use crate::render2d::{DrawList, Filter, Renderer2d, Rgba, TexSets, TexSlot};
 use crate::render3d::Renderer3d;
 use crate::text::{Font, TextSystem, Weight};
@@ -52,6 +52,11 @@ impl View {
     fn to_game(&self, x: f32, y: f32) -> (f32, f32) {
         ((x - self.x) / self.scale, (y - self.y) / self.scale)
     }
+}
+
+/// Whether the window's compositor gives it gamepads itself.
+fn platform_has_pads(backend: &Backend) -> bool {
+    matches!(backend, Backend::Wayland { platform, .. } if platform.has_compositor_pads())
 }
 
 fn rgb(color: u32) -> Rgba {
@@ -837,6 +842,8 @@ pub struct Window {
     /// on a thread of their own because they're large.
     fonts: Option<crate::text::FallbackLoad>,
     pad_events: Vec<crate::input::PadEvent>,
+    /// Each slot's motion sensors as last asked of the pad.
+    motion_on: [bool; MAX_PADS],
     /// Keep polling while the window is hidden, rather than waiting for it
     /// to show again: for a game that must keep time with a network.
     pub run_hidden: bool,
@@ -967,8 +974,15 @@ impl Window {
             _conn: conn,
             platform: Box::new(platform),
         };
+        let compositor_pads = platform_has_pads(&backend);
         let mut window = Window::finish(backend, gfx, config, stage, scale, config.window)?;
-        window.pads = Some(crate::gamepad::Pads::open());
+        // The compositor's pads, when it offers them, are the devices
+        // themselves; reading the devices too would find its virtual copies.
+        if compositor_pads {
+            crate::log_i!("Input", "gamepads from the compositor");
+        } else {
+            window.pads = Some(crate::gamepad::Pads::open());
+        }
         Ok(window)
     }
 
@@ -1020,6 +1034,7 @@ impl Window {
             pads: None,
             fonts: Some(crate::text::spawn_fallback_loader()),
             pad_events: Vec::new(),
+            motion_on: [false; MAX_PADS],
             run_hidden: false,
         })
     }
@@ -1059,13 +1074,39 @@ impl Window {
 
         if let Some(pads) = &mut self.pads {
             pads.poll(&mut self.pad_events);
-            for ev in self.pad_events.drain(..) {
-                stage.devices.apply(&InputEvent::Pad(ev));
+        }
+        if let Backend::Wayland { platform, .. } = &mut self.backend {
+            platform.take_pad_events(&mut self.pad_events);
+        }
+        for ev in self.pad_events.drain(..) {
+            // A pad new to its slot starts with its sensors off.
+            if let PadEvent::Connected { slot, .. } | PadEvent::Disconnected { slot } = ev {
+                if let Some(m) = self.motion_on.get_mut(slot) {
+                    *m = false;
+                }
             }
+            stage.devices.apply(&InputEvent::Pad(ev));
         }
         for (slot, strong, weak, seconds) in stage.rumbles.drain(..) {
             if let Some(pads) = &mut self.pads {
                 pads.rumble(slot, strong, weak, seconds);
+            }
+            if let Backend::Wayland { platform, .. } = &mut self.backend {
+                platform.pad_rumble(slot, strong, weak, seconds);
+            }
+        }
+        // Motion as the app wants it, for each pad that has it.
+        for slot in 0..MAX_PADS {
+            let want = stage.motion[slot] && stage.devices.pads[slot].motion;
+            if want == self.motion_on[slot] {
+                continue;
+            }
+            self.motion_on[slot] = want;
+            if let Some(pads) = &mut self.pads {
+                pads.set_motion(slot, want);
+            }
+            if let Backend::Wayland { platform, .. } = &mut self.backend {
+                platform.pad_motion(slot, want);
             }
         }
 

@@ -87,6 +87,12 @@ pub trait Engine<A> {
     /// Shake a player's pads: `strong` is the low, heavy motor and `weak`
     /// the high, light one, each 0 to 1.
     fn rumble(&mut self, player: usize, strong: f32, weak: f32, seconds: f32);
+    /// Turn a player's pads' motion sensors on or off. Off until asked,
+    /// since they report hundreds of times a second; a pad that connects
+    /// later follows what was asked. Readings arrive in the pad's
+    /// [`accel`](crate::input::Pad::accel), [`gyro`](crate::input::Pad::gyro)
+    /// and [`turned`](crate::input::Pad::turned).
+    fn motion(&mut self, player: usize, on: bool);
 
     /// Load an image from the images folder now, once per name.
     fn image(&mut self, name: &str) -> Result<Image, String>;
@@ -176,6 +182,8 @@ pub struct Stage<A> {
     pub draws3d: Vec<Instance>,
     /// Rumble asked for this frame: pad slot, strong, weak, seconds.
     pub(crate) rumbles: Vec<(usize, f32, f32, f32)>,
+    /// Which slots the app wants motion from.
+    pub(crate) motion: [bool; crate::input::MAX_PADS],
     pub(crate) status: Option<Status>,
     pub(crate) quit: bool,
     rng: u64,
@@ -209,6 +217,7 @@ impl<A: Copy + Eq + Hash> Stage<A> {
             scene: None,
             draws3d: Vec::new(),
             rumbles: Vec::new(),
+            motion: [false; crate::input::MAX_PADS],
             status: None,
             quit: false,
             rng: seed | 1,
@@ -281,6 +290,19 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
         for slot in slots {
             if self.devices.pads.get(slot).is_some_and(|p| p.connected) {
                 self.rumbles.push((slot, strong, weak, seconds));
+            }
+        }
+    }
+
+    fn motion(&mut self, player: usize, on: bool) {
+        let slots = match self.player(player).pad {
+            PadChoice::None => 0..0,
+            PadChoice::Any => 0..crate::input::MAX_PADS,
+            PadChoice::Slot(s) => s..s + 1,
+        };
+        for slot in slots {
+            if let Some(m) = self.motion.get_mut(slot) {
+                *m = on;
             }
         }
     }

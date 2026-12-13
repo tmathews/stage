@@ -21,7 +21,7 @@ That opens a window with a box that the arrow keys, WASD or a gamepad move.
 | `hello` | The smallest app: actions, input and a frame loop |
 | `showcase2d` | Sprites, materials, layers, labels and a following camera |
 | `showcase3d` | Lit, skinned and blended models under a 2D HUD |
-| `pads` | Gamepad events as they arrive, with rumble |
+| `pads` | Every pad's buttons, sticks and motion, with rumble |
 
 The 3D example also shows a glTF model named after `--`, animated by its own
 clips or those in a second file named after it.
@@ -30,7 +30,7 @@ clips or those in a second file named after it.
 
 | Area | Provides |
 | --- | --- |
-| Input | Keys by position, gamepads, mouse; actions bound and rebound as text |
+| Input | Keys by position, gamepads with motion, mouse; actions bound and rebound as text |
 | 2D | Sprites, shapes, nine-patch, materials, blend modes, layers, post effects |
 | Text | Shaping, CJK and emoji fallback, wrapping, fit to box, reveal, readings |
 | 3D | glTF models, skeletal animation, morph targets, one light, cameras |
@@ -57,5 +57,6 @@ Vulkan.
 | Document | Covers |
 | --- | --- |
 | [Automated Runs](docs/automated-runs.md) | Headless runs, input scripts and screenshots |
+| [Gamepads](docs/gamepads.md) | Where pads come from, mappings, motion and extra buttons |
 | [Shaders](docs/shaders.md) | Building the engine's shaders, and writing materials |
 | [Testing](docs/testing.md) | Running Stage's own tests, and what they need |
