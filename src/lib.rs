@@ -48,6 +48,8 @@ mod audio;
 mod display;
 mod images;
 
+#[cfg(target_os = "linux")]
+pub mod gamepad;
 pub mod geom;
 pub mod gpu;
 pub mod input;
