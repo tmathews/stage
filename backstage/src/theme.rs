@@ -54,8 +54,14 @@ pub struct Theme {
     /// An area's body.
     pub region: Color,
     pub area_header: Color,
+    /// Behind a strip of tabs down an area's side, darker than the region
+    /// so the chosen tab, in the region's colour, joins what it shows.
+    pub tab_gutter: Color,
     pub panel: Color,
     pub panel_header: Color,
+    /// The outlines round areas and round panels, a screen pixel wide.
+    pub area_border: Color,
+    pub panel_border: Color,
     pub text: Color,
     /// Labels beside fields, and anything secondary.
     pub text_dim: Color,
@@ -103,8 +109,11 @@ impl Theme {
             background: Color::rgb(0x161617),
             region: Color::rgb(0x28282A),
             area_header: Color::rgb(0x303033),
+            tab_gutter: Color::rgb(0x1E1E20),
             panel: Color::rgb(0x2F2F32),
             panel_header: Color::rgb(0x343437),
+            area_border: Color::rgb(0x3A3A3E),
+            panel_border: Color::rgb(0x3C3C40),
             text,
             text_dim: Color::rgb(0xA4A4A9),
             text_shadow: Color(0x0000_0099),
@@ -180,9 +189,10 @@ impl Theme {
                 bevel: 5,
             },
             tab: WidgetColors {
-                fill: Color::rgb(0x232325),
-                fill_hover: Color::rgb(0x2E2E31),
-                fill_active: Color::rgb(0x2F2F32),
+                fill: Color::rgb(0x242426),
+                fill_hover: Color::rgb(0x2C2C2F),
+                // The region's, so the chosen tab and its content are one.
+                fill_active: Color::rgb(0x28282A),
                 outline,
                 text: Color::rgb(0xA4A4A9),
                 text_active: text,

@@ -295,6 +295,20 @@ pub fn panel_body<A>(p: &mut Painter<A>, r: Rect) {
     p.fill(r, t.panel, t.metrics.panel_radius, Corners::ALL);
 }
 
+/// A panel's outline, round its header and rows.
+pub fn panel_outline<A>(p: &mut Painter<A>, r: Rect) {
+    let t = p.theme;
+    let clear = Color(0);
+    p.shaded(
+        r,
+        clear,
+        clear,
+        Some(t.panel_border),
+        t.metrics.panel_radius,
+        Corners::ALL,
+    );
+}
+
 /// A panel's header: a chevron saying whether it's open, and its title.
 pub fn panel_header<A>(p: &mut Painter<A>, header: Rect, title: &str, open: bool, hover: bool) {
     let t = p.theme;
@@ -715,13 +729,16 @@ pub fn dots<A>(p: &mut Painter<A>, r: Rect, lit: bool) {
     if lit {
         p.fill(r, t.menu.fill_hover, t.metrics.radius, Corners::ALL);
     }
-    let d = (r.h * 0.16).max(2.0);
+    // Dots and the gaps between them a whole number of screen pixels,
+    // from one snapped start, so all three match and sit evenly.
+    let px = 1.0 / p.hairline();
+    let d = (r.h * 0.16 * px).round().max(2.0) / px;
     let step = d * 2.0;
-    let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+    let x0 = p.snap(r.x + (r.w - step * 2.0 - d) * 0.5);
+    let y = p.snap(r.y + (r.h - d) * 0.5);
     let color = if lit { t.text } else { t.text_dim };
-    for i in -1..=1 {
-        let x = p.snap(cx + i as f32 * step - d * 0.5);
-        let y = p.snap(cy - d * 0.5);
-        p.fill(Rect::new(x, y, d, d), color, d * 0.5, Corners::ALL);
+    for i in 0..3 {
+        let dot = Rect::new(x0 + i as f32 * step, y, d, d);
+        p.fill(dot, color, d * 0.5, Corners::ALL);
     }
 }

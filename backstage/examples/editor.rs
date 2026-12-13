@@ -100,8 +100,7 @@ fn properties(f: &mut Frame<Action>, body: Rect, t: &mut Thing, tab: &mut usize,
     let m = f.painter().theme.metrics;
     let icons = t.icons;
     let names = ["Object", "Material", "Physics", "Scene"];
-    let pad = m.gap * 2.0;
-    let strip = Rect::new(body.x + 4.0, body.y + pad, m.row + 6.0, body.h - pad);
+    let strip = Rect::new(body.x, body.y, m.row + 10.0, body.h);
     let tab_icons = [icons.object, icons.material, icons.physics, icons.scene];
     if f.tabs(strip, tab, &tab_icons) {
         log.note(format!("Showing {}", names[*tab].to_lowercase()));

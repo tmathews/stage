@@ -15,7 +15,7 @@ use stage::{Align, Corners, Cursor, Engine, FontId};
 use crate::edit::TextEdit;
 use crate::paint::{Painter, Rect};
 use crate::widgets::{self, State};
-use crate::Theme;
+use crate::{Color, Theme};
 
 /// How far the pointer moves, in app pixels, before a press on a number
 /// becomes a drag rather than a click.
@@ -246,6 +246,7 @@ impl Ui {
             over: false,
             in_popup: false,
             scrolling: Vec::new(),
+            outlines: Vec::new(),
             cursor: Cursor::Default,
             want_lock: false,
         }
@@ -312,6 +313,8 @@ pub struct Frame<'a, A> {
     /// doesn't cover them.
     in_popup: bool,
     scrolling: Vec<ScrollFrame>,
+    /// Areas' boxes, outlined once everything in them is drawn.
+    outlines: Vec<Rect>,
     /// The cursor the pointer's over asks for, and whether a drag wants
     /// the pointer held still.
     cursor: Cursor,
@@ -344,6 +347,11 @@ impl<'a, A> Frame<'a, A> {
             ui.menu = None;
         }
         let mut p = self.p;
+        // Over the areas' contents, so nothing in them covers an edge.
+        let (border, radius) = (p.theme.area_border, p.theme.metrics.panel_radius);
+        for r in self.outlines {
+            p.shaded(r, Color(0), Color(0), Some(border), radius, Corners::ALL);
+        }
         p.engine().set_cursor(self.cursor);
         p.engine().lock_pointer(self.want_lock);
         p.finish();
@@ -975,6 +983,7 @@ impl<'a, A> Frame<'a, A> {
         let t = Rect::new(header.x + m.pad, header.y, header.w - m.pad, header.h);
         let color = self.p.theme.text;
         self.p.text(t, title, color, Align::Left);
+        self.outlines.push(r);
         if header.contains(self.input.x, self.input.y) {
             self.over = true;
         }
@@ -1155,7 +1164,13 @@ impl<'a, A> Frame<'a, A> {
         self.ui.scrolls.insert(id, st);
         self.begin_clip(r);
         let pad = m.gap * 2.0;
-        let bar = m.gap * 2.0;
+        // Room for the scrollbar only while there's one, so both sides
+        // match otherwise. Last frame's height says whether there will be.
+        let bar = if st.content > r.h + 0.5 {
+            m.gap * 2.0
+        } else {
+            0.0
+        };
         let inner = Rect::new(r.x + pad, r.y + pad - st.offset, r.w - pad * 2.0 - bar, 0.0);
         self.regions.push(Region {
             r: inner,
@@ -1232,15 +1247,22 @@ impl<'a, A> Frame<'a, A> {
         Rect::new(x, y, w, h)
     }
 
-    /// Tabs down the left of `r`, one per icon, each a square of the
-    /// strip's width: true when the chosen one changes.
+    /// A strip of tabs filling `r`, down an area's left side, one per icon:
+    /// true when the chosen one changes. The chosen tab meets the strip's
+    /// right edge, where the content it shows should begin.
     pub fn tabs(&mut self, r: Rect, chosen: &mut usize, icons: &[stage::Icon]) -> bool {
         let m = self.p.theme.metrics;
-        let side = r.w;
+        // The gutter fills the strip; the area's bottom left corner is
+        // round, so the gutter's is too.
+        let gutter = self.p.theme.tab_gutter;
+        self.p.fill(r, gutter, m.panel_radius, Corners::BOTTOM_LEFT);
+        let inset = 4.0;
+        let side = r.w - inset;
+        let top = r.y + m.gap * 2.0;
         let mut changed = false;
         for (i, &icon) in icons.iter().enumerate() {
             let id = self.id_of(("tab", i));
-            let t = Rect::new(r.x, r.y + i as f32 * (side + m.gap), side, side);
+            let t = Rect::new(r.x + inset, top + i as f32 * (side + m.gap), side, side);
             let resp = self.interact(id, t);
             if resp.pressed && *chosen != i {
                 *chosen = i;
@@ -1371,6 +1393,7 @@ impl<'a, A> Frame<'a, A> {
         let open = !self.ui.folded.contains(&id);
         widgets::panel_header(&mut self.p, header, title, open, resp.hover);
         if !open {
+            widgets::panel_outline(&mut self.p, header);
             self.region().y = top + m.panel_header + m.gap * 2.0;
             return false;
         }
@@ -1393,6 +1416,8 @@ impl<'a, A> Frame<'a, A> {
         let bottom = self.regions.pop().map_or(panel.top, |r| r.y) + m.gap;
         let r = Rect::new(panel.x, panel.top, panel.w, bottom - panel.top);
         self.p.insert_at(panel.mark, |p| widgets::panel_body(p, r));
+        // After its rows, so none covers its edge.
+        widgets::panel_outline(&mut self.p, r);
         self.region().y = bottom + m.gap * 2.0;
     }
 }

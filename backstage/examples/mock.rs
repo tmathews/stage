@@ -91,10 +91,11 @@ fn vector(
 fn properties(p: &mut Painter<Action>, body: Rect, icons: &Icons) {
     let t = p.theme;
     let m = t.metrics;
-    let tabs_w = m.row + 8.0;
+    let tabs_w = m.row + 10.0;
     let (tabs, content) = body.cut_left(tabs_w);
 
-    // Tabs down the side, letters standing in for icons.
+    // Tabs down the side, in their own darker gutter.
+    p.fill(tabs, t.tab_gutter, m.panel_radius, Corners::BOTTOM_LEFT);
     let mut y = tabs.y + m.gap * 2.0;
     let tab_icons = [icons.object, icons.material, icons.physics, icons.scene];
     for (i, &icon) in tab_icons.iter().enumerate() {
@@ -106,8 +107,8 @@ fn properties(p: &mut Painter<Action>, body: Rect, icons: &Icons) {
     }
 
     let mut y = content.y + m.gap * 2.0;
-    let x = content.x + m.gap;
-    let w = content.w - m.gap * 3.0;
+    let x = content.x + m.gap * 2.0;
+    let w = content.w - m.gap * 4.0;
     let mut place = |rows: usize, groups: usize, spaces: usize| {
         let h = panel_height(&t, rows, groups, spaces);
         let r = Rect::new(x, y, w, h);
