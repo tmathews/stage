@@ -427,7 +427,8 @@ impl<'a, A> Painter<'a, A> {
         self.metrics
     }
 
-    fn line(&mut self, a: [f32; 2], b: [f32; 2], width: f32, color: Color) {
+    /// A line from `a` to `b`, `width` app pixels wide.
+    pub fn line(&mut self, a: [f32; 2], b: [f32; 2], width: f32, color: Color) {
         self.draw(Draw::Line {
             from: a,
             to: b,

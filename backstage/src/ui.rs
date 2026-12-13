@@ -17,6 +17,10 @@ use crate::paint::{Painter, Rect};
 use crate::widgets::{self, State};
 use crate::{Color, Theme};
 
+mod lists;
+
+pub use lists::{ListEvent, ListOptions, ToolButton, TreeResponse, TreeRow};
+
 /// How near the window's side, in app pixels, a dragged area docks along
 /// it. The pointer stops at the side, so a thin band is easy to reach and
 /// leaves the headers along the top to their areas.
@@ -231,6 +235,14 @@ pub struct Ui {
     menu_widths: HashMap<Id, f32>,
     menu_boxes: Vec<Rect>,
     scrolls: HashMap<Id, Scroll>,
+    /// Each list box's height and first row shown.
+    lists: HashMap<Id, lists::ListView>,
+    /// Tree rows closed, so their rows don't show.
+    closed: HashSet<Id>,
+    /// The last press, for telling a double click.
+    last_press: Option<(Id, std::time::Duration)>,
+    /// The tool the pointer rests on, and since when.
+    tip: Option<(Id, std::time::Duration)>,
 }
 
 impl Ui {
@@ -254,6 +266,10 @@ impl Ui {
             menu_widths: HashMap::new(),
             menu_boxes: Vec::new(),
             scrolls: HashMap::new(),
+            lists: HashMap::new(),
+            closed: HashSet::new(),
+            last_press: None,
+            tip: None,
         })
     }
 
@@ -2047,6 +2063,83 @@ mod tests {
 
     /// A point in the first row's field.
     const FIELD: (f32, f32) = (200.0, 10.0);
+
+    fn list_frame(stage: &mut Stage<u8>, ui: &mut Ui, events: &[InputEvent]) -> Option<ListEvent> {
+        let buttons = ListOptions {
+            add: true,
+            remove: true,
+            order: true,
+            rename: true,
+        };
+        let mut got = None;
+        frame(stage, ui, events, |f| {
+            got = f.list_box("layers", &["far", "ground", "front"], 0, buttons);
+        });
+        got
+    }
+
+    #[test]
+    fn a_list_box_chooses_renames_and_asks() {
+        let (mut stage, mut ui) = setup();
+        let (s, u) = (&mut stage, &mut ui);
+        // The second row, then the add button at the box's right.
+        assert_eq!(
+            list_frame(s, u, &[to(40.0, 4.0 + 22.0 + 11.0), button(true)]),
+            Some(ListEvent::Chose(1))
+        );
+        list_frame(s, u, &[button(false)]);
+        list_frame(s, u, &[to(300.0 - 11.0, 11.0), button(true)]);
+        assert_eq!(list_frame(s, u, &[button(false)]), Some(ListEvent::Add));
+        // A double click types a new name.
+        list_frame(s, u, &[to(40.0, 4.0 + 11.0), button(true)]);
+        list_frame(s, u, &[button(false)]);
+        list_frame(s, u, &[button(true)]);
+        list_frame(s, u, &[button(false)]);
+        let mut typing = vec![InputEvent::Text("sky".into())];
+        typing.extend(key(Key::Enter));
+        // Typing replaces the chosen name.
+        assert_eq!(
+            list_frame(s, u, &typing),
+            Some(ListEvent::Renamed(0, "sky".into()))
+        );
+    }
+
+    fn tree_frame(
+        stage: &mut Stage<u8>,
+        ui: &mut Ui,
+        events: &[InputEvent],
+        shown: &mut bool,
+    ) -> TreeResponse {
+        let icon = ui.icons.eye;
+        let mut got = TreeResponse::default();
+        frame(stage, ui, events, |f| {
+            let row = TreeRow {
+                parent: true,
+                ..TreeRow::new("Collection", 0)
+            };
+            got = f.tree_row("c", row, &mut [(icon, shown)]);
+        });
+        got
+    }
+
+    #[test]
+    fn a_tree_row_opens_closes_and_toggles() {
+        let (mut stage, mut ui) = setup();
+        let (s, u) = (&mut stage, &mut ui);
+        let mut shown = true;
+        assert!(tree_frame(s, u, &[], &mut shown).open);
+        // The arrow closes it, the row's text chooses it.
+        tree_frame(s, u, &[to(10.0, 11.0), button(true)], &mut shown);
+        assert!(!tree_frame(s, u, &[button(false)], &mut shown).open);
+        let r = tree_frame(s, u, &[to(80.0, 11.0), button(true)], &mut shown);
+        assert!(r.clicked && !r.open);
+        tree_frame(s, u, &[button(false)], &mut shown);
+        // The toggle at the right end.
+        tree_frame(s, u, &[to(300.0 - 11.0, 11.0), button(true)], &mut shown);
+        let r = tree_frame(s, u, &[button(false)], &mut shown);
+        assert_eq!(r.toggled, Some(0));
+        assert!(!shown);
+    }
 
     #[test]
     fn a_list_runs_the_whole_width() {
