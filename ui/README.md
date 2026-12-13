@@ -10,7 +10,9 @@ cargo run -p stage-ui --example editor
 
 That opens an editor tiled into a viewport, a log, and properties that
 move, turn, size and colour a box in the viewport. Dragging the gaps
-between areas resizes them, and the `-` and `=` keys change the UI scale.
+between areas resizes them, a right click on an area's header changes
+what it shows, splits it or closes it, and the `-` and `=` keys change the
+UI scale. The layout is kept for the next run.
 
 | Example | Shows |
 | --- | --- |
@@ -45,7 +47,7 @@ game's own values in place.
 | Text | Typed into after a click; Enter or a click elsewhere confirms it |
 | Menu | Opens a list on press; a release over a choice picks it |
 | Choice | Joined toggles, one of which is on |
-| Colour | A swatch; a click opens a picker of shades, hues and a hex field |
+| Colour | A swatch; a click opens a picker of shades, hues, opacity and a hex field |
 | Tabs | Icons down an area's side, choosing what the area shows |
 | Icon toggle | An icon that's on or off, such as whether a thing shows |
 
@@ -53,24 +55,46 @@ game's own values in place.
 
 An editor tiles the window into areas rather than floating windows that
 hide each other. The game keeps a tree of splits, each dividing its box
-side by side or one above the other, and the user drags the gaps between
-areas to move the splits. Keeping the tree in the game lets the layout be
-saved with its settings.
+side by side or one above the other, and each area shows one of the
+game's kinds of editor by its number. The user drags the gaps between
+areas to move the splits, and a right click on a header changes what an
+area shows, splits it in two or closes it into its neighbour. The tree
+saves as a line of text, so the layout can be kept with the game's
+settings.
 
 ```rust
 let mut f = ui.frame(&mut stage);
-let boxes = f.areas(&mut areas, screen);
-let body = f.area("Properties", boxes[1]);
-f.begin_scroll("properties", body);
-// Panels and widgets, as above.
-f.end_scroll();
+for placed in f.areas(&mut areas, screen) {
+    let body = f.editor_area(&mut areas, &placed, &["Viewport", "Properties"]);
+    f.push_id(placed.index);
+    match placed.kind {
+        0 => draw_viewport(&mut f, body),
+        _ => {
+            f.begin_scroll("properties", body);
+            // Panels and widgets, as above.
+            f.end_scroll();
+        }
+    }
+    f.pop_id();
+}
 f.finish();
 ```
 
-That tiles the screen, draws an area with its header, and scrolls its
-panels by the wheel or a scrollbar once they're taller than the area.
-Widgets scrolled out of view don't respond, and menus and pickers open
-over every area.
+That tiles the screen and draws each area with its header and editor.
+Properties scroll by the wheel or a scrollbar once they're taller than the
+area. Widgets scrolled out of view don't respond, and menus and pickers
+open over every area.
+
+## Text and the Pointer
+
+Text fields choose part of their text with Shift or a drag of the pointer,
+and copy, cut and paste through the desktop's clipboard with Ctrl and C,
+X or V. A field narrower than its text scrolls to keep the caret in view.
+
+A number dragged sideways holds the pointer still and hidden, so the drag
+goes as far as the mouse does. The cursor shows a bar over text and arrows
+over the gaps between areas. These need Stage's window to support them,
+which its Linux backend does when the desktop offers them.
 
 While a field is being typed into, `Ui::typing` is true, so a game can
 leave the keyboard to it. `Frame::wants_input` says the same of the

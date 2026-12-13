@@ -187,8 +187,6 @@ struct Menu {
     /// A picker's colour as hue, saturation and value, kept so a hue
     /// survives the colour going grey or black.
     hsv: [f32; 3],
-    /// Whether a picker has an opacity bar.
-    alpha: bool,
 }
 
 /// The interface's state between frames.
@@ -830,7 +828,6 @@ impl<'a, A> Frame<'a, A> {
                 list,
                 field: r,
                 hsv: [0.0; 3],
-                alpha: false,
             });
         }
         let mut changed = false;
@@ -881,13 +878,19 @@ impl<'a, A> Frame<'a, A> {
     /// Tile `r` into `areas`, letting the user drag the borders between
     /// them, and return each area's box in order. Draws only the borders
     /// being hovered or dragged; [`Frame::area`] draws an area itself.
-    pub fn areas(&mut self, areas: &mut crate::Areas, r: Rect) -> Vec<Rect> {
+    pub fn areas(&mut self, areas: &mut crate::Areas, r: Rect) -> Vec<crate::areas::Placed> {
         let mut out = Vec::with_capacity(areas.count());
         self.split_node(areas, r, 1, &mut out);
         out
     }
 
-    fn split_node(&mut self, node: &mut crate::Areas, r: Rect, path: u64, out: &mut Vec<Rect>) {
+    fn split_node(
+        &mut self,
+        node: &mut crate::Areas,
+        r: Rect,
+        path: u64,
+        out: &mut Vec<crate::areas::Placed>,
+    ) {
         let crate::Areas::Split {
             split,
             ratio,
@@ -895,7 +898,13 @@ impl<'a, A> Frame<'a, A> {
             second,
         } = node
         else {
-            out.push(r);
+            if let crate::Areas::Area(kind) = *node {
+                out.push(crate::areas::Placed {
+                    index: out.len(),
+                    kind,
+                    r,
+                });
+            }
             return;
         };
         let m = self.p.theme.metrics;
@@ -922,6 +931,11 @@ impl<'a, A> Frame<'a, A> {
         }
         let (a, border, b) = crate::areas::divide(*split, *ratio, r, gap);
         if resp.hover || resp.held {
+            self.cursor = if across {
+                Cursor::EwResize
+            } else {
+                Cursor::NsResize
+            };
             let lit = self
                 .p
                 .theme
@@ -945,6 +959,89 @@ impl<'a, A> Frame<'a, A> {
             self.over = true;
         }
         body
+    }
+
+    /// Draw an area showing one of the game's editors, titled by its kind's
+    /// name in `kinds`. A right click on its header opens a menu that
+    /// changes what it shows, splits it, or closes it, changing `areas` for
+    /// the next frame. Returns the box below the header.
+    pub fn editor_area(
+        &mut self,
+        areas: &mut crate::Areas,
+        placed: &crate::areas::Placed,
+        kinds: &[&str],
+    ) -> Rect {
+        let title = kinds.get(placed.kind).copied().unwrap_or("");
+        let body = self.area(title, placed.r);
+        let header = Rect::new(placed.r.x, placed.r.y, placed.r.w, body.y - placed.r.y);
+        let mut options: Vec<String> = kinds.iter().map(|k| k.to_string()).collect();
+        options.push("Split side by side".into());
+        options.push("Split one above the other".into());
+        let closable = areas.count() > 1;
+        if closable {
+            options.push("Close".into());
+        }
+        let names: Vec<&str> = options.iter().map(String::as_str).collect();
+        let id = Id::ROOT.child(("area menu", placed.index));
+        match self.context_menu(id, header, &names, placed.kind) {
+            Some(k) if k < kinds.len() => areas.set_kind(placed.index, k),
+            Some(k) if k == kinds.len() => areas.split_area(placed.index, crate::Split::Across),
+            Some(k) if k == kinds.len() + 1 => areas.split_area(placed.index, crate::Split::Down),
+            Some(_) if closable => areas.close_area(placed.index),
+            _ => {}
+        }
+        body
+    }
+
+    /// A list of `options` that a right click in `trigger` opens at the
+    /// pointer, over everything, `chosen` marked: the one picked, on the
+    /// frame it's picked.
+    pub fn context_menu(
+        &mut self,
+        id: Id,
+        trigger: Rect,
+        options: &[&str],
+        chosen: usize,
+    ) -> Option<usize> {
+        let m = self.p.theme.metrics;
+        let (x, y) = (self.input.x, self.input.y);
+        let open = self.ui.menu.as_ref().is_some_and(|m| m.id == id);
+        let here = trigger.contains(x, y) && !self.covered() && self.pointer_shown();
+        let opening = !open && here && self.input.right_pressed && self.ui.active.is_none();
+        if opening {
+            let widest = options
+                .iter()
+                .map(|o| self.p.text_width(o))
+                .fold(0.0, f32::max);
+            let w = widest + m.pad * 2.0 + m.gap * 2.0 + m.row;
+            let h = options.len() as f32 * m.row + m.gap * 2.0;
+            let at = Rect::new(x, y, 0.0, 0.0);
+            self.ui.menu = Some(Menu {
+                id,
+                list: self.popup_box(at, w, h),
+                field: at,
+                hsv: [0.0; 3],
+            });
+        }
+        let list = self.ui.menu.as_ref().filter(|m| m.id == id)?.list;
+        self.ui.menu_seen = true;
+        if list.contains(x, y) {
+            self.over = true;
+        }
+        let hovered =
+            (0..options.len()).find(|&i| widgets::menu_row(list, i, m.row, m.gap).contains(x, y));
+        let released = self.input.released || self.input.right_released;
+        let picked = hovered.filter(|_| released);
+        // The press that opened it isn't one away from it.
+        let pressed_away =
+            !opening && (self.input.pressed || self.input.right_pressed) && !list.contains(x, y);
+        if picked.is_some() || pressed_away || self.input.key(Key::Escape) {
+            self.ui.menu = None;
+        }
+        self.p.set_on_top(true);
+        widgets::menu_list(&mut self.p, list, options, hovered, chosen);
+        self.p.set_on_top(false);
+        picked
     }
 
     /// Cut what's drawn, and where the pointer reaches widgets, to `r`
@@ -1114,7 +1211,6 @@ impl<'a, A> Frame<'a, A> {
                 list: self.popup_box(r, w, h),
                 field: r,
                 hsv: c.to_hsv(),
-                alpha,
             });
         }
         widgets::swatch(&mut self.p, r, corners, *c, Self::state(resp));
@@ -1623,8 +1719,8 @@ mod tests {
         let mut areas = crate::Areas::split(
             crate::Split::Across,
             0.5,
-            crate::Areas::area(),
-            crate::Areas::area(),
+            crate::Areas::area(0),
+            crate::Areas::area(1),
         );
         let screen = Rect::new(0.0, 0.0, 402.0, 300.0);
         let mut boxes = Vec::new();
@@ -1634,7 +1730,7 @@ mod tests {
                     stage.devices.apply(e);
                 }
                 let mut f = ui.frame(stage);
-                boxes = f.areas(a, screen);
+                boxes = f.areas(a, screen).into_iter().map(|p| p.r).collect();
                 f.finish();
                 stage.end_tick();
                 stage.clear_draws();
@@ -1660,6 +1756,88 @@ mod tests {
         let b = run(&mut stage, &mut ui, &[to(399.0, 100.0)], &mut areas);
         let least = ui.theme.metrics.area_header * 2.0;
         assert!(b[1].w >= least - 1.0, "{:?}", b[1]);
+    }
+
+    #[test]
+    fn a_header_menu_splits_and_closes_areas() {
+        let (mut stage, mut ui) = setup();
+        let mut areas = crate::Areas::area(0);
+        let kinds = ["View", "Log"];
+        let screen = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let right = |down: bool| InputEvent::MouseButton {
+            button: MouseButton::Right,
+            down,
+        };
+        let run =
+            |stage: &mut Stage<u8>, ui: &mut Ui, ev: &[InputEvent], a: &mut crate::Areas| {
+                for e in ev {
+                    stage.devices.apply(e);
+                }
+                let mut f = ui.frame(stage);
+                for placed in f.areas(a, screen) {
+                    f.editor_area(a, &placed, &kinds);
+                }
+                f.finish();
+                stage.end_tick();
+                stage.clear_draws();
+            };
+        let m = ui.theme.metrics;
+        // Right-click the header, then click the fourth row: split down.
+        let header = to(100.0, m.area_header * 0.5);
+        run(
+            &mut stage,
+            &mut ui,
+            &[header, right(true), right(false)],
+            &mut areas,
+        );
+        let list = ui.menu.as_ref().map(|m| m.list).expect("open");
+        let row = |i| {
+            let r = widgets::menu_row(list, i, m.row, m.gap);
+            to(r.x + 5.0, r.y + 5.0)
+        };
+        run(
+            &mut stage,
+            &mut ui,
+            &[row(3), button(true), button(false)],
+            &mut areas,
+        );
+        assert_eq!(areas.to_text(), "down 0.5000 (area 0) (area 0)");
+        // The lower one shows the log, then closes.
+        let lower = || to(100.0, 151.0 + m.area_header * 0.5);
+        run(
+            &mut stage,
+            &mut ui,
+            &[lower(), right(true), right(false)],
+            &mut areas,
+        );
+        let list = ui.menu.as_ref().map(|m| m.list).expect("open");
+        let row = |i| {
+            let r = widgets::menu_row(list, i, m.row, m.gap);
+            to(r.x + 5.0, r.y + 5.0)
+        };
+        run(
+            &mut stage,
+            &mut ui,
+            &[row(1), button(true), button(false)],
+            &mut areas,
+        );
+        assert_eq!(areas.to_text(), "down 0.5000 (area 0) (area 1)");
+        run(
+            &mut stage,
+            &mut ui,
+            &[lower(), right(true), right(false)],
+            &mut areas,
+        );
+        let list = ui.menu.as_ref().map(|m| m.list).expect("open");
+        let close = widgets::menu_row(list, 4, m.row, m.gap);
+        let at = to(close.x + 5.0, close.y + 5.0);
+        run(
+            &mut stage,
+            &mut ui,
+            &[at, button(true), button(false)],
+            &mut areas,
+        );
+        assert_eq!(areas, crate::Areas::area(0));
     }
 
     #[test]

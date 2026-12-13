@@ -1,6 +1,8 @@
 //! An editor tiled into areas: a viewport showing a box, a log of what
 //! changed beneath it, and the box's properties beside them. Drag the gaps
-//! between areas to resize them; - and = change the UI scale.
+//! between areas to resize them, and right-click a header to change what
+//! an area shows, split it or close it; the layout is kept for next time.
+//! - and = change the UI scale.
 //!
 //! ```sh
 //! cargo run -p stage-ui --example editor
@@ -38,6 +40,9 @@ const CONFIG: Config<Action> = Config {
     quit: &[],
 };
 
+/// The editors an area can show.
+const KINDS: [&str; 3] = ["Viewport", "Log", "Properties"];
+
 const SURFACES: [&str; 4] = ["Brushed steel", "Painted wood", "Rubber", "Glass"];
 const COLOURS: [u32; 4] = [0x9AA3AD, 0xB5653A, 0x2E2E30, 0x8FC6E0];
 
@@ -55,7 +60,6 @@ struct Thing {
     base: Color,
     name: String,
     roughness: f32,
-    opacity: f32,
     mass: f32,
     simulate: bool,
     background: Color,
@@ -76,9 +80,8 @@ impl Thing {
             mirror: 0,
             surface: 0,
             base: Color::rgb(COLOURS[0]),
-            name: "Crate".to_string(),
+            name: "Crate of assorted spare parts".to_string(),
             roughness: 0.35,
-            opacity: 1.0,
             mass: 12.0,
             simulate: false,
             background: Color::rgb(0x28282A),
@@ -90,11 +93,10 @@ impl Thing {
 
 /// The properties area: tabs down its side, and the chosen tab's panels
 /// scrolling beside them.
-fn properties(f: &mut Frame<Action>, r: Rect, t: &mut Thing, tab: &mut usize, log: &mut Log) {
+fn properties(f: &mut Frame<Action>, body: Rect, t: &mut Thing, tab: &mut usize, log: &mut Log) {
     let m = f.painter().theme.metrics;
     let icons = t.icons;
     let names = ["Object", "Material", "Physics", "Scene"];
-    let body = f.area(names[*tab], r);
     let pad = m.gap * 2.0;
     let strip = Rect::new(body.x + 4.0, body.y + pad, m.row + 6.0, body.h - pad);
     let tab_icons = [icons.object, icons.material, icons.physics, icons.scene];
@@ -125,8 +127,7 @@ impl Log {
     }
 }
 
-fn log_area(f: &mut Frame<Action>, r: Rect, log: &Log) {
-    let body = f.area("Log", r);
+fn log_area(f: &mut Frame<Action>, body: Rect, log: &Log) {
     f.begin_scroll("log", body);
     if log.0.is_empty() {
         f.label("Nothing has changed yet.");
@@ -190,7 +191,7 @@ fn material(f: &mut Frame<Action>, t: &mut Thing, log: &mut Log) {
             t.base = Color::rgb(COLOURS[t.surface]);
             log.note(format!("Preset {}", SURFACES[t.surface]));
         }
-        if f.color("Base colour", &mut t.base) {
+        if f.color_alpha("Base colour", &mut t.base) {
             log.note(format!("Coloured {}", t.base.to_hex()));
         }
         if f.text("Name", &mut t.name) {
@@ -198,7 +199,6 @@ fn material(f: &mut Frame<Action>, t: &mut Thing, log: &mut Log) {
         }
         f.space();
         f.slider("Roughness", &mut t.roughness, 0.0, 1.0);
-        f.slider("Opacity", &mut t.opacity, 0.0, 1.0);
         f.row("", 2);
         if f.button("Reset") {
             *t = Thing {
@@ -243,8 +243,7 @@ fn scene(f: &mut Frame<Action>, t: &mut Thing) {
 
 /// The viewport: a floor grid, and the box seen from above on it, X
 /// right and Y up the screen.
-fn viewport(f: &mut Frame<Action>, r: Rect, t: &Thing) {
-    let body = f.area("Viewport", r);
+fn viewport(f: &mut Frame<Action>, body: Rect, t: &Thing) {
     f.begin_clip(body);
     let p = f.painter();
     p.fill(body, t.background, 0.0, stage::Corners::NONE);
@@ -275,7 +274,7 @@ fn draw_box(p: &mut stage_ui::Painter<Action>, t: &Thing, x: f32, y: f32, unit: 
     ];
     let [_, cr, cg, cb] = t.base.hex().to_be_bytes();
     let shine = 1.0 - t.roughness * 0.5;
-    let a = t.opacity;
+    let a = t.base.alpha();
     let channel = |v: u8| v as f32 / 255.0 * shine * a;
     let premul = [channel(cr), channel(cg), channel(cb), a];
     if t.shadow {
@@ -336,13 +335,31 @@ fn main() -> ExitCode {
     let mut thing = Thing::new(ui.icons);
     let mut tab = 0;
     let mut log = Log::default();
-    // The viewport over the log, beside the properties.
-    let mut areas = Areas::split(
-        Split::Across,
-        0.72,
-        Areas::split(Split::Down, 0.75, Areas::area(), Areas::area()),
-        Areas::area(),
-    );
+    // The layout the user left last time, or the viewport over the log,
+    // beside the properties. A headless run starts afresh and keeps
+    // nothing, so a script plays the same every time.
+    let keep = opts.headless.is_none();
+    let settings_path = stage::save::user_dir(CONFIG.app_id)
+        .map(|d| d.join("settings.txt"))
+        .ok()
+        .filter(|_| keep);
+    let mut settings = settings_path
+        .as_deref()
+        .and_then(stage::save::Settings::load)
+        .unwrap_or_else(|| stage::save::Settings::new(1));
+    let mut areas = settings
+        .get("layout")
+        .and_then(|t| Areas::parse(t).ok())
+        .unwrap_or_else(|| {
+            Areas::split(
+                Split::Across,
+                0.72,
+                Areas::split(Split::Down, 0.75, Areas::area(0), Areas::area(1)),
+                Areas::area(2),
+            )
+        });
+    let mut saved = areas.to_text();
+    let writer = stage::save::SaveWriter::new();
     while window.poll(&mut stage) {
         if !ui.typing() {
             let step = match stage.presses() {
@@ -360,11 +377,28 @@ fn main() -> ExitCode {
         let gap = ui.theme.metrics.area_gap;
         let screen = Rect::new(gap, gap, w - 2.0 * gap, h - 2.0 * gap);
         let mut f = ui.frame(&mut stage);
-        let boxes = f.areas(&mut areas, screen);
-        viewport(&mut f, boxes[0], &thing);
-        log_area(&mut f, boxes[1], &log);
-        properties(&mut f, boxes[2], &mut thing, &mut tab, &mut log);
+        for placed in f.areas(&mut areas, screen) {
+            let body = f.editor_area(&mut areas, &placed, &KINDS);
+            // Two areas may show one editor; each keeps its own scroll.
+            f.push_id(placed.index);
+            match placed.kind {
+                0 => viewport(&mut f, body, &thing),
+                1 => log_area(&mut f, body, &log),
+                _ => properties(&mut f, body, &mut thing, &mut tab, &mut log),
+            }
+            f.pop_id();
+        }
         f.finish();
+        // Keep the layout once a change is done, not every frame of a drag.
+        let layout = areas.to_text();
+        let dragging = stage.devices().mouse.down(stage::input::MouseButton::Left);
+        if layout != saved && !dragging {
+            if let Some(path) = &settings_path {
+                settings.set("layout", &layout);
+                writer.write(path.clone(), settings.to_text().into_bytes());
+            }
+            saved = layout;
+        }
         stage.end_tick();
         if let Err(e) = window.present(&stage) {
             eprintln!("{e}");

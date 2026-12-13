@@ -42,7 +42,7 @@ pub mod theme;
 mod ui;
 pub mod widgets;
 
-pub use areas::{Areas, Split};
+pub use areas::{Areas, Placed, Split};
 pub use color::Color;
 pub use icons::Icons;
 pub use paint::{joined_column, joined_row, Painter, Rect};
