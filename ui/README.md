@@ -10,9 +10,9 @@ cargo run -p stage-ui --example editor
 
 That opens an editor tiled into a viewport, a log, and properties that
 move, turn, size and colour a box in the viewport. Dragging the gaps
-between areas resizes them, a right click on an area's header changes
-what it shows, splits it or closes it, and the `-` and `=` keys change the
-UI scale. The layout is kept for the next run.
+between areas resizes them, the three dots on an area's header (or a
+right click on it) change what it shows, split it or close it, and the
+`-` and `=` keys change the UI scale. The layout is kept for the next run.
 
 | Example | Shows |
 | --- | --- |
@@ -57,8 +57,9 @@ An editor tiles the window into areas rather than floating windows that
 hide each other. The game keeps a tree of splits, each dividing its box
 side by side or one above the other, and each area shows one of the
 game's kinds of editor by its number. The user drags the gaps between
-areas to move the splits, and a right click on a header changes what an
-area shows, splits it in two or closes it into its neighbour. The tree
+areas to move the splits. The three dots at a header's right, or a right
+click anywhere on it, open a menu that changes what an area shows, splits
+it in two or closes it into its neighbour. The tree
 saves as a line of text, so the layout can be kept with the game's
 settings.
 

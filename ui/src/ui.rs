@@ -962,9 +962,10 @@ impl<'a, A> Frame<'a, A> {
     }
 
     /// Draw an area showing one of the game's editors, titled by its kind's
-    /// name in `kinds`. A right click on its header opens a menu that
-    /// changes what it shows, splits it, or closes it, changing `areas` for
-    /// the next frame. Returns the box below the header.
+    /// name in `kinds`. The dots at its header's right, or a right click
+    /// anywhere on the header, open a menu that changes what it shows,
+    /// splits it, or closes it, changing `areas` for the next frame.
+    /// Returns the box below the header.
     pub fn editor_area(
         &mut self,
         areas: &mut crate::Areas,
@@ -974,6 +975,8 @@ impl<'a, A> Frame<'a, A> {
         let title = kinds.get(placed.kind).copied().unwrap_or("");
         let body = self.area(title, placed.r);
         let header = Rect::new(placed.r.x, placed.r.y, placed.r.w, body.y - placed.r.y);
+        let side = header.h - 6.0;
+        let dots = Rect::new(header.right() - side - 4.0, header.y + 3.0, side, side);
         let mut options: Vec<String> = kinds.iter().map(|k| k.to_string()).collect();
         options.push("Split side by side".into());
         options.push("Split one above the other".into());
@@ -983,7 +986,10 @@ impl<'a, A> Frame<'a, A> {
         }
         let names: Vec<&str> = options.iter().map(String::as_str).collect();
         let id = Id::ROOT.child(("area menu", placed.index));
-        match self.context_menu(id, header, &names, placed.kind) {
+        let open = self.ui.menu.as_ref().is_some_and(|m| m.id == id);
+        let hover = dots.contains(self.input.x, self.input.y) && !self.covered();
+        widgets::dots(&mut self.p, dots, hover || open);
+        match self.context_menu(id, header, Some(dots), &names, placed.kind) {
             Some(k) if k < kinds.len() => areas.set_kind(placed.index, k),
             Some(k) if k == kinds.len() => areas.split_area(placed.index, crate::Split::Across),
             Some(k) if k == kinds.len() + 1 => areas.split_area(placed.index, crate::Split::Down),
@@ -993,21 +999,24 @@ impl<'a, A> Frame<'a, A> {
         body
     }
 
-    /// A list of `options` that a right click in `trigger` opens at the
-    /// pointer, over everything, `chosen` marked: the one picked, on the
-    /// frame it's picked.
+    /// A list of `options` over everything, `chosen` marked, that a right
+    /// click in `trigger` opens at the pointer, or a click on `button`
+    /// opens beneath it: the one picked, on the frame it's picked.
     pub fn context_menu(
         &mut self,
         id: Id,
         trigger: Rect,
+        button: Option<Rect>,
         options: &[&str],
         chosen: usize,
     ) -> Option<usize> {
         let m = self.p.theme.metrics;
         let (x, y) = (self.input.x, self.input.y);
         let open = self.ui.menu.as_ref().is_some_and(|m| m.id == id);
-        let here = trigger.contains(x, y) && !self.covered() && self.pointer_shown();
-        let opening = !open && here && self.input.right_pressed && self.ui.active.is_none();
+        let reachable = !self.covered() && self.pointer_shown() && self.ui.active.is_none();
+        let by_right = trigger.contains(x, y) && self.input.right_pressed;
+        let by_button = button.filter(|b| b.contains(x, y) && self.input.pressed);
+        let opening = !open && reachable && (by_right || by_button.is_some());
         if opening {
             let widest = options
                 .iter()
@@ -1015,7 +1024,11 @@ impl<'a, A> Frame<'a, A> {
                 .fold(0.0, f32::max);
             let w = widest + m.pad * 2.0 + m.gap * 2.0 + m.row;
             let h = options.len() as f32 * m.row + m.gap * 2.0;
-            let at = Rect::new(x, y, 0.0, 0.0);
+            // Beneath a button, its right edges lined up with the button's.
+            let at = match by_button {
+                Some(b) => Rect::new(b.right() - w, b.y, w, b.h),
+                None => Rect::new(x, y, 0.0, 0.0),
+            };
             self.ui.menu = Some(Menu {
                 id,
                 list: self.popup_box(at, w, h),
@@ -1371,6 +1384,26 @@ mod tests {
         f.begin_region(Rect::new(0.0, 0.0, 300.0, 600.0));
         build(&mut f);
         f.end_region();
+        f.finish();
+        stage.end_tick();
+        stage.clear_draws();
+    }
+
+    /// One frame of `areas` in `screen`, each drawn with its header.
+    fn frame_areas(
+        stage: &mut Stage<u8>,
+        ui: &mut Ui,
+        events: &[InputEvent],
+        areas: &mut crate::Areas,
+        screen: Rect,
+    ) {
+        for e in events {
+            stage.devices.apply(e);
+        }
+        let mut f = ui.frame(stage);
+        for placed in f.areas(areas, screen) {
+            f.editor_area(areas, &placed, &["View", "Log"]);
+        }
         f.finish();
         stage.end_tick();
         stage.clear_draws();
@@ -1768,19 +1801,18 @@ mod tests {
             button: MouseButton::Right,
             down,
         };
-        let run =
-            |stage: &mut Stage<u8>, ui: &mut Ui, ev: &[InputEvent], a: &mut crate::Areas| {
-                for e in ev {
-                    stage.devices.apply(e);
-                }
-                let mut f = ui.frame(stage);
-                for placed in f.areas(a, screen) {
-                    f.editor_area(a, &placed, &kinds);
-                }
-                f.finish();
-                stage.end_tick();
-                stage.clear_draws();
-            };
+        let run = |stage: &mut Stage<u8>, ui: &mut Ui, ev: &[InputEvent], a: &mut crate::Areas| {
+            for e in ev {
+                stage.devices.apply(e);
+            }
+            let mut f = ui.frame(stage);
+            for placed in f.areas(a, screen) {
+                f.editor_area(a, &placed, &kinds);
+            }
+            f.finish();
+            stage.end_tick();
+            stage.clear_draws();
+        };
         let m = ui.theme.metrics;
         // Right-click the header, then click the fourth row: split down.
         let header = to(100.0, m.area_header * 0.5);
@@ -1838,6 +1870,34 @@ mod tests {
             &mut areas,
         );
         assert_eq!(areas, crate::Areas::area(0));
+    }
+
+    #[test]
+    fn the_dots_open_and_close_an_areas_menu() {
+        let (mut stage, mut ui) = setup();
+        let mut areas = crate::Areas::area(0);
+        let screen = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let run = |stage: &mut Stage<u8>, ui: &mut Ui, ev: &[InputEvent], a: &mut crate::Areas| {
+            frame_areas(stage, ui, ev, a, screen);
+        };
+        let h = ui.theme.metrics.area_header;
+        // The dots sit at the header's right end.
+        let dots = to(400.0 - 4.0 - (h - 6.0) * 0.5, h * 0.5);
+        run(
+            &mut stage,
+            &mut ui,
+            &[dots, button(true), button(false)],
+            &mut areas,
+        );
+        let list = ui.menu.as_ref().map(|m| m.list).expect("open");
+        assert!(list.y > h * 0.5 && list.right() <= 400.0, "{list:?}");
+        run(
+            &mut stage,
+            &mut ui,
+            &[button(true), button(false)],
+            &mut areas,
+        );
+        assert!(ui.menu.is_none(), "a second click closes it");
     }
 
     #[test]

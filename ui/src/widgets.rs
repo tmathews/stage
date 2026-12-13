@@ -700,3 +700,21 @@ pub fn scroll_thumb(track: Rect, view: f32, content: f32, offset: f32) -> Rect {
         h,
     )
 }
+
+/// Three dots in a row: a button that opens a menu of more to do. Lit
+/// while hovered or while its menu is open.
+pub fn dots<A>(p: &mut Painter<A>, r: Rect, lit: bool) {
+    let t = p.theme;
+    if lit {
+        p.fill(r, t.menu.fill_hover, t.metrics.radius, Corners::ALL);
+    }
+    let d = (r.h * 0.16).max(2.0);
+    let step = d * 2.0;
+    let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+    let color = if lit { t.text } else { t.text_dim };
+    for i in -1..=1 {
+        let x = p.snap(cx + i as f32 * step - d * 0.5);
+        let y = p.snap(cy - d * 0.5);
+        p.fill(Rect::new(x, y, d, d), color, d * 0.5, Corners::ALL);
+    }
+}
