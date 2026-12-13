@@ -7,6 +7,12 @@
 //!
 //! [`crate::window`] produces these; game code consumes them.
 
+mod keys;
+mod pad;
+
+pub use keys::{Key, ALL_KEYS};
+pub use pad::{Axis, Button, Family, Pad, PadEvent, ALL_AXES, ALL_BUTTONS, MAX_PADS};
+
 use xkbcommon::xkb;
 
 /// Pointer state accumulated over one event-loop iteration.
