@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crate::audio::{Audio, Bus, Play, SoundHandle, SoundSource};
 use crate::clock::{self, GameClock};
-use crate::images::{AlphaMask, Image, ImageOptions, ImageStats, Images};
+use crate::images::{AlphaMask, Bitmap, Image, ImageOptions, ImageStats, Images};
 use crate::input::{DeviceState, InputMap, Key, MouseButton, PadChoice, Player, State};
 use crate::model::Model;
 use crate::scene::{Instance, ModelId, Scene3d};
@@ -126,6 +126,11 @@ pub trait Engine<A> {
     /// Let an image go, whether loaded or still loading: for a scene's art
     /// when leaving it. Its id draws as nothing from then on.
     fn free_image(&mut self, image: Image);
+    /// Add an image from pixels the app made; see [`Images::insert`].
+    fn insert_image(&mut self, name: &str, bitmap: Bitmap, opts: ImageOptions) -> Image;
+    /// Give an image new pixels and keep its handle; see
+    /// [`Images::replace`].
+    fn replace_image(&mut self, image: Image, bitmap: Bitmap);
     /// Images ready to draw, and asked for: a loading screen is done when
     /// they match.
     fn loading(&self) -> (usize, usize);
@@ -539,6 +544,14 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
 
     fn free_image(&mut self, image: Image) {
         self.images.free(image);
+    }
+
+    fn insert_image(&mut self, name: &str, bitmap: Bitmap, opts: ImageOptions) -> Image {
+        self.images.insert(name, bitmap, opts)
+    }
+
+    fn replace_image(&mut self, image: Image, bitmap: Bitmap) {
+        self.images.replace(image, bitmap)
     }
 
     fn loading(&self) -> (usize, usize) {

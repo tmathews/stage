@@ -15,6 +15,11 @@
 //! `pma: true`) loads as [`Alpha::Premultiplied`], so its pixels aren't
 //! multiplied a second time and drawn with dark fringes.
 //!
+//! An app that makes its own pixels, such as one reading a format Stage
+//! doesn't decode, hands them over with [`Images::insert`].
+//! [`Images::replace`] swaps an image's pixels and keeps its handle, so a
+//! file edited while the app runs draws anew wherever the image is used.
+//!
 //! A KTX2 file of BC7 blocks loads as it is: no decoding, and a quarter of
 //! the memory and upload of RGBA. Its colour must be stored premultiplied,
 //! and its mip levels are the ones it holds.
@@ -160,6 +165,31 @@ pub struct Bitmap {
 }
 
 impl Bitmap {
+    /// RGBA pixels the app made, row by row, `width * height * 4` bytes.
+    /// Straight alpha is premultiplied here, as a file's would be.
+    pub fn rgba(
+        width: u32,
+        height: u32,
+        mut pixels: Vec<u8>,
+        alpha: Alpha,
+    ) -> Result<Bitmap, String> {
+        if pixels.len() != width as usize * height as usize * 4 {
+            return Err(format!(
+                "{} bytes of pixels for a {width}x{height} image",
+                pixels.len()
+            ));
+        }
+        if alpha == Alpha::Straight {
+            premultiply(&mut pixels);
+        }
+        Ok(Bitmap {
+            width,
+            height,
+            pixels: Pixels::Rgba(pixels),
+            mask: None,
+        })
+    }
+
     /// Bytes held: what counts against the memory budget.
     pub fn bytes(&self) -> usize {
         match &self.pixels {
@@ -229,6 +259,9 @@ struct Entry {
     now: bool,
     /// Bytes counted against the budget until the upload lets them go.
     budgeted: usize,
+    /// A copy of pixels the app made, premultiplied, for a window that
+    /// loses its textures: there is no file to read them from again.
+    made: Option<(u32, u32, Arc<[u8]>)>,
 }
 
 /// Decoded bytes the workers may hold before waiting for uploads.
@@ -340,7 +373,11 @@ const KTX2_ID: [u8; 12] = [
 const VK_FORMAT_BC7_UNORM_BLOCK: u32 = 145;
 
 fn decode(name: &str, bytes: Vec<u8>, opts: ImageOptions) -> Result<Bitmap, String> {
-    let mut bitmap = decode_pixels(name, bytes, opts.alpha)?;
+    Ok(with_mask(decode_pixels(name, bytes, opts.alpha)?, opts))
+}
+
+/// Keep the alpha mask the options ask for.
+fn with_mask(mut bitmap: Bitmap, opts: ImageOptions) -> Bitmap {
     if opts.mask > 0 {
         bitmap.mask = Some(match &bitmap.pixels {
             Pixels::Rgba(p) => AlphaMask::reduce(p, bitmap.width, bitmap.height, opts.mask),
@@ -360,7 +397,7 @@ fn decode(name: &str, bytes: Vec<u8>, opts: ImageOptions) -> Result<Bitmap, Stri
             }
         });
     }
-    Ok(bitmap)
+    bitmap
 }
 
 fn decode_pixels(name: &str, bytes: Vec<u8>, alpha: Alpha) -> Result<Bitmap, String> {
@@ -372,21 +409,16 @@ fn decode_pixels(name: &str, bytes: Vec<u8>, alpha: Alpha) -> Result<Bitmap, Str
         .into_rgba8();
     let (width, height) = decoded.dimensions();
     // The renderer blends premultiplied colour.
-    let mut pixels = decoded.into_raw();
-    if alpha == Alpha::Straight {
-        for px in pixels.chunks_exact_mut(4) {
-            let a = px[3] as u16;
-            for c in &mut px[..3] {
-                *c = ((*c as u16 * a + 127) / 255) as u8;
-            }
+    Bitmap::rgba(width, height, decoded.into_raw(), alpha)
+}
+
+fn premultiply(pixels: &mut [u8]) {
+    for px in pixels.chunks_exact_mut(4) {
+        let a = px[3] as u16;
+        for c in &mut px[..3] {
+            *c = ((*c as u16 * a + 127) / 255) as u8;
         }
     }
-    Ok(Bitmap {
-        width,
-        height,
-        pixels: Pixels::Rgba(pixels),
-        mask: None,
-    })
 }
 
 /// A KTX2 file holding one 2D BC7 image and its mip levels, uncompressed
@@ -451,6 +483,9 @@ pub struct Images {
     freed: usize,
     /// Freed since the window last asked, for it to drop their textures.
     freed_ids: Vec<Image>,
+    /// Given new pixels since the window last asked, for it to drop their
+    /// old textures.
+    replaced_ids: Vec<Image>,
     stats: ImageStats,
 }
 
@@ -466,6 +501,7 @@ impl Images {
             waiting: 0,
             freed: 0,
             freed_ids: Vec::new(),
+            replaced_ids: Vec::new(),
             stats: ImageStats::default(),
         }
     }
@@ -549,6 +585,7 @@ impl Images {
             opts,
             now: true,
             budgeted: 0,
+            made: None,
         });
         self.waiting += 1;
         self.by_name.insert(key, id);
@@ -575,6 +612,7 @@ impl Images {
             opts,
             now: false,
             budgeted: 0,
+            made: None,
         });
         self.waiting += 1;
         self.queue(id);
@@ -620,6 +658,7 @@ impl Images {
             Slot::Ready { .. } | Slot::Failed => {}
         }
         entry.mask = None;
+        entry.made = None;
         let budgeted = std::mem::take(&mut entry.budgeted);
         if let Some(l) = &self.loader {
             l.budget.give_back(budgeted);
@@ -630,6 +669,67 @@ impl Images {
         }
         self.freed += 1;
         self.freed_ids.push(id);
+    }
+
+    /// Add an image from pixels the app made, under a name that
+    /// [`load`](Self::load) then finds. It uploads before the next frame
+    /// draws. A name already in use gets the new pixels, as with
+    /// [`replace`](Self::replace), and keeps its handle.
+    pub fn insert(&mut self, name: &str, bitmap: Bitmap, opts: ImageOptions) -> Image {
+        let key = (name.to_string(), opts);
+        if let Some(&id) = self.by_name.get(&key) {
+            self.replace(Image(id), bitmap);
+            return Image(id);
+        }
+        let id = self.list.len();
+        self.list.push(Entry {
+            mask: None,
+            slot: Slot::Failed,
+            name: name.to_string(),
+            opts,
+            now: true,
+            budgeted: 0,
+            made: None,
+        });
+        self.waiting += 1;
+        self.set_pixels(id, bitmap);
+        self.by_name.insert(key, id);
+        Image(id)
+    }
+
+    /// Give an image new pixels, which may be another size. Its handle
+    /// stays the same, and it draws its old pixels until the new ones
+    /// upload before the next frame. A freed image stays freed.
+    pub fn replace(&mut self, id: Image, bitmap: Bitmap) {
+        let Some(entry) = self.list.get_mut(id.0) else {
+            return;
+        };
+        match &entry.slot {
+            Slot::Freed => return,
+            // The worker's result is dropped when it comes.
+            Slot::Queued { cancel } => cancel.store(true, Ordering::Relaxed),
+            Slot::Decoded(_) | Slot::Uploading { .. } => {}
+            Slot::Ready { .. } | Slot::Failed => {
+                self.waiting += 1;
+                self.replaced_ids.push(id);
+            }
+        }
+        let budgeted = std::mem::take(&mut entry.budgeted);
+        if let Some(l) = &self.loader {
+            l.budget.give_back(budgeted);
+        }
+        entry.now = true;
+        self.set_pixels(id.0, bitmap);
+    }
+
+    fn set_pixels(&mut self, id: usize, bitmap: Bitmap) {
+        let mut bitmap = with_mask(bitmap, self.list[id].opts);
+        let entry = &mut self.list[id];
+        if let Pixels::Rgba(p) = &bitmap.pixels {
+            entry.made = Some((bitmap.width, bitmap.height, p.as_slice().into()));
+        }
+        entry.mask = bitmap.mask.take().map(Arc::new);
+        entry.slot = Slot::Decoded(bitmap);
     }
 
     /// Images ready and asked for, for a loading bar. Ready means drawable:
@@ -663,7 +763,8 @@ impl Images {
             };
             self.queued -= 1;
             let entry = &mut self.list[done.id];
-            if matches!(entry.slot, Slot::Freed) {
+            // Freed, or given new pixels, while it was on a worker.
+            if !matches!(entry.slot, Slot::Queued { .. }) {
                 if let Ok(b) = &done.result {
                     loader.budget.give_back(b.bytes());
                 }
@@ -755,6 +856,11 @@ impl Images {
         std::mem::take(&mut self.freed_ids)
     }
 
+    /// Images given new pixels since the last call, whose old textures go.
+    pub(crate) fn take_replaced(&mut self) -> Vec<Image> {
+        std::mem::take(&mut self.replaced_ids)
+    }
+
     /// Load every image again from its file, for a window that lost its
     /// textures moving to another GPU. They stream in the background, even
     /// those first loaded with [`load`](Self::load), rather than all
@@ -768,6 +874,18 @@ impl Images {
                 self.list[id].now = false;
             }
             match self.list[id].slot {
+                Slot::Ready { .. } | Slot::Uploading { .. } if self.list[id].made.is_some() => {
+                    if matches!(self.list[id].slot, Slot::Ready { .. }) {
+                        self.waiting += 1;
+                    }
+                    let (width, height, pixels) = self.list[id].made.clone().expect("matched");
+                    self.list[id].slot = Slot::Decoded(Bitmap {
+                        width,
+                        height,
+                        pixels: Pixels::Rgba(pixels.to_vec()),
+                        mask: None,
+                    });
+                }
                 Slot::Ready { .. } => {
                     self.waiting += 1;
                     self.queue(id);
@@ -1062,5 +1180,68 @@ mod tests {
         let mut file = ktx2(8, 8, 1);
         file[12] = 0;
         assert!(read_ktx2("x", file).is_err());
+    }
+
+    fn red(w: u32, h: u32) -> Bitmap {
+        Bitmap::rgba(
+            w,
+            h,
+            [255, 0, 0, 128].repeat((w * h) as usize),
+            Alpha::Straight,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn pixels_the_app_made_load_by_name() {
+        let mut images = Images::new(vfs("pixels_the_app_made_load_by_name"), "img");
+        let id = images.insert("hero.aseprite", red(3, 2), ImageOptions::default());
+        // Premultiplied, as a file's pixels would be.
+        assert_eq!(&images.rgba(id).unwrap()[..4], &[128, 0, 0, 128]);
+        assert_eq!(images.load("hero.aseprite"), Ok(id));
+        assert_eq!(images.progress(), (0, 1));
+        upload_all(&mut images);
+        assert_eq!(images.size(id), Some((3, 2)));
+        assert!(Bitmap::rgba(3, 2, vec![0; 4], Alpha::Straight).is_err());
+    }
+
+    #[test]
+    fn replacing_keeps_the_handle_and_drops_the_old_texture() {
+        let mut images = Images::new(vfs("replacing_keeps_the_handle"), "img");
+        let id = images.insert("a", red(3, 2), ImageOptions::default());
+        upload_all(&mut images);
+        images.replace(id, red(5, 5));
+        assert_eq!(images.take_replaced(), vec![id]);
+        assert_eq!(images.progress(), (0, 1));
+        assert_eq!(images.insert("a", red(4, 4), ImageOptions::default()), id);
+        // Still waiting on its first upload: no old texture to drop.
+        assert_eq!(images.take_replaced(), vec![]);
+        upload_all(&mut images);
+        assert_eq!(images.size(id), Some((4, 4)));
+        assert_eq!(images.progress(), (1, 1));
+    }
+
+    #[test]
+    fn a_worker_result_after_a_replace_is_dropped() {
+        let mut images = Images::new(vfs("a_worker_result_after_a_replace"), "img");
+        let id = images.preload("2.png");
+        images.replace(id, red(9, 9));
+        settle(&mut images);
+        assert_eq!(images.size(id), Some((9, 9)));
+        assert_eq!(images.progress(), (1, 1));
+    }
+
+    #[test]
+    fn made_pixels_come_back_after_losing_the_gpu() {
+        let mut images = Images::new(vfs("made_pixels_come_back"), "img");
+        let id = images.insert("a", red(3, 2), ImageOptions::default());
+        upload_all(&mut images);
+        images.reload();
+        assert_eq!(images.progress(), (0, 1));
+        assert_eq!(&images.rgba(id).unwrap()[..4], &[128, 0, 0, 128]);
+        upload_all(&mut images);
+        assert_eq!(images.size(id), Some((3, 2)));
+        images.free(id);
+        assert!(images.list[id.0].made.is_none());
     }
 }

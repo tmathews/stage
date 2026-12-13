@@ -37,6 +37,27 @@ background load can be turned into a must-have one.
 Each call loads a name once per set of options. Loading one file two ways,
 such as with and without mipmaps, gives two images.
 
+## Pixels the App Makes
+
+An app that reads a format Stage doesn't decode, such as a sprite editor's
+own files, decodes it itself and hands Stage the pixels:
+
+```rust
+let bitmap = Bitmap::rgba(width, height, pixels, Alpha::Straight)?;
+let hero = engine.insert_image("chars/hero.aseprite", bitmap, ImageOptions::default());
+```
+
+That adds an image under a name, which `image` then finds. It uploads
+before the next frame draws, as one loaded with `image` does.
+
+When the file changes while the app runs, `replace_image` gives the image
+new pixels and keeps its handle. Everything drawing it shows the new
+pixels from the next frame, at the new size if it changed. Inserting under
+a name already in use replaces that image the same way.
+
+Stage keeps a copy of pixels an app made. There is no file to read them
+from again when the window moves to another GPU.
+
 ## Why Loading Doesn't Hitch
 
 Every step that takes time runs off the main thread:
@@ -68,7 +89,8 @@ images. An image larger than the whole budget still loads once the others
 have gone.
 
 After upload the decoded pixels are let go, so a game's art isn't held in
-memory twice. Moving to another GPU loads every image again from its file.
+memory twice. Moving to another GPU loads every image again from its file, or from
+the copy of pixels the app made.
 
 > [!NOTE]
 > Ready means drawable. Loading progress and image sizes only count an

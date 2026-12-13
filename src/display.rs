@@ -230,6 +230,9 @@ impl Textures {
         for image in images.take_freed() {
             self.retire(image, frames);
         }
+        for image in images.take_replaced() {
+            self.retire(image, frames);
+        }
         // Images loaded with `load` before this poll draw this frame too.
         self.upload_now(images, filter, gfx, renderer)?;
         let mut uploader = match self.uploader.take() {
