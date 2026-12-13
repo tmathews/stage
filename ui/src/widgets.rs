@@ -176,37 +176,44 @@ pub fn slider<A>(
 }
 
 /// Text to type into. While editing, `caret` is the byte index the caret
-/// sits before, and `selected` marks the whole text as chosen, to be
-/// replaced by what's typed.
+/// sits before, `selection` the bytes chosen, and `scroll` how far the
+/// text is moved left to keep the caret inside. The text is cut to the
+/// field.
+#[allow(clippy::too_many_arguments)]
 pub fn text_field<A>(
     p: &mut Painter<A>,
     r: Rect,
     corners: Corners,
     text: &str,
     caret: Option<usize>,
-    selected: bool,
+    selection: Option<(usize, usize)>,
+    scroll: f32,
     s: State,
 ) {
     let c = p.theme.text_field;
     body(p, r, &c, s, corners);
-    let pad = p.theme.metrics.pad;
-    let inner = Rect::new(r.x + pad, r.y, (r.w - 2.0 * pad).max(0.0), r.h);
+    let inner = text_inner(p, r);
     let m = p.font_metrics();
     let h = m.ascent + m.descent;
     let top = r.y + (r.h - h) * 0.5;
-    if selected && s.active && !text.is_empty() {
-        let w = p.text_width(text);
+    // A little past the right, so a caret at the very end still shows.
+    p.push_clip(Rect::new(inner.x - 1.0, r.y, inner.w + 3.0, r.h));
+    let x0 = inner.x - scroll;
+    if let Some((a, b)) = selection.filter(|_| s.active) {
+        let xa = p.text_width(&text[..a]);
+        let xb = p.text_width(&text[..b]);
         let pick = p.theme.accent.with_alpha(0.55);
-        p.fill(Rect::new(inner.x, top, w, h), pick, 2.0, Corners::ALL);
+        p.fill(Rect::new(x0 + xa, top, xb - xa, h), pick, 2.0, Corners::ALL);
     }
-    p.text(inner, text, text_of(&c, s), Align::Left);
-    if let Some(i) = caret.filter(|_| s.active && !selected) {
-        let before = &text[..i.min(text.len())];
-        let before_w = p.text_width(before);
-        let x = p.snap(inner.x + before_w);
+    let shown = Rect::new(x0, r.y, inner.w + scroll, r.h);
+    p.text(shown, text, text_of(&c, s), Align::Left);
+    if let Some(i) = caret.filter(|_| s.active) {
+        let before = p.text_width(&text[..i.min(text.len())]);
+        let x = p.snap(x0 + before);
         let w = p.hairline().max(1.0);
         p.fill(Rect::new(x, top, w, h), fade(c.item, s), 0.0, Corners::NONE);
     }
+    p.pop_clip();
 }
 
 /// The box a text field's text sits in, for placing a caret by the

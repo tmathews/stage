@@ -35,6 +35,7 @@
 
 pub mod areas;
 mod color;
+pub mod edit;
 pub mod icons;
 pub mod paint;
 pub mod theme;

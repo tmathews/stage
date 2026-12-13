@@ -10,8 +10,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 
 use stage::input::{Key, MouseButton};
-use stage::{Align, Corners, Engine, FontId};
+use stage::{Align, Corners, Cursor, Engine, FontId};
 
+use crate::edit::TextEdit;
 use crate::paint::{Painter, Rect};
 use crate::widgets::{self, State};
 use crate::Theme;
@@ -100,6 +101,12 @@ struct Input {
     shift: bool,
     /// Wheel notches scrolled down.
     scroll: f32,
+    /// How far the mouse moved, counting while the pointer's held still.
+    motion: (f32, f32),
+    /// Text a paste brought this frame.
+    pasted: Option<String>,
+    right_pressed: bool,
+    right_released: bool,
     ctrl: bool,
 }
 
@@ -117,6 +124,10 @@ impl Input {
             keys: d.repeats.clone(),
             shift: d.key_down(Key::LeftShift) || d.key_down(Key::RightShift),
             scroll: m.scroll.1,
+            motion: m.motion,
+            pasted: d.pasted.clone(),
+            right_pressed: m.pressed(MouseButton::Right),
+            right_released: m.released(MouseButton::Right),
             ctrl: d.key_down(Key::LeftCtrl) || d.key_down(Key::RightCtrl),
         }
     }
@@ -129,10 +140,11 @@ impl Input {
 /// A drag in progress: where it started, and the value then.
 #[derive(Clone, Copy, Default)]
 struct Drag {
-    x: f32,
     y: f32,
     value: f32,
     moved: bool,
+    /// How far the mouse has moved sideways since the press, held or not.
+    travel: f32,
 }
 
 /// How far a scrolling box is scrolled, and how tall its content was when
@@ -154,11 +166,9 @@ struct ScrollFrame {
 /// Text being typed into a field.
 struct Edit {
     id: Id,
-    text: String,
-    /// The byte the caret sits before.
-    caret: usize,
-    /// The whole text is chosen, so typing replaces it.
-    all: bool,
+    ed: TextEdit,
+    /// The pointer is held down choosing text.
+    choosing: bool,
 }
 
 /// What became of an edit this frame.
@@ -235,8 +245,9 @@ impl Ui {
             panels: Vec::new(),
             over: false,
             in_popup: false,
-            clips: Vec::new(),
             scrolling: Vec::new(),
+            cursor: Cursor::Default,
+            want_lock: false,
         }
     }
 
@@ -288,9 +299,11 @@ pub struct Frame<'a, A> {
     /// Whether widgets are being drawn inside the open popup, where it
     /// doesn't cover them.
     in_popup: bool,
-    /// Boxes drawing is cut to, innermost last.
-    clips: Vec<Rect>,
     scrolling: Vec<ScrollFrame>,
+    /// The cursor the pointer's over asks for, and whether a drag wants
+    /// the pointer held still.
+    cursor: Cursor,
+    want_lock: bool,
 }
 
 impl<'a, A> Frame<'a, A> {
@@ -318,7 +331,10 @@ impl<'a, A> Frame<'a, A> {
         if !ui.menu_seen {
             ui.menu = None;
         }
-        self.p.finish();
+        let mut p = self.p;
+        p.engine().set_cursor(self.cursor);
+        p.engine().lock_pointer(self.want_lock);
+        p.finish();
     }
 
     // Layout.
@@ -430,8 +446,8 @@ impl<'a, A> Frame<'a, A> {
     fn pointer_shown(&self) -> bool {
         self.in_popup
             || self
-                .clips
-                .last()
+                .p
+                .clip()
                 .is_none_or(|c| c.contains(self.input.x, self.input.y))
     }
 
@@ -598,17 +614,20 @@ impl<'a, A> Frame<'a, A> {
         let mut changed = false;
         if resp.pressed {
             self.ui.drag = Drag {
-                x: self.input.x,
                 y: self.input.y,
                 value: *v,
                 moved: false,
+                travel: 0.0,
             };
         }
         if resp.held && !resp.released {
-            let dx = self.input.x - self.ui.drag.x;
+            self.ui.drag.travel += self.input.motion.0;
+            let dx = self.ui.drag.travel;
             if dx.abs() > DRAG_START {
                 self.ui.drag.moved = true;
             }
+            // Held still, a drag goes as far as the mouse does.
+            self.want_lock |= self.ui.drag.moved;
             if self.ui.drag.moved {
                 let fine = if self.input.shift { 0.1 } else { 1.0 };
                 let mut x = self.ui.drag.value + dx * n.speed * fine;
@@ -673,6 +692,9 @@ impl<'a, A> Frame<'a, A> {
         text: &mut String,
         whole: bool,
     ) -> bool {
+        if r.contains(self.input.x, self.input.y) && self.pointer_shown() && !self.covered() {
+            self.cursor = Cursor::Text;
+        }
         if self.editing(id) {
             return match self.type_into(id, r, corners) {
                 Typed::Done(s) => {
@@ -686,13 +708,15 @@ impl<'a, A> Frame<'a, A> {
         let resp = self.interact(id, r);
         if resp.clicked {
             self.start_edit(id, text.clone());
-            if let Some(e) = self.ui.edit.as_mut().filter(|_| !whole) {
-                e.all = false;
-                e.caret = caret_at(&mut self.p, r, &e.text, self.input.x);
+            if !whole {
+                let at = caret_at(&mut self.p, r, text, 0.0, self.input.x);
+                if let Some(e) = &mut self.ui.edit {
+                    e.ed.place(at, false);
+                }
             }
         }
         let s = Self::state(resp);
-        widgets::text_field(&mut self.p, r, corners, text, None, false, s);
+        widgets::text_field(&mut self.p, r, corners, text, None, None, 0.0, s);
         false
     }
 
@@ -704,102 +728,86 @@ impl<'a, A> Frame<'a, A> {
         on
     }
 
+    /// Start typing into `id`, all of `text` chosen.
     fn start_edit(&mut self, id: Id, text: String) {
         self.ui.edit = Some(Edit {
             id,
-            caret: text.len(),
-            text,
-            all: true,
+            ed: TextEdit::new(text),
+            choosing: false,
         });
         self.ui.edit_seen = true;
     }
 
-    /// Apply this frame's typing to the edit in `r`, and draw it.
+    /// Apply this frame's typing, choosing, copying and pasting to the
+    /// edit in `r`, and draw it.
     fn type_into(&mut self, id: Id, r: Rect, corners: Corners) -> Typed {
         let inside = r.contains(self.input.x, self.input.y);
-        let input = &self.input;
-        let Some(e) = self.ui.edit.as_mut().filter(|e| e.id == id) else {
+        let Some(mut e) = self.ui.edit.take().filter(|e| e.id == id) else {
             return Typed::Cancelled;
         };
+        let input = &self.input;
         let mut done = None;
+        // The pointer chooses text: a press places the caret, a drag
+        // carries it, Shift extends from where it was.
         if input.pressed && !inside {
-            done = Some(Typed::Done(e.text.clone()));
-        } else if input.pressed {
-            e.all = false;
-            e.caret = caret_at(&mut self.p, r, &e.text, input.x);
+            done = Some(Typed::Done(e.ed.text.clone()));
+        } else if input.pressed || (e.choosing && input.down) {
+            let at = caret_at(&mut self.p, r, &e.ed.text, e.ed.scroll, input.x);
+            e.ed.place(at, e.choosing || input.shift);
+            e.choosing = true;
+        }
+        if !input.down {
+            e.choosing = false;
         }
         if !input.text.is_empty() {
-            if e.all {
-                e.text.clear();
-                e.caret = 0;
-                e.all = false;
-            }
-            e.text.insert_str(e.caret, &input.text);
-            e.caret += input.text.len();
+            e.ed.insert(&input.text);
+        }
+        if let Some(text) = &input.pasted {
+            e.ed.insert(text);
         }
         for &k in &input.keys {
+            let shift = input.shift;
             match k {
                 Key::Enter | Key::PadEnter | Key::Tab => {
-                    done = Some(Typed::Done(e.text.clone()));
+                    done = Some(Typed::Done(e.ed.text.clone()));
                 }
                 Key::Escape => done = Some(Typed::Cancelled),
-                Key::A if input.ctrl => e.all = true,
-                Key::Backspace | Key::Delete if e.all => {
-                    e.text.clear();
-                    e.caret = 0;
-                    e.all = false;
-                }
-                Key::Backspace => {
-                    if let Some(c) = e.text[..e.caret].chars().next_back() {
-                        e.caret -= c.len_utf8();
-                        e.text.remove(e.caret);
+                Key::A if input.ctrl => e.ed.select_all(),
+                Key::C | Key::X if input.ctrl => {
+                    if !e.ed.selected().is_empty() {
+                        self.p.engine().copy(e.ed.selected());
+                        if k == Key::X {
+                            e.ed.delete();
+                        }
                     }
                 }
-                Key::Delete => {
-                    if e.caret < e.text.len() {
-                        e.text.remove(e.caret);
-                    }
-                }
-                Key::Left => {
-                    if e.all {
-                        e.caret = 0;
-                    } else if let Some(c) = e.text[..e.caret].chars().next_back() {
-                        e.caret -= c.len_utf8();
-                    }
-                    e.all = false;
-                }
-                Key::Right => {
-                    if e.all {
-                        e.caret = e.text.len();
-                    } else if let Some(c) = e.text[e.caret..].chars().next() {
-                        e.caret += c.len_utf8();
-                    }
-                    e.all = false;
-                }
-                Key::Home => {
-                    e.caret = 0;
-                    e.all = false;
-                }
-                Key::End => {
-                    e.caret = e.text.len();
-                    e.all = false;
-                }
+                Key::V if input.ctrl => self.p.engine().paste(),
+                Key::Backspace => e.ed.backspace(),
+                Key::Delete => e.ed.delete(),
+                Key::Left => e.ed.left(shift),
+                Key::Right => e.ed.right(shift),
+                Key::Home => e.ed.place(0, shift),
+                Key::End => e.ed.place(e.ed.text.len(), shift),
                 _ => {}
             }
         }
-        let (text, caret, all) = (e.text.clone(), e.caret, e.all);
-        if done.is_some() {
-            self.ui.edit = None;
-        }
+        let inner = widgets::text_inner(&self.p, r);
+        let caret_x = self.p.text_width(&e.ed.text[..e.ed.caret]);
+        let width = self.p.text_width(&e.ed.text);
+        e.ed.keep_caret_shown(caret_x, width, inner.w);
         widgets::text_field(
             &mut self.p,
             r,
             corners,
-            &text,
-            Some(caret),
-            all,
+            &e.ed.text,
+            Some(e.ed.caret),
+            e.ed.selection(),
+            e.ed.scroll,
             State::ACTIVE,
         );
+        if done.is_none() {
+            self.ui.edit = Some(e);
+        }
         done.unwrap_or(Typed::Editing)
     }
 
@@ -939,27 +947,11 @@ impl<'a, A> Frame<'a, A> {
     /// Cut what's drawn, and where the pointer reaches widgets, to `r`
     /// within the current cut, until [`Frame::end_clip`].
     pub fn begin_clip(&mut self, r: Rect) {
-        let r = match self.clips.last() {
-            Some(c) => {
-                let x = r.x.max(c.x);
-                let y = r.y.max(c.y);
-                Rect::new(
-                    x,
-                    y,
-                    (r.right().min(c.right()) - x).max(0.0),
-                    (r.bottom().min(c.bottom()) - y).max(0.0),
-                )
-            }
-            None => r,
-        };
-        self.clips.push(r);
-        self.p.set_clip(Some(r));
+        self.p.push_clip(r);
     }
 
     pub fn end_clip(&mut self) {
-        self.clips.pop();
-        let top = self.clips.last().copied();
-        self.p.set_clip(top);
+        self.p.pop_clip();
     }
 
     /// Lay widgets out down `r`, scrolled by the wheel or a scrollbar when
@@ -1020,10 +1012,10 @@ impl<'a, A> Frame<'a, A> {
                     st.offset = at.clamp(0.0, 1.0) * (content - r.h);
                 }
                 self.ui.drag = Drag {
-                    x: self.input.x,
                     y: self.input.y,
                     value: st.offset,
                     moved: true,
+                    travel: 0.0,
                 };
             }
             if resp.held && !resp.released {
@@ -1206,12 +1198,15 @@ impl<'a, A> Frame<'a, A> {
     }
 }
 
-/// The byte nearest `x` in `text` as a field in `r` shows it.
-fn caret_at<A>(p: &mut Painter<A>, r: Rect, text: &str, x: f32) -> usize {
+/// The byte nearest `x` in `text` as a field in `r` shows it, scrolled
+/// left by `scroll`.
+fn caret_at<A>(p: &mut Painter<A>, r: Rect, text: &str, scroll: f32, x: f32) -> usize {
     let inner = widgets::text_inner(p, r);
     let mut label = stage::Label::new(text, 0.0, 0.0, p.theme.metrics.text_size, 0);
     label.font = Some(p.font);
-    p.engine().measure(&label).index_at(x - inner.x, 0.0)
+    p.engine()
+        .measure(&label)
+        .index_at(x - inner.x + scroll, 0.0)
 }
 
 #[cfg(test)]
@@ -1321,7 +1316,7 @@ mod tests {
             &[to(FIELD.0, FIELD.1), button(true), button(false)],
             &mut v,
         );
-        assert!(ui.edit.as_ref().is_some_and(|e| e.all && e.text == "1.000"));
+        assert!(ui.edit.as_ref().is_some_and(|e| e.ed.selected() == "1.000"));
         // Typing replaces it all; the value waits for Enter.
         run(
             &mut stage,
@@ -1357,7 +1352,7 @@ mod tests {
             &[to(290.0, 10.0), button(true), button(false)],
             &mut s,
         );
-        assert_eq!(ui.edit.as_ref().map(|e| e.caret), Some(3));
+        assert_eq!(ui.edit.as_ref().map(|e| e.ed.caret), Some(3));
         let held = [
             InputEvent::Key {
                 key: Key::Backspace,
@@ -1370,7 +1365,7 @@ mod tests {
         ];
         run(&mut stage, &mut ui, &held, &mut s);
         run(&mut stage, &mut ui, &[InputEvent::Text("z".into())], &mut s);
-        assert_eq!(ui.edit.as_ref().map(|e| e.text.as_str()), Some("az"));
+        assert_eq!(ui.edit.as_ref().map(|e| e.ed.text.as_str()), Some("az"));
         // A click elsewhere confirms it.
         let changed = run(
             &mut stage,
@@ -1380,6 +1375,75 @@ mod tests {
         );
         assert!(changed);
         assert_eq!(s, "az");
+    }
+
+    #[test]
+    fn text_is_chosen_copied_and_pasted() {
+        let (mut stage, mut ui) = setup();
+        let mut s = String::from("hello world");
+        let run = |stage: &mut Stage<u8>, ui: &mut Ui, ev: &[InputEvent], s: &mut String| {
+            frame(stage, ui, ev, |f| {
+                f.text("Name", s);
+            });
+        };
+        let held = |k: Key, down: bool| InputEvent::Key { key: k, down };
+        run(
+            &mut stage,
+            &mut ui,
+            &[to(290.0, 10.0), button(true), button(false)],
+            &mut s,
+        );
+        // Shift and Left twice choose the last two letters.
+        let pick = [
+            held(Key::LeftShift, true),
+            held(Key::Left, true),
+            held(Key::Left, false),
+            held(Key::Left, true),
+            held(Key::Left, false),
+            held(Key::LeftShift, false),
+        ];
+        run(&mut stage, &mut ui, &pick, &mut s);
+        assert_eq!(ui.edit.as_ref().map(|e| e.ed.selected()), Some("ld"));
+        let copy = [
+            held(Key::LeftCtrl, true),
+            held(Key::C, true),
+            held(Key::C, false),
+            held(Key::LeftCtrl, false),
+        ];
+        run(&mut stage, &mut ui, &copy, &mut s);
+        // The paste the clipboard sends back replaces the choice.
+        run(
+            &mut stage,
+            &mut ui,
+            &[InputEvent::Paste("LD!".into())],
+            &mut s,
+        );
+        run(&mut stage, &mut ui, &key(Key::Enter), &mut s);
+        assert_eq!(s, "hello worLD!");
+    }
+
+    #[test]
+    fn a_drag_follows_motion_while_the_pointer_is_held_still() {
+        let (mut stage, mut ui) = setup();
+        let mut v = 0.0;
+        let n = Num::default();
+        let run = |stage: &mut Stage<u8>, ui: &mut Ui, ev: &[InputEvent], v: &mut f32| {
+            frame(stage, ui, ev, |f| {
+                f.number("Speed", v, n);
+            });
+        };
+        run(
+            &mut stage,
+            &mut ui,
+            &[to(FIELD.0, FIELD.1), button(true)],
+            &mut v,
+        );
+        // The pointer stays put; only motion arrives, far past the window.
+        for _ in 0..10 {
+            let far = InputEvent::MouseMotion { dx: 100.0, dy: 0.0 };
+            run(&mut stage, &mut ui, &[far], &mut v);
+        }
+        assert!((v - 10.0).abs() < 1e-3, "{v}");
     }
 
     #[test]

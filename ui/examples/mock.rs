@@ -140,7 +140,7 @@ fn properties(p: &mut Painter<Action>, body: Rect, icons: &Icons) {
         let field = widgets::property(p, r, if i == 0 { "Scale" } else { "" });
         let corners = joined_column(i, 3);
         if i == 1 {
-            widgets::text_field(p, field, corners, "1.5", Some(3), false, State::ACTIVE);
+            widgets::text_field(p, field, corners, "1.5", Some(3), None, 0.0, State::ACTIVE);
         } else {
             widgets::number(p, field, corners, ["X", "Y", "Z"][i], "1.000", State::IDLE);
         }
@@ -188,7 +188,8 @@ fn properties(p: &mut Painter<Action>, body: Rect, icons: &Icons) {
         Corners::ALL,
         "Hull plating",
         None,
-        false,
+        None,
+        0.0,
         State::IDLE,
     );
     rows.space();

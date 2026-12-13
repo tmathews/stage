@@ -118,6 +118,10 @@ pub struct Painter<'a, A> {
     /// Draws over everything else, such as an open menu's list.
     overlay: Vec<Draw>,
     on_top: bool,
+    /// Boxes drawing is cut to, innermost last, and those set aside while
+    /// drawing on top, where what's beneath doesn't cut.
+    clips: Vec<Rect>,
+    beneath: Vec<Rect>,
     pub font: FontId,
     metrics: FontMetrics,
     /// Screen pixels per app pixel.
@@ -134,6 +138,8 @@ impl<'a, A> Painter<'a, A> {
             draws: Vec::new(),
             overlay: Vec::new(),
             on_top: false,
+            clips: Vec::new(),
+            beneath: Vec::new(),
             font,
             metrics,
             px,
@@ -194,9 +200,19 @@ impl<'a, A> Painter<'a, A> {
         }
     }
 
-    /// Draw over everything else from now on, or go back beneath.
+    /// Draw over everything else from now on, uncut by what's beneath, or
+    /// go back beneath.
     pub fn set_on_top(&mut self, on: bool) {
-        self.on_top = on;
+        if on == self.on_top {
+            return;
+        }
+        if on {
+            self.beneath = std::mem::take(&mut self.clips);
+            self.on_top = true;
+        } else {
+            self.on_top = false;
+            self.clips = std::mem::take(&mut self.beneath);
+        }
     }
 
     /// Where the next draw goes, to put draws in under it later.
@@ -213,18 +229,44 @@ impl<'a, A> Painter<'a, A> {
         self.draws.extend(after);
     }
 
-    /// Cut what's drawn beneath the overlay to `r`, or stop cutting.
-    pub fn set_clip(&mut self, r: Option<Rect>) {
-        let clip = r.map(|r| {
+    /// Cut what's drawn to `r`, within any cut already made, until
+    /// [`Painter::pop_clip`].
+    pub fn push_clip(&mut self, r: Rect) {
+        let r = match self.clips.last() {
+            Some(c) => {
+                let (x, y) = (r.x.max(c.x), r.y.max(c.y));
+                let w = (r.right().min(c.right()) - x).max(0.0);
+                Rect::new(x, y, w, (r.bottom().min(c.bottom()) - y).max(0.0))
+            }
+            None => r,
+        };
+        self.clips.push(r);
+        self.emit_clip();
+    }
+
+    pub fn pop_clip(&mut self) {
+        self.clips.pop();
+        self.emit_clip();
+    }
+
+    /// The box drawing is cut to now.
+    pub fn clip(&self) -> Option<Rect> {
+        self.clips.last().copied()
+    }
+
+    fn emit_clip(&mut self) {
+        let clip = self.clips.last().map(|&r| {
             let r = self.snap_rect(r);
             [r.x, r.y, r.w.max(0.0), r.h.max(0.0)]
         });
-        self.draws.push(Draw::Clip(clip));
+        self.draw(Draw::Clip(clip));
     }
 
-    /// Hand the frame's draws to Stage, the overlay last and uncut.
+    /// Hand the frame's draws to Stage, the overlay last and uncut, and
+    /// nothing cut after.
     pub fn finish(mut self) {
         self.draws.push(Draw::Clip(None));
+        self.overlay.push(Draw::Clip(None));
         for d in self.draws.drain(..).chain(self.overlay.drain(..)) {
             self.engine.draw(d);
         }
