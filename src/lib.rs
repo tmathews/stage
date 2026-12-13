@@ -46,6 +46,7 @@
 //! | [`vfs`] | Folders and packs, read by file name |
 //! | [`save`] | Per-user folders, safe writes, settings |
 //! | [`model`] | glTF models, skeletons, animation clips and morph targets |
+//! | [`scene`] | Models placed in a 3D frame, its camera and light |
 //! | [`camera`], [`camera2d`] | 3D orbit and fly cameras; a following 2D camera |
 //! | [`geom`], [`math`] | 2D points and rects; 3D math in Vulkan's conventions |
 //! | [`log`] | Leveled, categorised logging to stderr and a file |
@@ -59,6 +60,7 @@
 //! | [`gamepad`] | Gamepads read from the kernel's event devices |
 //! | [`gpu`] | Vulkan device, swapchain, targets, uploads, pipelines, frames |
 //! | [`render2d`] | An immediate-mode quad batcher fed by a [`render2d::DrawList`] |
+//! | [`render3d`] | Skinned, morphed, lit models drawn from a frame's [`scene`] |
 //! | [`text`] | Shaped text through glyph atlases, into a draw list |
 //! | [`vg`] | Vector paths over `render2d` |
 
@@ -75,6 +77,7 @@ pub mod log;
 pub mod math;
 pub mod model;
 pub mod save;
+pub mod scene;
 pub mod vfs;
 
 #[cfg(target_os = "linux")]
@@ -85,6 +88,8 @@ pub mod gamepad;
 pub mod gpu;
 #[cfg(target_os = "linux")]
 pub mod render2d;
+#[cfg(target_os = "linux")]
+pub mod render3d;
 #[cfg(target_os = "linux")]
 pub mod text;
 #[cfg(target_os = "linux")]

@@ -28,6 +28,7 @@ use crate::gpu::Target;
 use crate::images::Images;
 use crate::input::{InputEvent, Key, MouseButton, PointerState, Script, Step};
 use crate::render2d::{DrawList, Filter, Renderer2d, Rgba, TexSets, TexSlot};
+use crate::render3d::Renderer3d;
 use crate::text::{Font, TextSystem, Weight};
 use crate::window::wayland::{self, Platform};
 use crate::{Gfx, Screen};
@@ -184,6 +185,8 @@ impl Textures {
 /// Everything on the GPU, for [`Gfx::settle`] to move to another device.
 struct GpuState<'a> {
     renderer: &'a mut Renderer2d,
+    r3d: &'a mut Option<Renderer3d>,
+    depth: &'a mut Option<Target>,
     ts: &'a mut TextSystem,
     atlas_set: &'a mut vk::DescriptorSet,
     textures: &'a mut Textures,
@@ -191,6 +194,12 @@ struct GpuState<'a> {
 
 impl crate::GpuState for GpuState<'_> {
     fn release(&mut self, gfx: &Gfx) {
+        if let Some(mut r) = self.r3d.take() {
+            r.destroy(&gfx.device);
+        }
+        if let Some(d) = self.depth.take() {
+            d.destroy(&gfx.device);
+        }
         self.textures.release(&gfx.device);
         self.ts.destroy_atlases(&gfx.device);
         // Last: its pool holds the descriptor sets.
@@ -808,6 +817,9 @@ pub struct Window {
     backend: Backend,
     gfx: Gfx,
     renderer: Renderer2d,
+    /// Made on the first frame with 3D draws, with its depth target.
+    r3d: Option<Renderer3d>,
+    depth: Option<Target>,
     ts: TextSystem,
     atlas_set: vk::DescriptorSet,
     textures: Textures,
@@ -975,6 +987,8 @@ impl Window {
             backend,
             gfx,
             renderer,
+            r3d: None,
+            depth: None,
             ts,
             atlas_set,
             textures: Textures::default(),
@@ -1080,6 +1094,8 @@ impl Window {
 
         let mut state = GpuState {
             renderer: &mut self.renderer,
+            r3d: &mut self.r3d,
+            depth: &mut self.depth,
             ts: &mut self.ts,
             atlas_set: &mut self.atlas_set,
             textures: &mut self.textures,
@@ -1259,6 +1275,38 @@ impl Window {
             post_lists.push(list);
         }
 
+        // 3D: models uploaded and the depth target sized before the frame.
+        let scene3d = stage.scene.filter(|_| !stage.draws3d.is_empty());
+        if scene3d.is_some() {
+            if self.r3d.is_none() {
+                self.r3d = Some(Renderer3d::new(&self.gfx)?);
+            }
+            if let Some(r) = &mut self.r3d {
+                r.sync_models(&self.gfx, &stage.models);
+            }
+            if self.depth.as_ref().is_none_or(|d| d.extent != extent) {
+                if let Some(d) = self.depth.take() {
+                    unsafe { self.gfx.device.device_wait_idle() }.map_err(|e| e.to_string())?;
+                    d.destroy(&self.gfx.device);
+                }
+                self.depth = Some(self.gfx.create_depth_target(extent)?);
+            }
+        }
+        let mem_props = self.gfx.mem_props;
+        let app_rect = vk::Rect2D {
+            offset: vk::Offset2D {
+                x: (self.view.x * scale) as i32,
+                y: (self.view.y * scale) as i32,
+            },
+            extent: vk::Extent2D {
+                width: ((self.game_size.0 * self.view.scale * scale) as u32).max(1),
+                height: ((self.game_size.1 * self.view.scale * scale) as u32).max(1),
+            },
+        };
+        let aspect = self.game_size.0 / self.game_size.1;
+        let r3d = &mut self.r3d;
+        let depth = &self.depth;
+
         let uploads = std::mem::take(&mut self.ts.pending);
         let mut sets = textures.sets.clone();
         sets.extend(textures.layers.iter().map(|l| l.set));
@@ -1289,10 +1337,39 @@ impl Window {
             let offsets = f.upload(|device, cmd| {
                 renderer.record_pre(device, cmd, frame_idx, &lists, &uploads)
             })?;
+            let root_att = || match post.first() {
+                Some(scene) => crate::gpu::frame::Attachment::from(&scene.target),
+                None => last_att(),
+            };
+            // 3D first, into the root behind the 2D, which then keeps it.
+            let mut drew3d = false;
+            if let (Some(scene), Some(r), Some(depth)) =
+                (scene3d.as_ref(), r3d.as_mut(), depth.as_ref())
+            {
+                r.prepare(
+                    f.device(),
+                    &mem_props,
+                    frame_idx,
+                    &stage.models,
+                    scene,
+                    &stage.draws3d,
+                    aspect,
+                )?;
+                if !r.is_empty() {
+                    let r = &*r;
+                    f.pass(root_att())
+                        .clear(clear)
+                        .depth_clear(depth, 0.0)
+                        .record(|p| {
+                            r.record(p.device, p.cmd, p.frame_idx, app_rect);
+                            Ok(())
+                        })?;
+                    drew3d = true;
+                }
+            }
             for (i, seg) in segs.iter().enumerate() {
                 let dst = match seg.dst {
-                    Dst::Root if post.is_empty() => last_att(),
-                    Dst::Root => (&post[0].target).into(),
+                    Dst::Root => root_att(),
                     Dst::Layer(l) => (&layers[l].target).into(),
                 };
                 let reads: Vec<&Target> = seg.reads.iter().map(|&l| &layers[l].target).collect();
@@ -1302,7 +1379,8 @@ impl Window {
                     [0.0; 4]
                 };
                 let pass = f.pass(dst).reads(&reads);
-                let pass = if seg.clear {
+                // The first root pass keeps what 3D drew there.
+                let pass = if seg.clear && !(i == 0 && drew3d) {
                     pass.clear(color)
                 } else {
                     pass.keep()
@@ -1447,6 +1525,12 @@ impl Drop for Window {
         }
         if let Backend::Headless { target } = &self.backend {
             target.destroy(&self.gfx.device);
+        }
+        if let Some(mut r) = self.r3d.take() {
+            r.destroy(&self.gfx.device);
+        }
+        if let Some(d) = self.depth.take() {
+            d.destroy(&self.gfx.device);
         }
         self.textures.release(&self.gfx.device);
         unsafe {

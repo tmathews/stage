@@ -11,6 +11,8 @@ use crate::audio::{Audio, Bus, Play, SoundHandle};
 use crate::clock::{self, GameClock};
 use crate::images::{Image, Images};
 use crate::input::{DeviceState, InputMap, Key, MouseButton, PadChoice, Player, State};
+use crate::model::Model;
+use crate::scene::{Instance, ModelId, Scene3d};
 use crate::vfs::Vfs;
 
 /// What makes one app different from another, to the engine. `A` is the
@@ -117,6 +119,19 @@ pub trait Engine<A> {
     fn material(&mut self, name: &str) -> Result<Material, String>;
     /// Full-screen effects run over each frame in order, until replaced.
     fn set_post(&mut self, effects: Vec<Shade>);
+
+    /// Load a glTF model (`.glb`, or `.gltf` with its files beside it) from
+    /// the app's files, once per name.
+    fn model(&mut self, name: &str) -> Result<ModelId, String>;
+    /// Add a model the app built, such as a [`crate::scene::solid`] shape.
+    fn add_model(&mut self, model: Model) -> ModelId;
+    /// A model's data: its skeletons and clips, for an
+    /// [`Animator`](crate::model::Animator).
+    fn model_data(&self, id: ModelId) -> Option<Arc<Model>>;
+    /// The camera and light for this frame's 3D draws.
+    fn scene(&mut self, scene: Scene3d);
+    /// Add a model to this frame's 3D drawing.
+    fn draw3d(&mut self, instance: Instance);
     /// A random int with min <= n < max.
     fn random(&mut self, min: i64, max: i64) -> i64;
     /// Game seconds: stops while the window is hidden or the game paused.
@@ -151,6 +166,12 @@ pub struct Stage<A> {
     pub(crate) shaders: Vec<Vec<u8>>,
     /// Effects over the whole frame.
     pub(crate) post: Vec<Shade>,
+    /// Models by the order they were added, and loaded ones by name.
+    pub(crate) models: Vec<Arc<Model>>,
+    model_names: HashMap<String, ModelId>,
+    pub(crate) scene: Option<Scene3d>,
+    /// This frame's 3D draws; cleared with the 2D ones.
+    pub draws3d: Vec<Instance>,
     /// Rumble asked for this frame: pad slot, strong, weak, seconds.
     pub(crate) rumbles: Vec<(usize, f32, f32, f32)>,
     pub(crate) status: Option<Status>,
@@ -181,6 +202,10 @@ impl<A: Copy + Eq + Hash> Stage<A> {
             materials: HashMap::new(),
             shaders: Vec::new(),
             post: Vec::new(),
+            models: Vec::new(),
+            model_names: HashMap::new(),
+            scene: None,
+            draws3d: Vec::new(),
             rumbles: Vec::new(),
             status: None,
             quit: false,
@@ -204,6 +229,7 @@ impl<A: Copy + Eq + Hash> Stage<A> {
     /// Start a frame's drawing over.
     pub fn clear_draws(&mut self) {
         self.draws.clear();
+        self.draws3d.clear();
     }
 
     /// Forget this tick's presses and releases: each reaches one tick. The
@@ -338,6 +364,33 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
 
     fn set_post(&mut self, effects: Vec<Shade>) {
         self.post = effects;
+    }
+
+    fn model(&mut self, name: &str) -> Result<ModelId, String> {
+        if let Some(&id) = self.model_names.get(name) {
+            return Ok(id);
+        }
+        let model = crate::scene::load(&self.vfs, name)?;
+        let id = self.add_model(model);
+        self.model_names.insert(name.to_string(), id);
+        Ok(id)
+    }
+
+    fn add_model(&mut self, model: Model) -> ModelId {
+        self.models.push(Arc::new(model));
+        ModelId(self.models.len() - 1)
+    }
+
+    fn model_data(&self, id: ModelId) -> Option<Arc<Model>> {
+        self.models.get(id.0).cloned()
+    }
+
+    fn scene(&mut self, scene: Scene3d) {
+        self.scene = Some(scene);
+    }
+
+    fn draw3d(&mut self, instance: Instance) {
+        self.draws3d.push(instance);
     }
 
     /// xorshift64: plenty for an app.
