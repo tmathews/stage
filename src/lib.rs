@@ -104,7 +104,7 @@ pub mod vg;
 pub mod window;
 
 pub use app::{
-    Align, BlendMode, Config, Draw, Engine, Filter, Fit, Group, Label, Material, Mesh2d,
+    Align, BlendMode, Config, Draw, Engine, Filter, Fit, Group, Icon, Label, Material, Mesh2d,
     MeshVertex, Pointer, Ruby, Shade, Sprite, Stage, Status, View2d, MATERIAL_PARAMS, MAX_UI_SCALE,
     MIN_UI_SCALE,
 };

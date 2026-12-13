@@ -25,7 +25,7 @@ use crate::input::{InputEvent, Key, MouseButton, PadEvent, PointerState, Script,
 use crate::render2d::{DrawList, Filter, Renderer2d, Rgba, TexSets, TexSlot};
 use crate::render3d::Renderer3d;
 use crate::shape::{Spacing, TextLayout, TextLine};
-use crate::text::{TextSystem, Weight};
+use crate::text::{IconId, TextSystem, Weight};
 use crate::window::wayland::{self, Platform};
 use crate::{Gfx, Screen};
 
@@ -77,6 +77,12 @@ fn refit<A: Copy + Eq + Hash>(
     stage.size = *game_size;
     stage.pixel_scale = view.scale * display;
     view
+}
+
+/// The text system's id for an app's icon: the upper half of the ids, so
+/// it never meets one an app chose for the text system itself.
+fn app_icon(icon: crate::Icon) -> IconId {
+    IconId::new(0x8000_0000 | icon.0)
 }
 
 /// Whether the window's compositor gives it gamepads itself.
@@ -335,6 +341,7 @@ struct GpuState<'a> {
     depth: &'a mut Option<Target>,
     ts: &'a mut TextSystem,
     atlas_set: &'a mut vk::DescriptorSet,
+    icon_set: &'a mut vk::DescriptorSet,
     textures: &'a mut Textures,
 }
 
@@ -358,6 +365,9 @@ impl crate::GpuState for GpuState<'_> {
         *self.atlas_set = self
             .renderer
             .register_texture(&gfx.device, &self.ts.texture)?;
+        *self.icon_set = self
+            .renderer
+            .register_texture(&gfx.device, &self.ts.icon_texture)?;
         // The window has the images load again from their files.
         Ok(())
     }
@@ -709,6 +719,19 @@ impl<'a, A> Composer<'a, A> {
                 let r = self.len(*radius);
                 self.cur().rect_gradient(rect, a, b, dir, r);
             }
+            Draw::Icon {
+                icon,
+                x,
+                y,
+                w,
+                h,
+                color,
+                alpha,
+            } => {
+                let at = self.at(*x, *y);
+                let rect = Rect::from_xywh(at.x, at.y, self.len(*w), self.len(*h));
+                ts.draw_icon(self.cur(), rect, app_icon(*icon), tint(*color, *alpha));
+            }
             Draw::Clip(clip) => {
                 self.clip = clip.map(|[x, y, w, h]| {
                     let at = self.at(x, y);
@@ -953,7 +976,11 @@ pub struct Window {
     depth: Option<Target>,
     ts: TextSystem,
     atlas_set: vk::DescriptorSet,
+    /// The atlas of icons and colour glyphs, such as emoji.
+    icon_set: vk::DescriptorSet,
     textures: Textures,
+    /// App icons given to the text system so far.
+    icons: usize,
     face: Weight,
     app_id: &'static str,
     fit: Fit,
@@ -1150,6 +1177,7 @@ impl Window {
         let shaper = stage.shaper.clone();
         let ts = TextSystem::with_shaper(&gfx.device, &gfx.mem_props, scale, shaper)?;
         let atlas_set = renderer.register_texture(&gfx.device, &ts.texture)?;
+        let icon_set = renderer.register_texture(&gfx.device, &ts.icon_texture)?;
         let face = stage.face;
         let game_size = match config.fit {
             Fit::Letterbox => (config.width, config.height),
@@ -1163,7 +1191,9 @@ impl Window {
             depth: None,
             ts,
             atlas_set,
+            icon_set,
             textures: Textures::default(),
+            icons: 0,
             face,
             app_id: config.app_id,
             fit: config.fit,
@@ -1328,6 +1358,7 @@ impl Window {
             depth: &mut self.depth,
             ts: &mut self.ts,
             atlas_set: &mut self.atlas_set,
+            icon_set: &mut self.icon_set,
             textures: &mut self.textures,
         };
         match self.gfx.settle(self.app_id, platform, &mut state) {
@@ -1438,6 +1469,10 @@ impl Window {
         textures
             .upload_now(&stage.images, self.filter, &self.gfx, &self.renderer)
             .map_err(|e| format!("image upload failed: {e}"))?;
+        for (i, &(svg, mono)) in stage.icons.iter().enumerate().skip(self.icons) {
+            self.ts.register_icon(app_icon(crate::Icon(i as u32)), svg, mono);
+        }
+        self.icons = stage.icons.len();
         for spv in &stage.shaders[textures.materials..] {
             self.renderer.register_material(spv.clone());
         }
@@ -1552,7 +1587,7 @@ impl Window {
             previews: &sets,
             scene: None,
             blur: None,
-            icons: None,
+            icons: Some(self.icon_set),
         };
         let renderer = &mut self.renderer;
         let clear = self.clear;

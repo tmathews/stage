@@ -140,6 +140,10 @@ pub trait Engine<A> {
     fn draw(&mut self, draw: Draw);
     /// Load a font file for labels, once per name.
     fn font(&mut self, name: &str) -> Result<FontId, String>;
+    /// An SVG icon the app embeds, once per name, for [`Draw::Icon`]. It's
+    /// rasterised at each size it's drawn, so it stays sharp at any scale. A
+    /// `mono` icon is drawn in the draw's colour; otherwise in its own.
+    fn icon(&mut self, name: &str, svg: &'static [u8], mono: bool) -> Icon;
     /// Lay out a label as [`Draw::Label`] would draw it, without drawing:
     /// its size after fitting, its lines, and where each character falls.
     fn measure(&mut self, label: &Label) -> TextLayout;
@@ -258,6 +262,9 @@ pub struct Stage<A> {
     pub(crate) fullscreen_request: Option<bool>,
     pub(crate) fullscreen: bool,
     pub(crate) cursor_shown: bool,
+    /// Icons by the order they were added, and by name.
+    pub(crate) icons: Vec<(&'static [u8], bool)>,
+    icon_names: HashMap<String, Icon>,
     /// The app's space, as the window last fit it.
     pub(crate) size: (f32, f32),
     /// The UI scale the app asked for, and the one the desktop reports.
@@ -323,6 +330,8 @@ impl<A: Copy + Eq + Hash> Stage<A> {
             fullscreen_request: None,
             fullscreen: false,
             cursor_shown: true,
+            icons: Vec::new(),
+            icon_names: HashMap::new(),
             size: match config.fit {
                 Fit::Letterbox => (config.width, config.height),
                 Fit::Window => (config.window.0 as f32, config.window.1 as f32),
@@ -486,6 +495,16 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
         let id = FontId(face.index());
         self.fonts.insert(name.to_string(), id);
         Ok(id)
+    }
+
+    fn icon(&mut self, name: &str, svg: &'static [u8], mono: bool) -> Icon {
+        if let Some(&icon) = self.icon_names.get(name) {
+            return icon;
+        }
+        let icon = Icon(self.icons.len() as u32);
+        self.icons.push((svg, mono));
+        self.icon_names.insert(name.to_string(), icon);
+        icon
     }
 
     fn measure(&mut self, label: &Label) -> TextLayout {
@@ -734,6 +753,10 @@ pub struct Pointer {
     pub down: bool,
     pub released: bool,
 }
+
+/// An icon the app added with [`Engine::icon`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Icon(pub(crate) u32);
 
 /// Floats of parameters a material gets per draw: seven vec4s.
 pub const MATERIAL_PARAMS: usize = 28;
@@ -1077,6 +1100,17 @@ pub enum Draw {
         to_alpha: f32,
         angle: f32,
         radius: f32,
+    },
+    /// An icon from [`Engine::icon`], as large as fits the box and centred
+    /// in it on whole screen pixels. `color` is 0xRRGGBB, for a mono icon.
+    Icon {
+        icon: Icon,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        color: u32,
+        alpha: f32,
     },
     /// Cut what follows to x, y, width and height, placed through the
     /// current view; `None` stops cutting. A group drawn while it is set
