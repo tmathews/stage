@@ -81,6 +81,10 @@ impl Script {
                     x: num(x)?,
                     y: num(y)?,
                 }),
+                ["scroll", dx, dy] => Step::Input(InputEvent::Scroll {
+                    dx: num(dx)?,
+                    dy: num(dy)?,
+                }),
                 ["click", b, d] => Step::Input(InputEvent::MouseButton {
                     button: MouseButton::from_name(b).ok_or_else(bad)?,
                     down: down(d)?,
@@ -163,6 +167,15 @@ impl Script {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scroll_turns_the_wheel() {
+        let mut s = Script::parse("3 scroll 0 -2.5\n").unwrap();
+        assert_eq!(
+            s.due(3)[0].1,
+            Step::Input(InputEvent::Scroll { dx: 0.0, dy: -2.5 })
+        );
+    }
 
     #[test]
     fn parses_and_plays_in_order() {
