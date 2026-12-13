@@ -1,0 +1,309 @@
+//! How each widget looks in each state, drawn into a box the caller lays
+//! out. Interaction decides the state; these only paint it, so a widget
+//! looks the same however it came to be hovered or pressed.
+
+use stage::{Align, Corners};
+
+use crate::paint::{Painter, Rect};
+use crate::theme::WidgetColors;
+use crate::Color;
+
+/// What the pointer and keyboard are doing to a widget.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct State {
+    pub hover: bool,
+    /// Pressed, or being edited.
+    pub active: bool,
+    pub disabled: bool,
+}
+
+impl State {
+    pub const IDLE: State = State {
+        hover: false,
+        active: false,
+        disabled: false,
+    };
+    pub const HOVER: State = State {
+        hover: true,
+        active: false,
+        disabled: false,
+    };
+    pub const ACTIVE: State = State {
+        hover: true,
+        active: true,
+        disabled: false,
+    };
+    pub const DISABLED: State = State {
+        hover: false,
+        active: false,
+        disabled: true,
+    };
+}
+
+/// A disabled widget's colours fade to this much.
+const DISABLED_ALPHA: f32 = 0.45;
+
+fn fade(c: Color, s: State) -> Color {
+    if s.disabled {
+        c.with_alpha(c.alpha() * DISABLED_ALPHA)
+    } else {
+        c
+    }
+}
+
+fn fill_of(c: &WidgetColors, s: State) -> Color {
+    let f = if s.disabled {
+        c.fill
+    } else if s.active {
+        c.fill_active
+    } else if s.hover {
+        c.fill_hover
+    } else {
+        c.fill
+    };
+    fade(f, s)
+}
+
+fn text_of(c: &WidgetColors, s: State) -> Color {
+    fade(if s.active { c.text_active } else { c.text }, s)
+}
+
+/// A widget's body: its fill, bevelled, inside its outline.
+fn body<A>(p: &mut Painter<A>, r: Rect, c: &WidgetColors, s: State, corners: Corners) {
+    let f = fill_of(c, s);
+    let half = c.bevel / 2;
+    let radius = p.theme.metrics.radius;
+    let outline = fade(c.outline, s);
+    p.shaded(
+        r,
+        f.shade(half),
+        f.shade(half - c.bevel),
+        Some(outline),
+        radius,
+        corners,
+    );
+}
+
+/// A button: a body with its label centred.
+pub fn button<A>(p: &mut Painter<A>, r: Rect, corners: Corners, label: &str, s: State) {
+    let c = p.theme.button;
+    body(p, r, &c, s, corners);
+    p.text(r, label, text_of(&c, s), Align::Center);
+}
+
+/// A button that stays down while `on`: one of a set of options, or a
+/// switch.
+pub fn toggle<A>(p: &mut Painter<A>, r: Rect, corners: Corners, label: &str, on: bool, s: State) {
+    let c = p.theme.toggle;
+    let s = State {
+        active: s.active || on,
+        ..s
+    };
+    body(p, r, &c, s, corners);
+    p.text(r, label, text_of(&c, s), Align::Center);
+}
+
+/// A number to drag or type: its name at the left and its value at the
+/// right, with arrows at the ends while hovered for stepping it.
+pub fn number<A>(
+    p: &mut Painter<A>,
+    r: Rect,
+    corners: Corners,
+    label: &str,
+    value: &str,
+    s: State,
+) {
+    let c = p.theme.number;
+    body(p, r, &c, s, corners);
+    let m = p.theme.metrics;
+    let arrows = s.hover && !s.active && !s.disabled;
+    let inset = if arrows { m.row * 0.75 } else { m.pad };
+    let inner = Rect::new(r.x + inset, r.y, (r.w - 2.0 * inset).max(0.0), r.h);
+    let text = text_of(&c, s);
+    if arrows {
+        let (cy, size) = (r.y + r.h * 0.5, m.row * 0.35);
+        let item = fade(c.item, s);
+        p.chevron_left(r.x + m.row * 0.4, cy, size, item);
+        p.chevron(r.right() - m.row * 0.4, cy, size, true, item);
+    }
+    if label.is_empty() {
+        p.text(inner, value, text, Align::Center);
+    } else {
+        p.text(inner, label, text, Align::Left);
+        p.text(inner, value, text, Align::Right);
+    }
+}
+
+/// A number within limits: [`number`] with a bar filled `fraction` of
+/// the way across, its name and value centred together.
+pub fn slider<A>(
+    p: &mut Painter<A>,
+    r: Rect,
+    corners: Corners,
+    label: &str,
+    value: &str,
+    fraction: f32,
+    s: State,
+) {
+    let c = p.theme.slider;
+    body(p, r, &c, s, corners);
+    let fraction = fraction.clamp(0.0, 1.0);
+    if fraction > 0.0 && !s.active {
+        // Inside the outline, round only where the body is.
+        let inner = p.snap_rect(r).shrink(p.hairline());
+        let bar = Rect::new(inner.x, inner.y, inner.w * fraction, inner.h);
+        let full = fraction >= 1.0;
+        let round = Corners(
+            corners.0
+                & if full {
+                    Corners::ALL.0
+                } else {
+                    Corners::LEFT.0
+                },
+        );
+        let radius = (p.theme.metrics.radius - p.hairline()).max(0.0);
+        let item = fade(c.item, s);
+        let item = if s.hover { item.shade(10) } else { item };
+        p.fill(bar, item, radius, round);
+    }
+    let text = text_of(&c, s);
+    let shown = if label.is_empty() {
+        value.to_string()
+    } else {
+        format!("{label}: {value}")
+    };
+    p.text(r, &shown, text, Align::Center);
+}
+
+/// Text to type into. While editing, `caret` is the byte index the caret
+/// sits before.
+pub fn text_field<A>(
+    p: &mut Painter<A>,
+    r: Rect,
+    corners: Corners,
+    text: &str,
+    caret: Option<usize>,
+    s: State,
+) {
+    let c = p.theme.text_field;
+    body(p, r, &c, s, corners);
+    let pad = p.theme.metrics.pad;
+    let inner = Rect::new(r.x + pad, r.y, (r.w - 2.0 * pad).max(0.0), r.h);
+    p.text(inner, text, text_of(&c, s), Align::Left);
+    if let Some(i) = caret.filter(|_| s.active) {
+        let before = &text[..i.min(text.len())];
+        let before_w = p.text_width(before);
+        let x = p.snap(inner.x + before_w);
+        let m = p.font_metrics();
+        let h = m.ascent + m.descent;
+        let top = r.y + (r.h - h) * 0.5;
+        let w = p.hairline().max(1.0);
+        p.fill(Rect::new(x, top, w, h), fade(c.item, s), 0.0, Corners::NONE);
+    }
+}
+
+/// A choice from a list: the chosen one's name, and a chevron to open it.
+pub fn menu<A>(p: &mut Painter<A>, r: Rect, corners: Corners, text: &str, s: State) {
+    let c = p.theme.menu;
+    body(p, r, &c, s, corners);
+    let m = p.theme.metrics;
+    let (chev, rest) = r.cut_right(m.row);
+    let inner = Rect::new(rest.x + m.pad, rest.y, (rest.w - m.pad).max(0.0), rest.h);
+    p.text(inner, text, text_of(&c, s), Align::Left);
+    let item = fade(c.item, s);
+    p.chevron(
+        chev.x + chev.w * 0.45,
+        chev.y + chev.h * 0.5,
+        m.row * 0.35,
+        false,
+        item,
+    );
+}
+
+/// A box to tick, with its label beside it.
+pub fn checkbox<A>(p: &mut Painter<A>, r: Rect, label: &str, on: bool, s: State) {
+    let c = p.theme.checkbox;
+    let m = p.theme.metrics;
+    let side = (m.row - 6.0).max(8.0);
+    let b = Rect::new(r.x, r.y + (r.h - side) * 0.5, side, side);
+    let s_box = State { active: on, ..s };
+    body(p, b, &c, s_box, Corners::ALL);
+    if on {
+        let mid = (b.x + side * 0.5, b.y + side * 0.5);
+        p.check(mid.0, mid.1, side * 0.62, fade(c.item, s));
+    }
+    let text_r = Rect::new(b.right() + m.pad, r.y, (r.w - side - m.pad).max(0.0), r.h);
+    let text = if s.hover { c.text.shade(16) } else { c.text };
+    p.text(text_r, label, fade(text, s), Align::Left);
+}
+
+/// A property's row: its name right-aligned in the label's share, leaving
+/// the rest for its widget. Returns the widget's box.
+pub fn property<A>(p: &mut Painter<A>, r: Rect, label: &str) -> Rect {
+    let m = p.theme.metrics;
+    let (l, field) = r.cut_left((r.w * m.label_share).round());
+    if !label.is_empty() {
+        let l = Rect::new(l.x, l.y, (l.w - m.pad).max(0.0), l.h);
+        let dim = p.theme.text_dim;
+        p.text(l, label, dim, Align::Right);
+    }
+    field
+}
+
+/// A panel: a titled box that folds away. Returns the box for its rows,
+/// inset by twice the theme's gap at the top and sides; empty while
+/// folded.
+pub fn panel<A>(p: &mut Painter<A>, r: Rect, title: &str, open: bool, hover: bool) -> Rect {
+    let t = *p.theme;
+    let m = t.metrics;
+    let (header, rest) = r.cut_top(m.panel_header);
+    let corners = if open { Corners::TOP } else { Corners::ALL };
+    let head = if hover {
+        t.panel_header.shade(6)
+    } else {
+        t.panel_header
+    };
+    if open {
+        p.fill(r, t.panel, m.panel_radius, Corners::ALL);
+    }
+    p.fill(header, head, m.panel_radius, corners);
+    let cy = header.y + header.h * 0.5;
+    let cx = header.x + m.pad + 4.0;
+    p.chevron(cx, cy, m.row * 0.35, !open, t.text_dim);
+    let title_r = Rect::new(cx + m.pad + 2.0, header.y, header.w, header.h);
+    p.text(title_r, title, t.text, Align::Left);
+    if open {
+        let pad = m.gap * 2.0;
+        Rect::new(rest.x + pad, rest.y + pad, rest.w - pad * 2.0, rest.h - pad)
+    } else {
+        Rect::new(rest.x, rest.y, rest.w, 0.0)
+    }
+}
+
+/// An area: a rounded region with a header bar along its top. Returns the
+/// header's box and the region's.
+pub fn area<A>(p: &mut Painter<A>, r: Rect) -> (Rect, Rect) {
+    let t = *p.theme;
+    let m = t.metrics;
+    p.fill(r, t.region, m.panel_radius, Corners::ALL);
+    let (header, body) = r.cut_top(m.area_header);
+    p.fill(header, t.area_header, m.panel_radius, Corners::TOP);
+    (header, body)
+}
+
+/// A tab along an area's side: `label` in a square, the chosen one joined
+/// to the area beside it by sharing its colour.
+pub fn tab<A>(p: &mut Painter<A>, r: Rect, label: &str, chosen: bool, s: State) {
+    let c = p.theme.tab;
+    let s = State {
+        active: chosen,
+        ..s
+    };
+    let fill = fill_of(&c, s);
+    p.fill(r, fill, p.theme.metrics.radius, Corners::LEFT);
+    if chosen {
+        let bar = Rect::new(r.x, r.y + 3.0, 2.0, r.h - 6.0);
+        p.fill(bar, c.item, 1.0, Corners::ALL);
+    }
+    p.text(r, label, text_of(&c, s), Align::Center);
+}

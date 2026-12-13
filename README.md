@@ -54,6 +54,12 @@ arrives as events, files come by name, and drawing is a list of 2D draws and
 consoles, renders those lists with its own API rather than emulating
 Vulkan.
 
+## Crates
+
+| Crate | Provides |
+| --- | --- |
+| [Stage UI](ui/README.md) | An editor UI toolkit, for the tools a game builds beside itself |
+
 ## Documentation
 
 | Document | Covers |
