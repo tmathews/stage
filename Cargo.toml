@@ -11,12 +11,14 @@ ash = "0.38"
 bytemuck = { version = "1", features = ["derive"] }
 fontdb = { version = "0.24", default-features = false, features = ["std", "fs", "memmap", "fontconfig"] }
 glam = "0.33"
+gltf = { version = "1.4.1", default-features = false, features = ["utils", "names", "extras"] }
 harfrust = "0.15"
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 libc = "0.2"
 lyon_tessellation = "1.0.20"
 resvg = { version = "0.47.0", default-features = false }
 rodio = { version = "0.22.2", default-features = false, features = ["playback", "wav", "vorbis"] }
+serde_json = "1"
 swash = "0.2.10"
 unicode-bidi = "0.3"
 wayland-backend = { version = "0.3", features = ["client_system"] }

@@ -48,11 +48,13 @@ mod audio;
 mod display;
 mod images;
 
+pub mod camera;
 pub mod geom;
 pub mod gpu;
 pub mod input;
 pub mod log;
 pub mod math;
+pub mod model;
 pub mod render2d;
 pub mod text;
 pub mod vg;
