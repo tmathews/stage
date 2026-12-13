@@ -59,7 +59,7 @@ pub mod vg;
 pub mod window;
 
 pub use app::{Clock, Config, Draw, Engine, FixedStep, Keys, Pointer, Stage, Status};
-pub use audio::Audio;
+pub use audio::{Audio, Bus, Mixer, Play, SoundHandle};
 pub use display::Window;
 pub use gpu::{
     Blend, Depth, Effect, Features, Frame, Gfx, GpuState, Pass, PipelineBuilder, Screen, Settled,

@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 ash = "0.38"
 bytemuck = { version = "1", features = ["derive"] }
+cpal = "0.17.3"
 fontdb = { version = "0.24", default-features = false, features = ["std", "fs", "memmap", "fontconfig"] }
 glam = "0.33"
 harfrust = "0.15"
@@ -16,8 +17,9 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 libc = "0.2"
 lyon_tessellation = "1.0.20"
 resvg = { version = "0.47.0", default-features = false }
-rodio = { version = "0.22.2", default-features = false, features = ["playback", "wav", "vorbis"] }
+rtrb = "0.3.6"
 swash = "0.2.10"
+symphonia = { version = "0.6.1", default-features = false, features = ["wav", "pcm", "ogg", "vorbis", "flac", "mp3"] }
 unicode-bidi = "0.3"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
