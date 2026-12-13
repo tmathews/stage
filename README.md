@@ -43,8 +43,8 @@ its own clips or those in `STAGE_CLIPS`.
 
 Stage splits into a portable core and a platform backend. The core holds no
 platform types, so a port to another platform writes a backend and app code
-doesn't change. The core builds for any Rust target; the only backend today
-is Linux.
+doesn't change. The core builds without any of the Linux backend's
+dependencies, and the only backend today is Linux.
 
 The line between them sits at what an app describes, not at the GPU: input
 arrives as events, files come by name, and drawing is a list of 2D draws and
