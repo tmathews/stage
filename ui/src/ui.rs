@@ -187,6 +187,8 @@ struct Menu {
     /// A picker's colour as hue, saturation and value, kept so a hue
     /// survives the colour going grey or black.
     hsv: [f32; 3],
+    /// Whether a picker has an opacity bar.
+    alpha: bool,
 }
 
 /// The interface's state between frames.
@@ -828,6 +830,7 @@ impl<'a, A> Frame<'a, A> {
                 list,
                 field: r,
                 hsv: [0.0; 3],
+                alpha: false,
             });
         }
         let mut changed = false;
@@ -1087,6 +1090,15 @@ impl<'a, A> Frame<'a, A> {
     /// A colour, picked from a square of shades and a bar of hues that
     /// opens on a click, or typed as hex: true while it changes.
     pub fn color(&mut self, label: &str, c: &mut crate::Color) -> bool {
+        self.pick_color(label, c, false)
+    }
+
+    /// A colour as [`Frame::color`] picks it, with a bar for its opacity.
+    pub fn color_alpha(&mut self, label: &str, c: &mut crate::Color) -> bool {
+        self.pick_color(label, c, true)
+    }
+
+    fn pick_color(&mut self, label: &str, c: &mut crate::Color, alpha: bool) -> bool {
         let id = self.id_of(label);
         let (r, corners, _) = self.place(label);
         let m = self.p.theme.metrics;
@@ -1096,12 +1108,13 @@ impl<'a, A> Frame<'a, A> {
             self.ui.menu = None;
         } else if resp.clicked {
             let w = r.w.max(m.row * 9.0);
-            let h = w - m.row * 0.8 + m.row + m.gap * 2.0;
+            let h = widgets::picker_height(&self.p, w, alpha);
             self.ui.menu = Some(Menu {
                 id,
                 list: self.popup_box(r, w, h),
                 field: r,
                 hsv: c.to_hsv(),
+                alpha,
             });
         }
         widgets::swatch(&mut self.p, r, corners, *c, Self::state(resp));
@@ -1117,7 +1130,7 @@ impl<'a, A> Frame<'a, A> {
         let mut changed = false;
         self.in_popup = true;
         self.p.set_on_top(true);
-        let l = widgets::picker_layout(&self.p, list);
+        let l = widgets::picker_layout(&self.p, list, alpha);
         let sq = self.interact(id.child("square"), l.square);
         if sq.held {
             hsv[1] = ((x - l.square.x) / l.square.w).clamp(0.0, 1.0);
@@ -1129,10 +1142,18 @@ impl<'a, A> Frame<'a, A> {
             hsv[0] = ((y - l.hue.y) / l.hue.h).clamp(0.0, 0.9999) * 360.0;
             changed = true;
         }
-        if changed {
-            *c = crate::Color::from_hsv(hsv, c.alpha());
+        let mut a = c.alpha();
+        if let Some(bar) = l.alpha {
+            let held = self.interact(id.child("alpha"), bar);
+            if held.held {
+                a = ((x - bar.x) / bar.w).clamp(0.0, 1.0);
+                changed = true;
+            }
         }
-        widgets::picker(&mut self.p, list, hsv);
+        if changed {
+            *c = crate::Color::from_hsv(hsv, a);
+        }
+        widgets::picker(&mut self.p, list, hsv, alpha.then_some(a));
         let mut hex = c.to_hex();
         let typing = self.ui.edit.is_some();
         if self.text_in(id.child("hex"), l.hex, Corners::ALL, &mut hex, true) {
@@ -1517,7 +1538,7 @@ mod tests {
         let list = ui.menu.as_ref().map(|m| m.list).expect("open");
         // The square's top right: the pure hue, as bright as it goes.
         let probe = Painter::new(&mut stage, ui.theme, ui.font);
-        let l = widgets::picker_layout(&probe, list);
+        let l = widgets::picker_layout(&probe, list, false);
         probe.finish();
         let corner = to(l.square.right() - 0.5, l.square.y + 0.5);
         run(&mut stage, &mut ui, &[corner, button(true)], &mut c);
@@ -1552,6 +1573,34 @@ mod tests {
             &mut c,
         );
         assert!(ui.menu.is_none());
+    }
+
+    #[test]
+    fn an_opacity_bar_sets_alpha() {
+        let (mut stage, mut ui) = setup();
+        let mut c = crate::Color::rgb(0x336699);
+        let run = |stage: &mut Stage<u8>, ui: &mut Ui, ev: &[InputEvent], c: &mut crate::Color| {
+            frame(stage, ui, ev, |f| {
+                f.color_alpha("Tint", c);
+            });
+        };
+        run(
+            &mut stage,
+            &mut ui,
+            &[to(FIELD.0, FIELD.1), button(true), button(false)],
+            &mut c,
+        );
+        let list = ui.menu.as_ref().map(|m| m.list).expect("open");
+        let probe = Painter::new(&mut stage, ui.theme, ui.font);
+        let bar = widgets::picker_layout(&probe, list, true)
+            .alpha
+            .expect("a bar");
+        probe.finish();
+        let at = to(bar.x + bar.w * 0.25, bar.y + bar.h * 0.5);
+        run(&mut stage, &mut ui, &[at, button(true)], &mut c);
+        run(&mut stage, &mut ui, &[button(false)], &mut c);
+        assert!((c.alpha() - 0.25).abs() < 0.01, "{}", c.alpha());
+        assert_eq!(c.hex(), 0x336699, "the colour stays");
     }
 
     #[test]

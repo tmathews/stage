@@ -508,25 +508,62 @@ pub fn swatch<A>(p: &mut Painter<A>, r: Rect, corners: Corners, color: Color, s:
 pub struct PickerLayout {
     pub square: Rect,
     pub hue: Rect,
+    /// The opacity bar, for a colour that has one.
+    pub alpha: Option<Rect>,
     pub hex: Rect,
 }
 
-pub fn picker_layout<A>(p: &Painter<A>, r: Rect) -> PickerLayout {
+/// How tall a picker `w` wide is, with an opacity bar or without.
+pub fn picker_height<A>(p: &Painter<A>, w: f32, alpha: bool) -> f32 {
     let m = p.theme.metrics;
     let pad = m.gap * 2.0;
-    let inner = r.shrink(pad);
-    let (hex, top) = (
-        Rect::new(inner.x, inner.bottom() - m.row, inner.w, m.row),
-        Rect::new(inner.x, inner.y, inner.w, inner.h - m.row - pad),
-    );
     let bar = m.row * 0.8;
-    let (hue, square) = top.cut_right(bar);
-    let square = Rect::new(square.x, square.y, square.w - pad, square.h);
-    PickerLayout { square, hue, hex }
+    // The square is as tall as it's wide.
+    let square = w - pad * 3.0 - bar;
+    let alpha = if alpha { bar + pad } else { 0.0 };
+    pad + square + pad + alpha + m.row + pad
 }
 
-/// A colour picker's box, square and hue bar, marked at `hsv`.
-pub fn picker<A>(p: &mut Painter<A>, r: Rect, hsv: [f32; 3]) {
+pub fn picker_layout<A>(p: &Painter<A>, r: Rect, alpha: bool) -> PickerLayout {
+    let m = p.theme.metrics;
+    let pad = m.gap * 2.0;
+    let bar = m.row * 0.8;
+    let inner = r.shrink(pad);
+    let hex = Rect::new(inner.x, inner.bottom() - m.row, inner.w, m.row);
+    let alpha = alpha.then(|| Rect::new(inner.x, hex.y - pad - bar, inner.w, bar));
+    let top_h = alpha.map_or(hex.y, |a| a.y) - pad - inner.y;
+    let top = Rect::new(inner.x, inner.y, inner.w, top_h);
+    let (hue, square) = top.cut_right(bar);
+    let square = Rect::new(square.x, square.y, square.w - pad, square.h);
+    PickerLayout {
+        square,
+        hue,
+        alpha,
+        hex,
+    }
+}
+
+/// A checkerboard of `cell`-sized squares in `r`, behind what's
+/// see-through so its opacity shows.
+pub fn checker<A>(p: &mut Painter<A>, r: Rect, cell: f32) {
+    let (light, dark) = (Color::rgb(0x9A9A9A), Color::rgb(0x666666));
+    p.fill(r, light, 0.0, Corners::NONE);
+    let cell = cell.max(2.0);
+    let (cols, rows) = ((r.w / cell).ceil() as usize, (r.h / cell).ceil() as usize);
+    for i in 0..cols {
+        for j in 0..rows {
+            if (i + j) % 2 == 1 {
+                let (x, y) = (r.x + i as f32 * cell, r.y + j as f32 * cell);
+                let sq = Rect::new(x, y, cell.min(r.right() - x), cell.min(r.bottom() - y));
+                p.fill(sq, dark, 0.0, Corners::NONE);
+            }
+        }
+    }
+}
+
+/// A colour picker's box, square and hue bar, marked at `hsv`, and its
+/// opacity bar marked at `alpha` when it has one.
+pub fn picker<A>(p: &mut Painter<A>, r: Rect, hsv: [f32; 3], alpha: Option<f32>) {
     let t = p.theme;
     let m = t.metrics;
     let r = p.snap_rect(r);
@@ -541,7 +578,24 @@ pub fn picker<A>(p: &mut Painter<A>, r: Rect, hsv: [f32; 3]) {
     });
     let fill = t.menu.fill.shade(-4);
     p.shaded(r, fill, fill, Some(t.menu.outline), m.radius, Corners::ALL);
-    let l = picker_layout(p, r);
+    let l = picker_layout(p, r, alpha.is_some());
+
+    // Opacity across, from clear to the colour, over a checkerboard.
+    if let (Some(bar), Some(a)) = (l.alpha, alpha) {
+        let solid = Color::from_hsv(hsv, 1.0);
+        checker(p, bar, bar.h * 0.5);
+        p.gradient(bar, solid.with_alpha(0.0), solid, false);
+        let x = bar.x + a * bar.w;
+        let mark = Rect::new(x - 2.0, bar.y - 2.0, 4.0, bar.h + 4.0);
+        p.shaded(
+            mark,
+            Color::WHITE,
+            Color::WHITE,
+            Some(Color::BLACK),
+            1.0,
+            Corners::ALL,
+        );
+    }
 
     // Saturation across from white to the pure hue, value down to black.
     let pure = Color::from_hsv([hsv[0], 1.0, 1.0], 1.0);
