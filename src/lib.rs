@@ -89,6 +89,8 @@ pub mod gamepad;
 #[cfg(target_os = "linux")]
 pub mod gpu;
 #[cfg(target_os = "linux")]
+mod image_upload;
+#[cfg(target_os = "linux")]
 pub mod render2d;
 #[cfg(target_os = "linux")]
 pub mod render3d;
@@ -103,9 +105,9 @@ pub use app::{
     Align, BlendMode, Config, Draw, Engine, Filter, Group, Label, Material, Mesh2d, MeshVertex,
     Pointer, Ruby, Shade, Sprite, Stage, Status, View2d, MATERIAL_PARAMS,
 };
-pub use audio::{Audio, Bus, Mixer, Play, SoundHandle};
+pub use audio::{Audio, Bus, Mixer, Play, SoundHandle, SoundSource};
 pub use clock::{Clock, FixedStep, GameClock};
-pub use images::{Alpha, Bitmap, Image, Images};
+pub use images::{Alpha, Bitmap, Image, ImageOptions, ImageStats, Images};
 pub use input::{Axis, Button, InputMap, Key, Source, Stick};
 pub use vfs::Vfs;
 

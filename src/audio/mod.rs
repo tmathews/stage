@@ -3,8 +3,8 @@
 //! [`Audio`] is the control side, called from the frame path. It never
 //! blocks: the output device opens on a thread of its own, sounds decode on a
 //! worker thread, music streams from a thread per track, and commands reach
-//! the [`Mixer`] through a lock-free ring. Sounds come in as bytes, so they can
-//! be read from anywhere.
+//! the [`Mixer`] through a lock-free ring. Sounds come in as bytes, or as a
+//! file those threads read, so a large file never stalls the frame.
 //!
 //! Every voice plays through a [`Bus`]: its own volume, then the bus's, then
 //! the master volume. Volume changes ramp so they don't click.
@@ -19,6 +19,8 @@ use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 
 use rtrb::{Consumer, Producer, RingBuffer};
+
+use crate::vfs::Vfs;
 
 pub use mixer::Mixer;
 use mixer::{Cmd, Garbage};
@@ -93,9 +95,37 @@ impl Rate {
     }
 }
 
+/// Where a sound's bytes come from.
+pub enum SoundSource {
+    Bytes(Arc<[u8]>),
+    /// A file, read by the thread that decodes it.
+    File(Arc<Vfs>, String),
+}
+
+impl SoundSource {
+    fn read(self) -> Result<Arc<[u8]>, String> {
+        match self {
+            SoundSource::Bytes(b) => Ok(b),
+            SoundSource::File(vfs, path) => vfs.read(&path).map(Arc::from),
+        }
+    }
+}
+
+impl From<Arc<[u8]>> for SoundSource {
+    fn from(bytes: Arc<[u8]>) -> SoundSource {
+        SoundSource::Bytes(bytes)
+    }
+}
+
+impl From<Vec<u8>> for SoundSource {
+    fn from(bytes: Vec<u8>) -> SoundSource {
+        SoundSource::Bytes(bytes.into())
+    }
+}
+
 struct Job {
     name: String,
-    bytes: Arc<[u8]>,
+    source: SoundSource,
     clip: Arc<Clip>,
 }
 
@@ -160,7 +190,9 @@ impl Audio {
             .spawn(move || {
                 for job in jobs_rx {
                     let rate = worker_rate.wait();
-                    let data = decode::decode(&job.name, job.bytes, rate).unwrap_or_else(|e| {
+                    let data = job.source.read();
+                    let data = data.and_then(|b| decode::decode(&job.name, b, rate));
+                    let data = data.unwrap_or_else(|e| {
                         crate::log_w!("Audio", "{e}");
                         Box::default()
                     });
@@ -184,9 +216,9 @@ impl Audio {
     }
 
     /// Decode a sound ahead of playing it. Sounds are cached by name, so
-    /// `bytes` is ignored once `name` is known.
-    pub fn load(&mut self, name: &str, bytes: Arc<[u8]>) {
-        self.clip(name, bytes);
+    /// `source` is ignored once `name` is known.
+    pub fn load(&mut self, name: &str, source: impl Into<SoundSource>) {
+        self.clip(name, source.into());
     }
 
     /// Whether `name` has decoded and can start without delay.
@@ -204,8 +236,8 @@ impl Audio {
 
     /// Play a sound, decoding it first if `name` is new. A sound asked for
     /// before it has decoded starts once it has.
-    pub fn play(&mut self, name: &str, bytes: Arc<[u8]>, opts: Play) -> SoundHandle {
-        let clip = self.clip(name, bytes);
+    pub fn play(&mut self, name: &str, source: impl Into<SoundSource>, opts: Play) -> SoundHandle {
+        let clip = self.clip(name, source.into());
         self.next_id += 1;
         let id = self.next_id;
         self.send(Cmd::Play { id, clip, opts });
@@ -234,7 +266,8 @@ impl Audio {
     /// Stream a track on the music bus, looping, crossfading over `fade`
     /// seconds from the track playing. Asking for the track already playing
     /// does nothing.
-    pub fn play_music(&mut self, name: &str, bytes: Arc<[u8]>, fade: f32) {
+    pub fn play_music(&mut self, name: &str, source: impl Into<SoundSource>, fade: f32) {
+        let source = source.into();
         if self.music.as_deref() == Some(name) {
             return;
         }
@@ -244,7 +277,10 @@ impl Audio {
         let track = name.to_string();
         let spawned = std::thread::Builder::new()
             .name("audio-music".into())
-            .spawn(move || decode::stream(&track, bytes, rate.wait(), ring));
+            .spawn(move || match source.read() {
+                Ok(bytes) => decode::stream(&track, bytes, rate.wait(), ring),
+                Err(e) => crate::log_w!("Audio", "{e}"),
+            });
         if let Err(e) = spawned {
             return crate::log_w!("Audio", "no music thread: {e}");
         }
@@ -286,14 +322,14 @@ impl Audio {
         self.music.as_deref()
     }
 
-    fn clip(&mut self, name: &str, bytes: Arc<[u8]>) -> Arc<Clip> {
+    fn clip(&mut self, name: &str, source: SoundSource) -> Arc<Clip> {
         if let Some(clip) = self.sounds.get(name) {
             return clip.clone();
         }
         let clip = Arc::new(Clip::new());
         let job = Job {
             name: name.to_string(),
-            bytes,
+            source,
             clip: clip.clone(),
         };
         if self.jobs.send(job).is_err() {

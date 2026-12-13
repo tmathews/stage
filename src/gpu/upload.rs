@@ -488,6 +488,144 @@ pub fn record_generate_mipmaps(
     }
 }
 
+/// A band of one mip level's rows in a staging buffer, for
+/// [`record_texture_upload`]: the whole level when `y` is 0 and `height` is
+/// the level's.
+#[derive(Clone, Copy, Debug)]
+pub struct LevelCopy {
+    pub offset: u64,
+    pub level: u32,
+    /// The band's first row. A compressed level's bands start on a block.
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Record copying `levels` from `staging` into a freshly made `tex`, and
+/// leave the whole texture sampleable. With `generate`, the levels below
+/// level 0 are blitted from it; otherwise `levels` must cover every level
+/// (a compressed texture brings its own).
+///
+/// A large texture can instead be copied over several submissions:
+/// [`record_upload_start`] in the first, [`record_upload_copies`] in each,
+/// and [`record_upload_finish`] in the last.
+pub fn record_texture_upload(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    tex: &Texture,
+    staging: vk::Buffer,
+    levels: &[LevelCopy],
+    generate: bool,
+) {
+    let (w, h) = levels.first().map_or((1, 1), |l| (l.width, l.height));
+    record_upload_start(device, cmd, tex);
+    record_upload_copies(device, cmd, tex, staging, levels);
+    record_upload_finish(device, cmd, tex, w, h, generate);
+}
+
+/// Every level of a freshly made `tex` to `TRANSFER_DST`, ready for copies.
+pub fn record_upload_start(device: &ash::Device, cmd: vk::CommandBuffer, tex: &Texture) {
+    let all = vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .level_count(tex.mip_levels)
+        .layer_count(1);
+    let to_dst = vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+        .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+        .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .old_layout(vk::ImageLayout::UNDEFINED)
+        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .image(tex.image)
+        .subresource_range(all);
+    unsafe {
+        device.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_dst)),
+        );
+    }
+}
+
+/// Copy bands of rows into `tex`, which is in `TRANSFER_DST`. Bands never
+/// overlap, so copies in separate submissions need no barrier between them.
+pub fn record_upload_copies(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    tex: &Texture,
+    staging: vk::Buffer,
+    levels: &[LevelCopy],
+) {
+    let regions: Vec<_> = levels
+        .iter()
+        .map(|l| {
+            vk::BufferImageCopy::default()
+                .buffer_offset(l.offset)
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .mip_level(l.level)
+                        .layer_count(1),
+                )
+                .image_offset(vk::Offset3D {
+                    x: 0,
+                    y: l.y as i32,
+                    z: 0,
+                })
+                .image_extent(vk::Extent3D {
+                    width: l.width,
+                    height: l.height,
+                    depth: 1,
+                })
+        })
+        .collect();
+    if regions.is_empty() {
+        return;
+    }
+    unsafe {
+        device.cmd_copy_buffer_to_image(
+            cmd,
+            staging,
+            tex.image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &regions,
+        );
+    }
+}
+
+/// After the last copy: build the mip chain from level 0 (`width` by
+/// `height`) when `generate`, and leave every level sampleable.
+pub fn record_upload_finish(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    tex: &Texture,
+    width: u32,
+    height: u32,
+    generate: bool,
+) {
+    if generate || tex.mip_levels == 1 {
+        record_generate_mipmaps(device, cmd, tex.image, width, height, tex.mip_levels);
+        return;
+    }
+    let all = vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .level_count(tex.mip_levels)
+        .layer_count(1);
+    let ready = vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+        .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .image(tex.image)
+        .subresource_range(all);
+    unsafe {
+        device.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&ready)),
+        );
+    }
+}
+
 /// A pending copy of pixel bytes into a region of a texture, executed at the
 /// start of the next recorded frame.
 pub struct PendingUpload {

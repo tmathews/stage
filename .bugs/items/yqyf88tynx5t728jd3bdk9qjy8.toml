@@ -1,0 +1,18 @@
+id = "yqyf88tynx5t728jd3bdk9qjy8"
+kind = "bug"
+title = "Swapchain image transition races its acquire"
+description = """
+Synchronization validation reports a write-after-read hazard every frame
+in a real window: the barrier moving the swapchain image to its drawing
+layout doesn't wait on the stage the acquire semaphore signals at.
+
+The layout change can then start before the presentation engine has let
+go of the image. Run any example in a window with synchronization
+validation on (a debug build, VK_LAYER_VALIDATE_SYNC=1) to see it. Adding
+the colour-attachment-output stage to the barrier's source stages, as the
+validation hint says, would close it."""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 3
+state = "open"
+created_at = "2026-12-13T17:01:19.159606787Z"
+updated_at = "2026-12-13T17:01:19.159644017Z"

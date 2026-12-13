@@ -1,0 +1,20 @@
+id = "ceqpjmjp5s2jn2k7j8sdqbc9nr"
+kind = "todo"
+title = "Image loading metrics"
+description = """
+Nothing measures image loading, so a regression like a blocking upload goes
+unseen. Apps need totals for read, decode and upload time, and for time
+spent waiting on the memory budget, to report per loading screen."""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 4
+state = "closed"
+resolution = "done"
+created_at = "2026-12-13T16:29:32.863488608Z"
+updated_at = "2026-12-13T16:47:33.509674971Z"
+
+[[notes]]
+timestamp = "2026-12-13T16:47:33.507627954Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = """
+Image stats give running read, decode, upload and budget-wait times, with
+a way to take the difference across a loading screen."""

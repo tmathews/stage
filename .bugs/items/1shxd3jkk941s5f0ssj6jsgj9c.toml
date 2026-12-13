@@ -1,0 +1,24 @@
+id = "1shxd3jkk941s5f0ssj6jsgj9c"
+kind = "todo"
+title = "Compressed textures"
+description = """
+Images only load from PNG and JPEG into RGBA8. BC7 textures in KTX2 files
+skip decoding entirely, take a quarter of the GPU memory, and upload a
+quarter of the bytes. Desktop GPUs and the Steam Deck all sample BC7.
+
+KTX2 files holding BC7 levels should upload as they are, decoding on the
+CPU only where the device can't sample BC7."""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 3
+state = "closed"
+resolution = "done"
+created_at = "2026-12-13T16:29:32.859693881Z"
+updated_at = "2026-12-13T16:47:33.501370875Z"
+
+[[notes]]
+timestamp = "2026-12-13T16:47:33.499145213Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = """
+KTX2 files of BC7 levels upload as stored when the device samples BC7,
+and decode on the upload thread otherwise. Checked with a 4492x2714
+12-level texture from Jisho Warrior's build."""

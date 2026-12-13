@@ -22,7 +22,9 @@ pub mod swapchain;
 pub mod target;
 pub mod upload;
 
-pub use context::{drivers_without_internal_gpu, Features, Gfx, Presented, Submitted, Window};
+pub use context::{
+    drivers_without_internal_gpu, Features, Gfx, Presented, Submission, Submitted, Window,
+};
 pub use effect::Effect;
 pub use follow::{GpuState, Settled};
 pub use frame::{Compute, Frame, Pass, Screen};

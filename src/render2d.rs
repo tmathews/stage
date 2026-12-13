@@ -122,7 +122,12 @@ impl TexSets<'_> {
     fn get(&self, slot: TexSlot) -> vk::DescriptorSet {
         match slot {
             TexSlot::Atlas => self.atlas,
-            TexSlot::Tex(i) => self.previews.get(i as usize).copied().unwrap_or(self.atlas),
+            TexSlot::Tex(i) => self
+                .previews
+                .get(i as usize)
+                .copied()
+                .filter(|s| *s != vk::DescriptorSet::null())
+                .unwrap_or(self.atlas),
             TexSlot::Scene => self.scene.unwrap_or(self.atlas),
             TexSlot::Blur => self.blur.unwrap_or(self.atlas),
             TexSlot::Icons => self.icons.unwrap_or(self.atlas),
@@ -812,6 +817,10 @@ pub struct Renderer2d {
     pub sampler: vk::Sampler,
     /// [`Filter::Nearest`], for [`Renderer2d::register_texture_with`].
     pub nearest_sampler: vk::Sampler,
+    /// Both filters for textures with mip levels. Kept apart from the
+    /// plain ones, whose LOD stops at level 0, so a texture without mips
+    /// never reads levels it lacks.
+    mip_samplers: [vk::Sampler; 2],
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     /// Pipelines for each blend mode and material in use, made on first use.
@@ -882,10 +891,25 @@ impl Renderer2d {
         let desc_pool = Self::new_pool(device)?;
 
         let sampler = Self::new_sampler(device, vk::Filter::LINEAR)?;
-        let nearest_sampler = match Self::new_sampler(device, vk::Filter::NEAREST) {
+        let mut made = vec![sampler];
+        let mut more = || -> Result<[vk::Sampler; 3], String> {
+            let mut next = |filter, mips| {
+                let s = Self::new_sampler_with(device, filter, mips)?;
+                made.push(s);
+                Ok::<_, String>(s)
+            };
+            Ok([
+                next(vk::Filter::NEAREST, false)?,
+                next(vk::Filter::LINEAR, true)?,
+                next(vk::Filter::NEAREST, true)?,
+            ])
+        };
+        let [nearest_sampler, mip_linear, mip_nearest] = match more() {
             Ok(s) => s,
             Err(e) => {
-                device.destroy_sampler(sampler, None);
+                for s in made {
+                    device.destroy_sampler(s, None);
+                }
                 return Err(e);
             }
         };
@@ -932,6 +956,7 @@ impl Renderer2d {
             set_pools: std::cell::RefCell::new(std::collections::HashMap::new()),
             sampler,
             nearest_sampler,
+            mip_samplers: [mip_linear, mip_nearest],
             pipeline_layout,
             pipeline,
             variants: Default::default(),
@@ -1133,12 +1158,29 @@ impl Renderer2d {
     /// The sampler for a [`Filter`]; both clamp, so a sprite's edge never
     /// samples the opposite side.
     fn new_sampler(device: &ash::Device, filter: vk::Filter) -> Result<vk::Sampler, String> {
+        Self::new_sampler_with(device, filter, false)
+    }
+
+    /// [`new_sampler`](Self::new_sampler), reading every mip level when
+    /// `mips`: blended between levels for linear filtering, the nearest
+    /// level for nearest.
+    fn new_sampler_with(
+        device: &ash::Device,
+        filter: vk::Filter,
+        mips: bool,
+    ) -> Result<vk::Sampler, String> {
+        let (mode, max_lod) = match (mips, filter) {
+            (false, _) => (vk::SamplerMipmapMode::NEAREST, 0.0),
+            (true, vk::Filter::LINEAR) => (vk::SamplerMipmapMode::LINEAR, vk::LOD_CLAMP_NONE),
+            (true, _) => (vk::SamplerMipmapMode::NEAREST, vk::LOD_CLAMP_NONE),
+        };
         unsafe {
             device.create_sampler(
                 &vk::SamplerCreateInfo::default()
                     .mag_filter(filter)
                     .min_filter(filter)
-                    .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                    .mipmap_mode(mode)
+                    .max_lod(max_lod)
                     .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
                     .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
                     .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
@@ -1231,9 +1273,11 @@ impl Renderer2d {
         texture: &Texture,
         filter: Filter,
     ) -> Result<vk::DescriptorSet, String> {
-        let sampler = match filter {
-            Filter::Linear => self.sampler,
-            Filter::Nearest => self.nearest_sampler,
+        let sampler = match (filter, texture.mip_levels > 1) {
+            (Filter::Linear, false) => self.sampler,
+            (Filter::Nearest, false) => self.nearest_sampler,
+            (Filter::Linear, true) => self.mip_samplers[0],
+            (Filter::Nearest, true) => self.mip_samplers[1],
         };
         unsafe {
             let layouts = [self.desc_layout];
@@ -1469,6 +1513,9 @@ impl Renderer2d {
             self.ycbcr_sets.borrow_mut().clear();
             device.destroy_sampler(self.sampler, None);
             device.destroy_sampler(self.nearest_sampler, None);
+            for s in self.mip_samplers {
+                device.destroy_sampler(s, None);
+            }
             for pool in self.desc_pools.borrow_mut().drain(..) {
                 device.destroy_descriptor_pool(pool, None);
             }

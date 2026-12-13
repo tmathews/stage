@@ -7,9 +7,9 @@ use std::hash::Hash;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::audio::{Audio, Bus, Play, SoundHandle};
+use crate::audio::{Audio, Bus, Play, SoundHandle, SoundSource};
 use crate::clock::{self, GameClock};
-use crate::images::{Alpha, Image, Images};
+use crate::images::{Image, ImageOptions, ImageStats, Images};
 use crate::input::{DeviceState, InputMap, Key, MouseButton, PadChoice, Player, State};
 use crate::model::Model;
 use crate::scene::{Instance, ModelId, Scene3d};
@@ -106,16 +106,20 @@ pub trait Engine<A> {
     /// Queue an image to load in the background; it draws as nothing until
     /// ready. For a level's art behind a loading screen.
     fn preload(&mut self, name: &str) -> Image;
-    /// [`image`](Self::image) for a file whose colour is stored as `alpha`:
-    /// [`Alpha::Premultiplied`] for art exported premultiplied, such as a
-    /// Spine atlas page with `pma: true`.
-    fn image_as(&mut self, name: &str, alpha: Alpha) -> Result<Image, String>;
-    /// [`preload`](Self::preload) for a file whose colour is stored as
-    /// `alpha`.
-    fn preload_as(&mut self, name: &str, alpha: Alpha) -> Image;
-    /// Images ready, and asked for.
+    /// [`image`](Self::image) with options: premultiplied art (such as a
+    /// Spine atlas page with `pma: true`), mipmaps, or its own filter.
+    fn image_with(&mut self, name: &str, opts: ImageOptions) -> Result<Image, String>;
+    /// [`preload`](Self::preload) with options.
+    fn preload_with(&mut self, name: &str, opts: ImageOptions) -> Image;
+    /// Let an image go, whether loaded or still loading: for a scene's art
+    /// when leaving it. Its id draws as nothing from then on.
+    fn free_image(&mut self, image: Image);
+    /// Images ready to draw, and asked for: a loading screen is done when
+    /// they match.
     fn loading(&self) -> (usize, usize);
-    /// An image's width and height in pixels, once loaded.
+    /// Image loading's running totals, to time a loading screen.
+    fn image_stats(&self) -> ImageStats;
+    /// An image's width and height in pixels, once ready to draw.
     fn image_size(&self, image: Image) -> Option<(u32, u32)>;
     /// Add to this frame's drawing.
     fn draw(&mut self, draw: Draw);
@@ -344,20 +348,28 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
         self.images.preload(name)
     }
 
-    fn image_as(&mut self, name: &str, alpha: Alpha) -> Result<Image, String> {
-        self.images.load_as(name, alpha)
+    fn image_with(&mut self, name: &str, opts: ImageOptions) -> Result<Image, String> {
+        self.images.load_with(name, opts)
     }
 
-    fn preload_as(&mut self, name: &str, alpha: Alpha) -> Image {
-        self.images.preload_as(name, alpha)
+    fn preload_with(&mut self, name: &str, opts: ImageOptions) -> Image {
+        self.images.preload_with(name, opts)
+    }
+
+    fn free_image(&mut self, image: Image) {
+        self.images.free(image);
     }
 
     fn loading(&self) -> (usize, usize) {
         self.images.progress()
     }
 
+    fn image_stats(&self) -> ImageStats {
+        self.images.stats()
+    }
+
     fn image_size(&self, image: Image) -> Option<(u32, u32)> {
-        self.images.get(image).map(|b| (b.width, b.height))
+        self.images.size(image)
     }
 
     fn draw(&mut self, draw: Draw) {
@@ -369,13 +381,16 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
         let Some(audio) = &mut self.audio else {
             return Ok(SoundHandle::default());
         };
-        // Decoded sounds are kept by name; only a first play reads the file.
-        let bytes: Arc<[u8]> = if audio.is_loaded(name) {
-            Arc::from([])
+        // Decoded sounds are kept by name; only a first play reads the
+        // file, on the decode thread. A missing file still fails here.
+        let source = if audio.is_loaded(name) {
+            SoundSource::Bytes(Arc::from([]))
+        } else if self.vfs.exists(&path) {
+            SoundSource::File(self.vfs.clone(), path)
         } else {
-            self.vfs.read(&path)?.into()
+            return Err(format!("{path}: not found"));
         };
-        Ok(audio.play(name, bytes, opts))
+        Ok(audio.play(name, source, opts))
     }
 
     fn stop(&mut self, sound: SoundHandle, fade: f32) {
@@ -392,8 +407,11 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
         if audio.music() == Some(name) {
             return Ok(());
         }
-        let bytes = self.vfs.read(&path)?;
-        audio.play_music(name, bytes.into(), fade);
+        // Read by the music's own thread, so a long track doesn't stall.
+        if !self.vfs.exists(&path) {
+            return Err(format!("{path}: not found"));
+        }
+        audio.play_music(name, SoundSource::File(self.vfs.clone(), path), fade);
         Ok(())
     }
 
@@ -512,7 +530,7 @@ impl Status {
 /// pixels. Linear suits photos, previews and anything scaled smoothly;
 /// nearest keeps pixel art's edges hard at any magnification (a game's
 /// sprites drawn at 3x).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum Filter {
     #[default]
     Linear,

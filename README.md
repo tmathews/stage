@@ -32,6 +32,7 @@ clips or those in a second file named after it.
 | --- | --- |
 | Input | Keys by position, gamepads with motion, mouse; actions bound and rebound as text |
 | 2D | Sprites, meshes, shapes, nine-patch, materials, blend modes, layers, post effects |
+| Images | Loading in the background without hitches, mipmaps, BC7 textures, freeing |
 | Text | Shaping, CJK and emoji fallback, wrapping, fit to box, reveal, readings |
 | 3D | glTF models, skeletal animation, morph targets, one light, cameras |
 | Sound | A real-time mixer with buses, fades and streamed music |
@@ -58,5 +59,6 @@ Vulkan.
 | --- | --- |
 | [Automated Runs](docs/automated-runs.md) | Headless runs, input scripts and screenshots |
 | [Gamepads](docs/gamepads.md) | Where pads come from, mappings, motion and extra buttons |
+| [Images](docs/images.md) | Loading images, and why it never stalls a frame |
 | [Shaders](docs/shaders.md) | Building the engine's shaders, and writing materials |
 | [Testing](docs/testing.md) | Running Stage's own tests, and what they need |

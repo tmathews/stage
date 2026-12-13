@@ -48,6 +48,11 @@ float erf_approx(float x) {
 
 // The element's premultiplied colour at this fragment.
 vec4 shade() {
+    // Image gradients pick a mipmapped image's level. They're taken here, in
+    // uniform control flow, because derivatives inside the branches below
+    // are undefined. An image without mips has only level 0 to pick.
+    vec2 du = dFdx(v_uv);
+    vec2 dv = dFdy(v_uv);
     vec4 c = v_color;
     if (v_mode == MODE_RRECT_FILL) {
         float sd = rrect_sd(v_uv, v_extra.xy, v_extra.z);
@@ -79,10 +84,10 @@ vec4 shade() {
         // Premultiplied texture; the vertex alpha fades it by scaling ALL
         // four channels (scaling only alpha would leave rgb full and the
         // image would read over-bright as it fades).
-        return textureLod(tex, v_uv, 0.0) * c.a;
+        return textureGrad(tex, v_uv, du, dv) * c.a;
     } else if (v_mode == MODE_ICON) {
         // Premultiplied icon texel times the (straight) tint, premultiplied.
-        vec4 t = textureLod(tex, v_uv, 0.0);
+        vec4 t = textureGrad(tex, v_uv, du, dv);
         return t * vec4(c.rgb * c.a, c.a);
     } else if (v_mode == MODE_IMAGE_RRECT) {
         // Full-screen texture (UV from screen position) through a rounded mask.

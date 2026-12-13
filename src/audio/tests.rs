@@ -110,6 +110,23 @@ fn loaded(names: &[(&str, Arc<[u8]>)]) -> (Audio, Mixer) {
 }
 
 #[test]
+fn a_file_is_read_on_the_decode_thread() {
+    let dir = std::env::temp_dir().join(format!("stage-audio-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.wav"), &*level(0.25, 4800)).unwrap();
+    let vfs = Arc::new(Vfs::dir(&dir));
+    let (mut audio, mut mixer) = Audio::offline(RATE, 1.0);
+    audio.play(
+        "a.wav",
+        SoundSource::File(vfs, "a.wav".into()),
+        Play::default(),
+    );
+    wait_loaded(&audio, "a.wav");
+    let out = render(&mut mixer, 1000);
+    assert!(out.iter().any(|&s| close(s, 0.25)), "{:?}", &out[..4]);
+}
+
+#[test]
 fn two_voices_add() {
     let (a, b) = (level(0.25, 4800), level(0.5, 4800));
     let (mut audio, mut mixer) = loaded(&[("a.wav", a.clone()), ("b.wav", b.clone())]);

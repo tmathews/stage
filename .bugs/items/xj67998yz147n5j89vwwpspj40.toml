@@ -1,0 +1,45 @@
+id = "xj67998yz147n5j89vwwpspj40"
+kind = "bug"
+title = "Image uploads block the main thread"
+description = """
+Every image that finished decoding uploads during the next present, on the
+main thread: a texture and its memory are created, a staging buffer is
+allocated and filled, and the copy is submitted and waited on. Nothing caps
+how many go in one frame.
+
+A 4K atlas page costs 8 to 17 ms this way, and two or three arriving
+together cost about 30 ms, against a 16.7 ms frame at 60 Hz. Decoding is
+already off the main thread, so this is the remaining hitch while art
+streams in during play or behind a loading screen.
+
+Filling the staging memory belongs off the main thread. The main thread
+should only submit the copy without waiting, publish the image once its
+fence signals, and keep to a per-frame upload budget as a safety net."""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 1
+state = "closed"
+resolution = "fixed"
+created_at = "2026-12-13T16:29:32.851412881Z"
+updated_at = "2026-12-13T17:01:19.157712395Z"
+
+[[notes]]
+timestamp = "2026-12-13T16:47:33.482956609Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = """
+An upload thread makes textures, fills and frees staging memory; the
+main thread only records copies and submits without waiting, within a 32 MB
+per-frame budget. Streaming 8 large Jisho Warrior images, the main thread's
+worst frame went from 8-17 ms per image (30 ms stacked) to 0.4-1.4 ms."""
+
+[[notes]]
+timestamp = "2026-12-13T17:01:19.157710892Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = """
+A real window still showed 27-34 ms frames while images arrived, with
+the main thread nearly idle. Two causes, both fixed. Allocating staging
+memory per image held NVIDIA's driver lock for 5-13 ms, stalling the
+main thread's submits; staging now comes from one ring made at startup.
+And copying a whole 4K image in one frame delayed that frame's present by
+10-20 ms on the GPU; copies now go in bands of about 8 MB a frame. In a
+window the worst frame while loading is now 6-9 ms, against 6-7.5 ms
+before loading starts."""

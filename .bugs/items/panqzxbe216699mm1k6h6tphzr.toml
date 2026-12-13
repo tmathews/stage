@@ -1,0 +1,23 @@
+id = "panqzxbe216699mm1k6h6tphzr"
+kind = "bug"
+title = "Images count as ready before they're on the GPU"
+description = """
+Loading progress counts an image as ready once it's decoded. That holds
+only while uploads happen in the same frame. Once uploads stop blocking,
+a loading screen would end before its art can draw.
+
+Ready has to mean the GPU has the image, and image sizes should report the
+same way."""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 2
+state = "closed"
+resolution = "fixed"
+created_at = "2026-12-13T16:29:32.860970098Z"
+updated_at = "2026-12-13T16:47:33.505927156Z"
+
+[[notes]]
+timestamp = "2026-12-13T16:47:33.503676898Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = """
+Ready now means the image's copy is submitted, so it draws. Loading
+progress and image sizes follow that."""

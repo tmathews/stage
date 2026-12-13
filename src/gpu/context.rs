@@ -39,6 +39,9 @@ pub struct Features {
     /// Non-solid polygon modes — `PolygonMode::LINE` for wireframe debugging.
     /// Without it, a pipeline built with one is a validation error.
     pub fill_mode_non_solid: bool,
+    /// BC-compressed textures can be sampled. Every desktop GPU and the
+    /// Steam Deck offer it; without it, BC7 art is decoded on the CPU.
+    pub texture_compression_bc: bool,
 }
 
 struct FrameRes {
@@ -325,6 +328,8 @@ impl Gfx {
                 0.0
             },
             fill_mode_non_solid: supported.fill_mode_non_solid == vk::TRUE,
+            // Whoever made the device chose what to enable; assume not.
+            texture_compression_bc: false,
         };
         let device = unsafe { ash::Device::load(instance.fp_v1_0(), device) };
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
@@ -573,6 +578,7 @@ impl Gfx {
                 0.0
             },
             fill_mode_non_solid: supported.fill_mode_non_solid == vk::TRUE,
+            texture_compression_bc: supported.texture_compression_bc == vk::TRUE,
         };
 
         // Logical device with dynamic rendering + synchronization2, plus
@@ -582,7 +588,8 @@ impl Gfx {
             .synchronization2(true);
         let core_features = vk::PhysicalDeviceFeatures::default()
             .sampler_anisotropy(features.sampler_anisotropy)
-            .fill_mode_non_solid(features.fill_mode_non_solid);
+            .fill_mode_non_solid(features.fill_mode_non_solid)
+            .texture_compression_bc(features.texture_compression_bc);
         let queue_prios = [1.0f32];
         let queue_infos = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family)
@@ -1132,6 +1139,75 @@ impl Gfx {
         }
     }
 
+    /// Record a one-shot command buffer and submit it without waiting. Later
+    /// work on the queue sees its results through the barriers it records,
+    /// so a texture copied here can be drawn in the next frame. Poll
+    /// [`is_done`](Self::is_done), then [`release`](Self::release) it and
+    /// whatever it read from.
+    pub fn submit_later<F>(&self, record: F) -> Result<Submission, String>
+    where
+        F: FnOnce(&ash::Device, vk::CommandBuffer),
+    {
+        unsafe {
+            let cmd = self
+                .device
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(self.upload_pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+                .map_err(|e| format!("upload cmd: {e}"))?[0];
+            let run = || -> Result<vk::Fence, String> {
+                self.device
+                    .begin_command_buffer(
+                        cmd,
+                        &vk::CommandBufferBeginInfo::default()
+                            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                    )
+                    .map_err(|e| format!("begin upload cmd: {e}"))?;
+                record(&self.device, cmd);
+                self.device
+                    .end_command_buffer(cmd)
+                    .map_err(|e| format!("end upload cmd: {e}"))?;
+                let fence = self
+                    .device
+                    .create_fence(&vk::FenceCreateInfo::default(), None)
+                    .map_err(|e| format!("upload fence: {e}"))?;
+                let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(cmd);
+                let submit = vk::SubmitInfo2::default()
+                    .command_buffer_infos(std::slice::from_ref(&cmd_info));
+                if let Err(e) = self.device.queue_submit2(self.queue, &[submit], fence) {
+                    self.device.destroy_fence(fence, None);
+                    return Err(format!("upload submit: {e}"));
+                }
+                Ok(fence)
+            };
+            match run() {
+                Ok(fence) => Ok(Submission { cmd, fence }),
+                Err(e) => {
+                    self.device.free_command_buffers(self.upload_pool, &[cmd]);
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    /// Whether the GPU has finished a [`submit_later`](Self::submit_later).
+    /// A lost device counts as finished, so its resources can be let go.
+    pub fn is_done(&self, s: &Submission) -> bool {
+        !matches!(unsafe { self.device.get_fence_status(s.fence) }, Ok(false))
+    }
+
+    /// Free a finished [`submit_later`](Self::submit_later), or any once the
+    /// device is idle.
+    pub fn release(&self, s: Submission) {
+        unsafe {
+            self.device.destroy_fence(s.fence, None);
+            self.device.free_command_buffers(self.upload_pool, &[s.cmd]);
+        }
+    }
+
     /// Record a one-shot command buffer, submit it, and block until the GPU
     /// has finished it.
     ///
@@ -1355,56 +1431,15 @@ impl Gfx {
             }
         };
 
-        let done = self.submit_now(|device, cmd| unsafe {
-            // Every level to TRANSFER_DST up front, so the copy below and the
-            // blit chain that follows share one starting state.
-            let all = vk::ImageSubresourceRange::default()
-                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                .level_count(tex.mip_levels)
-                .layer_count(1);
-            let to_dst = vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
-                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .image(tex.image)
-                .subresource_range(all);
-            device.cmd_pipeline_barrier2(
-                cmd,
-                &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_dst)),
-            );
-
-            let region = vk::BufferImageCopy::default()
-                .image_subresource(
-                    vk::ImageSubresourceLayers::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .mip_level(0)
-                        .layer_count(1),
-                )
-                .image_extent(vk::Extent3D {
-                    width: desc.width,
-                    height: desc.height,
-                    depth: 1,
-                });
-            device.cmd_copy_buffer_to_image(
-                cmd,
-                staging.buf,
-                tex.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[region],
-            );
-
-            // Handles the single-level case too: it just does the final
-            // transition and no blits.
-            upload::record_generate_mipmaps(
-                device,
-                cmd,
-                tex.image,
-                desc.width,
-                desc.height,
-                tex.mip_levels,
-            );
+        let level = upload::LevelCopy {
+            offset: 0,
+            level: 0,
+            y: 0,
+            width: desc.width,
+            height: desc.height,
+        };
+        let done = self.submit_now(|device, cmd| {
+            upload::record_texture_upload(device, cmd, &tex, staging.buf, &[level], true);
         });
 
         unsafe { upload::destroy_buffer(&self.device, &staging) };
@@ -1731,6 +1766,14 @@ impl Gfx {
         })?;
         result
     }
+}
+
+/// Work submitted without waiting ([`Gfx::submit_later`]), to poll and
+/// release.
+#[must_use = "release it with Gfx::release once Gfx::is_done says so"]
+pub struct Submission {
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
 }
 
 /// An offscreen frame submitted without waiting

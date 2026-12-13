@@ -1,22 +1,32 @@
-//! Images: read through the app's file system, decoded to premultiplied
-//! RGBA, and kept in memory. The window uploads each to the GPU before the
-//! frame that first needs it.
+//! Images: read through the app's file system, decoded, and handed to the
+//! window to upload. Once the GPU has an image, its decoded pixels are let
+//! go: a game's art would otherwise sit in memory twice.
 //!
-//! [`Images::load`] decodes on the spot, which suits a small game. A larger
-//! one calls [`Images::preload`] for a level's images, draws a loading screen
-//! from [`Images::progress`], and lets worker threads decode them. Decoded
-//! pixels waiting to be collected are capped by a memory budget, so queueing
-//! a thousand images doesn't decode them all into memory at once.
+//! [`Images::load`] decodes on the spot, and the window uploads it before
+//! the frame draws, which suits a small game. A larger one calls
+//! [`Images::preload`] for a level's images and draws a loading screen from
+//! [`Images::progress`]. Worker threads read and decode those, and the
+//! window uploads them a few per frame without waiting on the GPU, so art
+//! streams in during play without a hitch. Decoded pixels not yet uploaded
+//! are capped by a memory budget, so queueing a thousand images doesn't
+//! decode them all into memory at once.
 //!
 //! An image exported already premultiplied (such as a Spine atlas page with
 //! `pma: true`) loads as [`Alpha::Premultiplied`], so its pixels aren't
 //! multiplied a second time and drawn with dark fringes.
+//!
+//! A KTX2 file of BC7 blocks loads as it is: no decoding, and a quarter of
+//! the memory and upload of RGBA. Its colour must be stored premultiplied,
+//! and its mip levels are the ones it holds.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 
+use crate::app::Filter;
 use crate::vfs::Vfs;
 
 /// An image the app asked for, by the order it asked.
@@ -33,21 +43,137 @@ pub enum Alpha {
     Premultiplied,
 }
 
+/// How to load an image. The default suits most art: straight alpha, no
+/// mipmaps, and the app's filter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ImageOptions {
+    pub alpha: Alpha,
+    /// Build smaller copies of the image, so it stays smooth drawn well
+    /// below its size (a Spine page from a large atlas, say). Costs a third
+    /// more GPU memory.
+    pub mipmaps: bool,
+    /// Sample it this way rather than with the app's filter.
+    pub filter: Option<Filter>,
+}
+
+/// Running totals of image loading, in milliseconds. Take one before a
+/// loading screen and [`since`](Self::since) it after.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ImageStats {
+    /// Images read and decoded in the background.
+    pub images: usize,
+    pub read_ms: f64,
+    pub decode_ms: f64,
+    /// Creating textures and copying pixels into upload memory, off the
+    /// main thread for background images.
+    pub upload_ms: f64,
+    /// Decoding held back by the memory budget: uploads falling behind.
+    pub stalled_ms: f64,
+}
+
+impl ImageStats {
+    /// What happened between `earlier` and this.
+    pub fn since(&self, earlier: &ImageStats) -> ImageStats {
+        ImageStats {
+            images: self.images - earlier.images,
+            read_ms: self.read_ms - earlier.read_ms,
+            decode_ms: self.decode_ms - earlier.decode_ms,
+            upload_ms: self.upload_ms - earlier.upload_ms,
+            stalled_ms: self.stalled_ms - earlier.stalled_ms,
+        }
+    }
+}
+
+/// Decoded pixels, as they upload.
+pub(crate) enum Pixels {
+    /// Premultiplied RGBA, row by row.
+    Rgba(Vec<u8>),
+    /// A KTX2 file's bytes and where each BC7 mip level sits in them,
+    /// largest first.
+    Bc7 {
+        file: Vec<u8>,
+        levels: Vec<Range<usize>>,
+    },
+}
+
 /// An image's pixels.
 pub struct Bitmap {
     pub width: u32,
     pub height: u32,
-    /// Premultiplied RGBA.
-    pub(crate) pixels: Vec<u8>,
+    pub(crate) pixels: Pixels,
+}
+
+impl Bitmap {
+    /// Bytes held: what counts against the memory budget.
+    pub fn bytes(&self) -> usize {
+        match &self.pixels {
+            Pixels::Rgba(p) => p.len(),
+            Pixels::Bc7 { file, .. } => file.len(),
+        }
+    }
+
+    /// The largest level as RGBA, for a device that can't sample BC7.
+    pub(crate) fn to_rgba(&self) -> Vec<u8> {
+        match &self.pixels {
+            Pixels::Rgba(p) => p.clone(),
+            Pixels::Bc7 { file, levels } => {
+                bc7_to_rgba(&file[levels[0].clone()], self.width, self.height)
+            }
+        }
+    }
+}
+
+/// Decode a level of BC7 blocks to RGBA.
+fn bc7_to_rgba(blocks: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let mut out = vec![0u8; w * h * 4];
+    let mut texels = [0u8; 4 * 4 * 4];
+    for (i, block) in blocks.chunks_exact(16).enumerate() {
+        let (bx, by) = (i % w.div_ceil(4), i / w.div_ceil(4));
+        bcdec_rs::bc7(block, &mut texels, 4 * 4);
+        // A block past the right or bottom edge holds texels outside the
+        // image.
+        for y in 0..4.min(h.saturating_sub(by * 4)) {
+            let cols = 4.min(w - bx * 4);
+            let at = ((by * 4 + y) * w + bx * 4) * 4;
+            out[at..at + cols * 4].copy_from_slice(&texels[y * 16..y * 16 + cols * 4]);
+        }
+    }
+    out
 }
 
 enum Slot {
-    Pending,
-    Ready(Bitmap),
+    /// Waiting for or on a worker; `cancel` drops it there once freed.
+    Queued {
+        cancel: Arc<AtomicBool>,
+    },
+    /// Decoded, waiting for the window to take it.
+    Decoded(Bitmap),
+    /// The window has the pixels and is uploading them.
+    Uploading {
+        width: u32,
+        height: u32,
+    },
+    Ready {
+        width: u32,
+        height: u32,
+    },
     Failed,
+    Freed,
 }
 
-/// Decoded bytes a worker may hold before waiting for them to be collected.
+struct Entry {
+    slot: Slot,
+    name: String,
+    opts: ImageOptions,
+    /// Loaded with [`Images::load`]: the window uploads it before the next
+    /// frame draws, rather than in the background.
+    now: bool,
+    /// Bytes counted against the budget until the upload lets them go.
+    budgeted: usize,
+}
+
+/// Decoded bytes the workers may hold before waiting for uploads.
 const BUDGET: usize = 64 << 20;
 
 struct Budget {
@@ -55,16 +181,43 @@ struct Budget {
     freed: Condvar,
 }
 
+impl Budget {
+    fn give_back(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut used = self.used.lock().unwrap_or_else(|p| p.into_inner());
+        *used = used.saturating_sub(bytes);
+        self.freed.notify_all();
+    }
+}
+
+struct Job {
+    id: usize,
+    path: String,
+    alpha: Alpha,
+    cancel: Arc<AtomicBool>,
+}
+
+/// A worker's result, with what it cost.
+struct Done {
+    id: usize,
+    result: Result<Bitmap, String>,
+    read_ms: f64,
+    decode_ms: f64,
+    stalled_ms: f64,
+}
+
 /// Worker threads decoding queued images.
 struct Loader {
-    jobs: mpsc::Sender<(usize, String, Alpha)>,
-    done: mpsc::Receiver<(usize, Result<Bitmap, String>)>,
+    jobs: mpsc::Sender<Job>,
+    done: mpsc::Receiver<Done>,
     budget: Arc<Budget>,
 }
 
 impl Loader {
     fn new(vfs: Arc<Vfs>) -> Loader {
-        let (jobs, rx) = mpsc::channel::<(usize, String, Alpha)>();
+        let (jobs, rx) = mpsc::channel::<Job>();
         let rx = Arc::new(Mutex::new(rx));
         let (tx, done) = mpsc::channel();
         let budget = Arc::new(Budget {
@@ -79,21 +232,38 @@ impl Loader {
             let _ = std::thread::Builder::new()
                 .name(format!("image-{i}"))
                 .spawn(move || loop {
-                    let Ok((id, name, alpha)) = rx.lock().unwrap_or_else(|p| p.into_inner()).recv()
-                    else {
+                    let Ok(job) = rx.lock().unwrap_or_else(|p| p.into_inner()).recv() else {
                         return;
                     };
+                    let mut done = Done {
+                        id: job.id,
+                        result: Err(String::new()),
+                        read_ms: 0.0,
+                        decode_ms: 0.0,
+                        stalled_ms: 0.0,
+                    };
                     {
+                        let parked = Instant::now();
                         let mut used = budget.used.lock().unwrap_or_else(|p| p.into_inner());
-                        while *used >= BUDGET {
+                        // An image larger than the whole budget still gets
+                        // through once the rest have uploaded.
+                        while *used >= BUDGET && !job.cancel.load(Ordering::Relaxed) {
                             used = budget.freed.wait(used).unwrap_or_else(|p| p.into_inner());
                         }
+                        done.stalled_ms = ms(parked);
                     }
-                    let result = decode(&vfs, &name, alpha);
-                    if let Ok(b) = &result {
-                        *budget.used.lock().unwrap_or_else(|p| p.into_inner()) += b.pixels.len();
+                    if !job.cancel.load(Ordering::Relaxed) {
+                        let started = Instant::now();
+                        let bytes = vfs.read(&job.path);
+                        done.read_ms = ms(started);
+                        let started = Instant::now();
+                        done.result = bytes.and_then(|b| decode(&job.path, b, job.alpha));
+                        done.decode_ms = ms(started);
+                        if let Ok(b) = &done.result {
+                            *budget.used.lock().unwrap_or_else(|p| p.into_inner()) += b.bytes();
+                        }
                     }
-                    if tx.send((id, result)).is_err() {
+                    if tx.send(done).is_err() {
                         return;
                     }
                 });
@@ -102,42 +272,102 @@ impl Loader {
     }
 }
 
-fn decode(vfs: &Vfs, name: &str, alpha: Alpha) -> Result<Bitmap, String> {
-    let bytes = vfs.read(name)?;
+fn ms(since: Instant) -> f64 {
+    since.elapsed().as_secs_f64() * 1000.0
+}
+
+const KTX2_ID: [u8; 12] = [
+    0xAB, b'K', b'T', b'X', b' ', b'2', b'0', 0xBB, b'\r', b'\n', 0x1A, b'\n',
+];
+const VK_FORMAT_BC7_UNORM_BLOCK: u32 = 145;
+
+fn decode(name: &str, bytes: Vec<u8>, alpha: Alpha) -> Result<Bitmap, String> {
+    if bytes.starts_with(&KTX2_ID) {
+        return read_ktx2(name, bytes);
+    }
     let decoded = image::load_from_memory(&bytes)
         .map_err(|e| format!("can't decode {name}: {e}"))?
         .into_rgba8();
     let (width, height) = decoded.dimensions();
     // The renderer blends premultiplied colour.
     let mut pixels = decoded.into_raw();
-    if alpha == Alpha::Premultiplied {
-        return Ok(Bitmap {
-            width,
-            height,
-            pixels,
-        });
-    }
-    for px in pixels.chunks_exact_mut(4) {
-        let a = px[3] as u16;
-        for c in &mut px[..3] {
-            *c = ((*c as u16 * a + 127) / 255) as u8;
+    if alpha == Alpha::Straight {
+        for px in pixels.chunks_exact_mut(4) {
+            let a = px[3] as u16;
+            for c in &mut px[..3] {
+                *c = ((*c as u16 * a + 127) / 255) as u8;
+            }
         }
     }
     Ok(Bitmap {
         width,
         height,
-        pixels,
+        pixels: Pixels::Rgba(pixels),
     })
+}
+
+/// A KTX2 file holding one 2D BC7 image and its mip levels, uncompressed
+/// beyond BC7 itself.
+fn read_ktx2(name: &str, file: Vec<u8>) -> Result<Bitmap, String> {
+    let u32_at = |at: usize| -> u32 {
+        file.get(at..at + 4)
+            .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
+    };
+    let u64_at = |at: usize| -> u64 {
+        file.get(at..at + 8)
+            .map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()))
+    };
+    let (width, height, count) = (u32_at(20), u32_at(24), u32_at(40) as usize);
+    let simple = u32_at(28) == 0 && u32_at(32) == 0 && u32_at(36) == 1 && u32_at(44) == 0;
+    if u32_at(12) != VK_FORMAT_BC7_UNORM_BLOCK || !simple || count == 0 || width == 0 || height == 0
+    {
+        return Err(format!(
+            "{name}: only KTX2 files of one plain BC7 image load"
+        ));
+    }
+    if file.len() < 80 + count * 24 {
+        return Err(format!("{name}: KTX2 file cut short"));
+    }
+    let mut levels = Vec::with_capacity(count);
+    for i in 0..count {
+        let (at, len) = (u64_at(80 + i * 24) as usize, u64_at(88 + i * 24) as usize);
+        let (w, h) = ((width >> i).max(1), (height >> i).max(1));
+        let want = w.div_ceil(4) as usize * h.div_ceil(4) as usize * 16;
+        if len != want || at.checked_add(len).is_none_or(|end| end > file.len()) {
+            return Err(format!("{name}: mip level {i} is damaged"));
+        }
+        levels.push(at..at + len);
+    }
+    Ok(Bitmap {
+        width,
+        height,
+        pixels: Pixels::Bc7 { file, levels },
+    })
+}
+
+/// An image to upload, taken from [`Images::take_decoded`].
+pub(crate) struct Upload {
+    pub image: Image,
+    pub bitmap: Bitmap,
+    pub opts: ImageOptions,
 }
 
 pub struct Images {
     vfs: Arc<Vfs>,
     /// The folder image names are relative to.
     dir: String,
-    list: Vec<Slot>,
-    by_name: HashMap<(String, Alpha), usize>,
+    list: Vec<Entry>,
+    by_name: HashMap<(String, ImageOptions), usize>,
     loader: Option<Loader>,
-    pending: AtomicUsize,
+    /// Images on or waiting for a worker.
+    queued: usize,
+    /// Images asked for and not yet ready or failed.
+    waiting: usize,
+    /// Images freed: no longer counted in progress.
+    freed: usize,
+    /// Freed since the window last asked, for it to drop their textures.
+    freed_ids: Vec<Image>,
+    stats: ImageStats,
 }
 
 impl Images {
@@ -148,7 +378,11 @@ impl Images {
             list: Vec::new(),
             by_name: HashMap::new(),
             loader: None,
-            pending: AtomicUsize::new(0),
+            queued: 0,
+            waiting: 0,
+            freed: 0,
+            freed_ids: Vec::new(),
+            stats: ImageStats::default(),
         }
     }
 
@@ -160,10 +394,21 @@ impl Images {
         }
     }
 
-    /// An image's pixels, once decoded.
-    pub fn get(&self, id: Image) -> Option<&Bitmap> {
-        match self.list.get(id.0) {
-            Some(Slot::Ready(b)) => Some(b),
+    /// An image's width and height in pixels, once it can draw.
+    pub fn size(&self, id: Image) -> Option<(u32, u32)> {
+        match self.list.get(id.0).map(|e| &e.slot) {
+            Some(&Slot::Ready { width, height }) => Some((width, height)),
+            _ => None,
+        }
+    }
+
+    /// An image's size once decoded, whether or not it has uploaded yet.
+    pub(crate) fn dims(&self, id: Image) -> Option<(u32, u32)> {
+        match self.list.get(id.0).map(|e| &e.slot) {
+            Some(Slot::Decoded(b)) => Some((b.width, b.height)),
+            Some(&Slot::Uploading { width, height } | &Slot::Ready { width, height }) => {
+                Some((width, height))
+            }
             _ => None,
         }
     }
@@ -180,65 +425,136 @@ impl Images {
     /// Load an image now, once per name. An image already queued by
     /// [`preload`](Self::preload) is waited for.
     pub fn load(&mut self, name: &str) -> Result<Image, String> {
-        self.load_as(name, Alpha::Straight)
+        self.load_with(name, ImageOptions::default())
     }
 
-    /// [`load`](Self::load) for a file whose colour is stored as `alpha`.
-    /// Once per name and alpha: loading both ways gives two images.
-    pub fn load_as(&mut self, name: &str, alpha: Alpha) -> Result<Image, String> {
-        let key = (name.to_string(), alpha);
+    /// [`load`](Self::load) with options. Once per name and options:
+    /// loading one file two ways gives two images.
+    pub fn load_with(&mut self, name: &str, opts: ImageOptions) -> Result<Image, String> {
+        let key = (name.to_string(), opts);
         if let Some(&id) = self.by_name.get(&key) {
-            while matches!(self.list[id], Slot::Pending) {
+            while matches!(self.list[id].slot, Slot::Queued { .. }) {
                 self.collect(true);
             }
-            return match self.list[id] {
-                Slot::Ready(_) => Ok(Image(id)),
-                _ => Err(format!("{name} failed to load")),
+            let entry = &mut self.list[id];
+            return match entry.slot {
+                Slot::Failed => Err(format!("{name} failed to load")),
+                // Waited for, so it draws as soon as one loaded now would.
+                _ => {
+                    entry.now = true;
+                    Ok(Image(id))
+                }
             };
         }
-        let bitmap = decode(&self.vfs, &self.path(name), alpha)?;
+        let path = self.path(name);
+        let bitmap = decode(&path, self.vfs.read(&path)?, opts.alpha)?;
         let id = self.list.len();
-        self.list.push(Slot::Ready(bitmap));
+        self.list.push(Entry {
+            slot: Slot::Decoded(bitmap),
+            name: name.to_string(),
+            opts,
+            now: true,
+            budgeted: 0,
+        });
+        self.waiting += 1;
         self.by_name.insert(key, id);
         Ok(Image(id))
     }
 
-    /// Queue an image to decode in the background, once per name. It draws
+    /// Queue an image to load in the background, once per name. It draws
     /// as nothing until it's ready.
     pub fn preload(&mut self, name: &str) -> Image {
-        self.preload_as(name, Alpha::Straight)
+        self.preload_with(name, ImageOptions::default())
     }
 
-    /// [`preload`](Self::preload) for a file whose colour is stored as
-    /// `alpha`.
-    pub fn preload_as(&mut self, name: &str, alpha: Alpha) -> Image {
-        let key = (name.to_string(), alpha);
+    /// [`preload`](Self::preload) with options.
+    pub fn preload_with(&mut self, name: &str, opts: ImageOptions) -> Image {
+        let key = (name.to_string(), opts);
         if let Some(&id) = self.by_name.get(&key) {
             return Image(id);
         }
-        let (vfs, path) = (self.vfs.clone(), self.path(name));
-        let loader = self.loader.get_or_insert_with(|| Loader::new(vfs));
         let id = self.list.len();
-        let _ = loader.jobs.send((id, path, alpha));
-        self.list.push(Slot::Pending);
+        self.list.push(Entry {
+            slot: Slot::Failed,
+            name: name.to_string(),
+            opts,
+            now: false,
+            budgeted: 0,
+        });
+        self.waiting += 1;
+        self.queue(id);
         self.by_name.insert(key, id);
-        self.pending.fetch_add(1, Ordering::Relaxed);
         Image(id)
     }
 
-    /// Images ready and asked for, for a loading bar.
+    /// Hand an entry to the workers.
+    fn queue(&mut self, id: usize) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = Job {
+            id,
+            path: self.path(&self.list[id].name),
+            alpha: self.list[id].opts.alpha,
+            cancel: cancel.clone(),
+        };
+        let vfs = self.vfs.clone();
+        let loader = self.loader.get_or_insert_with(|| Loader::new(vfs));
+        let _ = loader.jobs.send(job);
+        self.list[id].slot = Slot::Queued { cancel };
+        self.queued += 1;
+    }
+
+    /// Let an image go. One still loading is dropped wherever it has got
+    /// to, and its id draws as nothing from now on. Loading the same name
+    /// again gives a new image.
+    pub fn free(&mut self, id: Image) {
+        let Some(entry) = self.list.get_mut(id.0) else {
+            return;
+        };
+        let slot = std::mem::replace(&mut entry.slot, Slot::Freed);
+        match slot {
+            Slot::Freed => return,
+            Slot::Queued { cancel } => {
+                cancel.store(true, Ordering::Relaxed);
+                // A worker parked on the budget wakes to see it.
+                if let Some(l) = &self.loader {
+                    l.budget.freed.notify_all();
+                }
+                self.waiting -= 1;
+            }
+            Slot::Decoded(_) | Slot::Uploading { .. } => self.waiting -= 1,
+            Slot::Ready { .. } | Slot::Failed => {}
+        }
+        let budgeted = std::mem::take(&mut entry.budgeted);
+        if let Some(l) = &self.loader {
+            l.budget.give_back(budgeted);
+        }
+        let key = (entry.name.clone(), entry.opts);
+        if self.by_name.get(&key) == Some(&id.0) {
+            self.by_name.remove(&key);
+        }
+        self.freed += 1;
+        self.freed_ids.push(id);
+    }
+
+    /// Images ready and asked for, for a loading bar. Ready means drawable:
+    /// on the GPU, not only decoded. Freed images don't count.
     pub fn progress(&self) -> (usize, usize) {
-        let total = self.list.len();
-        (total - self.pending.load(Ordering::Relaxed), total)
+        let total = self.list.len() - self.freed;
+        (total - self.waiting, total)
+    }
+
+    /// Loading's running totals.
+    pub fn stats(&self) -> ImageStats {
+        self.stats
     }
 
     /// Take in what the workers have decoded. With `wait`, block for at
-    /// least one if any are pending.
+    /// least one if any are on the workers.
     pub fn collect(&mut self, wait: bool) {
         let Some(loader) = &self.loader else {
             return;
         };
-        let mut first = wait && self.pending.load(Ordering::Relaxed) > 0;
+        let mut first = wait && self.queued > 0;
         loop {
             let next = if first {
                 first = false;
@@ -246,22 +562,138 @@ impl Images {
             } else {
                 loader.done.try_recv().ok()
             };
-            let Some((id, result)) = next else {
+            let Some(done) = next else {
                 break;
             };
-            self.pending.fetch_sub(1, Ordering::Relaxed);
-            self.list[id] = match result {
+            self.queued -= 1;
+            let entry = &mut self.list[done.id];
+            if matches!(entry.slot, Slot::Freed) {
+                if let Ok(b) = &done.result {
+                    loader.budget.give_back(b.bytes());
+                }
+                continue;
+            }
+            self.stats.images += 1;
+            self.stats.read_ms += done.read_ms;
+            self.stats.decode_ms += done.decode_ms;
+            self.stats.stalled_ms += done.stalled_ms;
+            entry.slot = match done.result {
                 Ok(b) => {
-                    let mut used = loader.budget.used.lock().unwrap_or_else(|p| p.into_inner());
-                    *used = used.saturating_sub(b.pixels.len());
-                    loader.budget.freed.notify_all();
-                    Slot::Ready(b)
+                    entry.budgeted = b.bytes();
+                    Slot::Decoded(b)
                 }
                 Err(e) => {
                     crate::log_w!("Images", "{e}");
+                    self.waiting -= 1;
                     Slot::Failed
                 }
             };
+        }
+    }
+
+    /// Images loaded with [`load`](Self::load) and not yet uploaded, for
+    /// the window to upload before it draws.
+    pub(crate) fn decoded_now(&self) -> impl Iterator<Item = (Image, &Bitmap, ImageOptions)> {
+        self.list
+            .iter()
+            .enumerate()
+            .filter_map(|(id, e)| match &e.slot {
+                Slot::Decoded(b) if e.now => Some((Image(id), b, e.opts)),
+                _ => None,
+            })
+    }
+
+    /// Take every decoded image's pixels to upload.
+    pub(crate) fn take_decoded(&mut self) -> Vec<Upload> {
+        let mut out = Vec::new();
+        for (id, entry) in self.list.iter_mut().enumerate() {
+            let Slot::Decoded(b) = &entry.slot else {
+                continue;
+            };
+            let (width, height) = (b.width, b.height);
+            let Slot::Decoded(bitmap) =
+                std::mem::replace(&mut entry.slot, Slot::Uploading { width, height })
+            else {
+                unreachable!()
+            };
+            out.push(Upload {
+                image: Image(id),
+                bitmap,
+                opts: entry.opts,
+            });
+        }
+        out
+    }
+
+    /// The window finished with an image taken from
+    /// [`take_decoded`](Self::take_decoded): it draws from now on, or
+    /// failed. False when the image was freed meanwhile, so the window
+    /// drops what it made.
+    pub(crate) fn uploaded(&mut self, id: Image, ok: bool, upload_ms: f64) -> bool {
+        let Some(entry) = self.list.get_mut(id.0) else {
+            return false;
+        };
+        let Slot::Uploading { width, height } = entry.slot else {
+            return false;
+        };
+        entry.slot = if ok {
+            Slot::Ready { width, height }
+        } else {
+            crate::log_w!("Images", "{} failed to upload", entry.name);
+            Slot::Failed
+        };
+        self.waiting -= 1;
+        self.stats.upload_ms += upload_ms;
+        let budgeted = std::mem::take(&mut entry.budgeted);
+        if let Some(l) = &self.loader {
+            l.budget.give_back(budgeted);
+        }
+        true
+    }
+
+    /// Images freed since the last call.
+    pub(crate) fn take_freed(&mut self) -> Vec<Image> {
+        std::mem::take(&mut self.freed_ids)
+    }
+
+    /// Load every image again from its file, for a window that lost its
+    /// textures moving to another GPU. They stream in the background, even
+    /// those first loaded with [`load`](Self::load), rather than all
+    /// uploading in one frame.
+    pub(crate) fn reload(&mut self) {
+        for id in 0..self.list.len() {
+            if matches!(
+                self.list[id].slot,
+                Slot::Ready { .. } | Slot::Uploading { .. }
+            ) {
+                self.list[id].now = false;
+            }
+            match self.list[id].slot {
+                Slot::Ready { .. } => {
+                    self.waiting += 1;
+                    self.queue(id);
+                }
+                // Its pixels went with the old GPU's uploads.
+                Slot::Uploading { .. } => {
+                    let budgeted = std::mem::take(&mut self.list[id].budgeted);
+                    if let Some(l) = &self.loader {
+                        l.budget.give_back(budgeted);
+                    }
+                    self.queue(id);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn rgba(&self, id: Image) -> Option<&[u8]> {
+        match &self.list.get(id.0)?.slot {
+            Slot::Decoded(Bitmap {
+                pixels: Pixels::Rgba(p),
+                ..
+            }) => Some(p),
+            _ => None,
         }
     }
 }
@@ -277,54 +709,216 @@ mod tests {
         out.into_inner()
     }
 
-    fn vfs() -> Arc<Vfs> {
-        let dir = std::env::temp_dir().join(format!("stage-images-{}", std::process::id()));
+    /// A KTX2 file of `levels` BC7 levels for a `w`x`h` image, every block
+    /// a solid colour.
+    fn ktx2(w: u32, h: u32, levels: u32) -> Vec<u8> {
+        // Mode 6 with every endpoint and index zero: transparent black.
+        let block = {
+            let mut b = [0u8; 16];
+            b[0] = 0x40;
+            b
+        };
+        let mut data = Vec::new();
+        let mut index = Vec::new();
+        let start = 80 + levels as usize * 24;
+        for i in 0..levels {
+            let (lw, lh) = ((w >> i).max(1), (h >> i).max(1));
+            let n = (lw.div_ceil(4) * lh.div_ceil(4)) as usize;
+            index.push(((start + data.len()) as u64, (n * 16) as u64));
+            for _ in 0..n {
+                data.extend_from_slice(&block);
+            }
+        }
+        let mut f = KTX2_ID.to_vec();
+        for v in [VK_FORMAT_BC7_UNORM_BLOCK, 1, w, h, 0, 0, 1, levels, 0] {
+            f.extend_from_slice(&v.to_le_bytes());
+        }
+        f.resize(80, 0);
+        for (at, len) in index {
+            f.extend_from_slice(&at.to_le_bytes());
+            f.extend_from_slice(&len.to_le_bytes());
+            f.extend_from_slice(&len.to_le_bytes());
+        }
+        f.extend_from_slice(&data);
+        f
+    }
+
+    /// Test files in a folder of the test's own: tests run in parallel, and
+    /// one rewriting a shared file could be read half written.
+    fn vfs(test: &str) -> Arc<Vfs> {
+        let dir = std::env::temp_dir().join(format!("stage-images-{}-{test}", std::process::id()));
         std::fs::create_dir_all(dir.join("img")).unwrap();
         for i in 0..8 {
             std::fs::write(dir.join(format!("img/{i}.png")), png(4 + i, 4)).unwrap();
         }
+        std::fs::write(dir.join("img/tex.ktx2"), ktx2(10, 6, 4)).unwrap();
         Arc::new(Vfs::dir(dir))
+    }
+
+    /// What a window does: take the decoded images and say they uploaded.
+    fn upload_all(images: &mut Images) -> Vec<Upload> {
+        let ups = images.take_decoded();
+        for u in &ups {
+            images.uploaded(u.image, true, 0.0);
+        }
+        ups
+    }
+
+    fn settle(images: &mut Images) {
+        while images.queued > 0 {
+            images.collect(true);
+        }
+        upload_all(images);
     }
 
     #[test]
     fn load_premultiplies() {
-        let mut images = Images::new(vfs(), "img");
+        let mut images = Images::new(vfs("load_premultiplies"), "img");
         let id = images.load("0.png").unwrap();
-        let b = images.get(id).unwrap();
-        assert_eq!((b.width, b.height), (4, 4));
-        assert_eq!(&b.pixels[..4], &[128, 0, 0, 128]);
+        assert_eq!(images.dims(id), Some((4, 4)));
+        assert_eq!(&images.rgba(id).unwrap()[..4], &[128, 0, 0, 128]);
         assert_eq!(images.load("0.png").unwrap(), id);
         assert!(images.load("missing.png").is_err());
     }
 
     #[test]
     fn premultiplied_loads_as_it_is() {
-        let mut images = Images::new(vfs(), "img");
+        let mut images = Images::new(vfs("premultiplied_loads_as_it_is"), "img");
+        let pma = ImageOptions {
+            alpha: Alpha::Premultiplied,
+            ..ImageOptions::default()
+        };
         let straight = images.load("0.png").unwrap();
-        let pma = images.load_as("0.png", Alpha::Premultiplied).unwrap();
-        assert_ne!(straight, pma);
-        assert_eq!(&images.get(pma).unwrap().pixels[..4], &[255, 0, 0, 128]);
-        assert_eq!(images.load_as("0.png", Alpha::Premultiplied).unwrap(), pma);
+        let loaded = images.load_with("0.png", pma).unwrap();
+        assert_ne!(straight, loaded);
+        assert_eq!(&images.rgba(loaded).unwrap()[..4], &[255, 0, 0, 128]);
+        assert_eq!(images.load_with("0.png", pma).unwrap(), loaded);
 
-        let queued = images.preload_as("1.png", Alpha::Premultiplied);
-        while images.progress().0 < images.len() {
+        let queued = images.preload_with("1.png", pma);
+        while images.queued > 0 {
             images.collect(true);
         }
-        assert_eq!(&images.get(queued).unwrap().pixels[..4], &[255, 0, 0, 128]);
+        assert_eq!(&images.rgba(queued).unwrap()[..4], &[255, 0, 0, 128]);
     }
 
     #[test]
     fn preload_decodes_in_the_background() {
-        let mut images = Images::new(vfs(), "img");
+        let mut images = Images::new(vfs("preload_decodes_in_the_background"), "img");
         let ids: Vec<_> = (0..8)
             .map(|i| images.preload(&format!("{i}.png")))
             .collect();
-        assert_eq!(images.progress().1, 8);
+        assert_eq!(images.progress(), (0, 8));
         // Waiting on one by name works while the rest stream in.
         assert_eq!(images.load("7.png").unwrap(), ids[7]);
-        while images.progress().0 < 8 {
+        settle(&mut images);
+        assert_eq!(images.progress(), (8, 8));
+        assert_eq!(images.size(ids[3]), Some((7, 4)));
+        assert!(images.stats().images == 8);
+    }
+
+    #[test]
+    fn ready_means_uploaded() {
+        let mut images = Images::new(vfs("ready_means_uploaded"), "img");
+        let id = images.preload("2.png");
+        while images.queued > 0 {
             images.collect(true);
         }
-        assert_eq!(images.get(ids[3]).unwrap().width, 7);
+        // Decoded but not on the GPU: not ready, and no size yet.
+        assert_eq!(images.progress(), (0, 1));
+        assert_eq!(images.size(id), None);
+        let ups = images.take_decoded();
+        assert_eq!(ups.len(), 1);
+        assert_eq!(images.progress(), (0, 1));
+        assert!(images.uploaded(id, true, 1.5));
+        assert_eq!(images.progress(), (1, 1));
+        assert_eq!(images.size(id), Some((6, 4)));
+        assert_eq!(images.stats().upload_ms, 1.5);
+    }
+
+    #[test]
+    fn uploads_give_the_budget_back() {
+        let mut images = Images::new(vfs("uploads_give_the_budget_back"), "img");
+        images.preload("3.png");
+        while images.queued > 0 {
+            images.collect(true);
+        }
+        let used = || *images.loader.as_ref().unwrap().budget.used.lock().unwrap();
+        assert_eq!(used(), 7 * 4 * 4);
+        upload_all(&mut images);
+        let used = *images.loader.as_ref().unwrap().budget.used.lock().unwrap();
+        assert_eq!(used, 0);
+    }
+
+    #[test]
+    fn freeing_at_any_stage() {
+        let mut images = Images::new(vfs("freeing_at_any_stage"), "img");
+        let queued = images.preload("0.png");
+        images.free(queued);
+        let decoded = images.preload("1.png");
+        while images.queued > 0 {
+            images.collect(true);
+        }
+        images.free(decoded);
+        let uploading = images.preload("2.png");
+        while images.queued > 0 {
+            images.collect(true);
+        }
+        let ups = images.take_decoded();
+        images.free(uploading);
+        // The window learns it was freed and drops its texture.
+        assert!(!images.uploaded(ups[0].image, true, 0.0));
+        let ready = images.load("3.png").unwrap();
+        upload_all(&mut images);
+        images.free(ready);
+
+        assert_eq!(images.progress(), (0, 0));
+        assert_eq!(images.take_freed(), vec![queued, decoded, uploading, ready]);
+        assert_eq!(images.size(ready), None);
+        let used = *images.loader.as_ref().unwrap().budget.used.lock().unwrap();
+        assert_eq!(used, 0);
+        // The name loads afresh.
+        assert_ne!(images.load("3.png").unwrap(), ready);
+    }
+
+    #[test]
+    fn reload_after_a_gpu_move() {
+        let mut images = Images::new(vfs("reload_after_a_gpu_move"), "img");
+        let ids = [images.load("4.png").unwrap(), images.preload("5.png")];
+        settle(&mut images);
+        assert_eq!(images.progress(), (2, 2));
+        images.reload();
+        assert_eq!(images.progress(), (0, 2));
+        settle(&mut images);
+        assert_eq!(images.progress(), (2, 2));
+        assert_eq!(images.size(ids[0]), Some((8, 4)));
+    }
+
+    #[test]
+    fn ktx2_bc7_loads_as_it_is() {
+        let mut images = Images::new(vfs("ktx2_bc7_loads_as_it_is"), "img");
+        let id = images.load("tex.ktx2").unwrap();
+        let ups = images.take_decoded();
+        let b = &ups[0].bitmap;
+        assert_eq!((b.width, b.height), (10, 6));
+        let Pixels::Bc7 { levels, .. } = &b.pixels else {
+            panic!("not BC7");
+        };
+        // 3x2 blocks, then 2x1, 1x1 and 1x1.
+        let sizes: Vec<_> = levels.iter().map(|l| l.len()).collect();
+        assert_eq!(sizes, [96, 32, 16, 16]);
+        let rgba = b.to_rgba();
+        assert_eq!(rgba.len(), 10 * 6 * 4);
+        assert!(rgba.iter().all(|&c| c == 0));
+        assert!(images.uploaded(id, true, 0.0));
+    }
+
+    #[test]
+    fn damaged_ktx2_fails() {
+        let mut file = ktx2(8, 8, 1);
+        file.truncate(file.len() - 1);
+        assert!(read_ktx2("x", file).is_err());
+        let mut file = ktx2(8, 8, 1);
+        file[12] = 0;
+        assert!(read_ktx2("x", file).is_err());
     }
 }

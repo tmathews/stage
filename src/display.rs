@@ -17,9 +17,10 @@ use wayland_client::{Connection, EventQueue, Proxy};
 use crate::app::{Config, Draw, Stage};
 use crate::clock;
 use crate::geom::{Point, Rect};
-use crate::gpu::upload::{self, Texture, TextureDesc};
+use crate::gpu::upload::{self, Texture};
 use crate::gpu::Target;
-use crate::images::Images;
+use crate::image_upload::{Made, Uploader};
+use crate::images::{Image, Images};
 use crate::input::{InputEvent, Key, MouseButton, PadEvent, PointerState, Script, Step, MAX_PADS};
 use crate::render2d::{DrawList, Filter, Renderer2d, Rgba, TexSets, TexSlot};
 use crate::render3d::Renderer3d;
@@ -65,12 +66,20 @@ fn rgb(color: u32) -> Rgba {
 }
 
 /// Images on the GPU, by image id, with the descriptor sets the renderer
-/// samples them through. An image still loading has a null set and no
-/// texture.
+/// samples them through. An image still loading, or freed, has a null set
+/// and no texture.
 #[derive(Default)]
 struct Textures {
     list: Vec<Option<Texture>>,
     sets: Vec<vk::DescriptorSet>,
+    /// Streams images onto this GPU; made on first use.
+    uploader: Option<Uploader>,
+    /// Upload times of images uploaded for `load` this frame, until the
+    /// images hear they're ready.
+    loaded_now: std::collections::HashMap<usize, f64>,
+    /// Textures let go while the GPU may still use them, with the frame
+    /// count they were let go at.
+    retired: Vec<(u64, Texture, vk::DescriptorSet)>,
     /// Offscreen layers for groups, by the frame's layer index.
     layers: Vec<Layer>,
     /// The scene and its ping-pong partner, while post effects run.
@@ -140,43 +149,157 @@ fn fit_layers(
     Ok(())
 }
 
+/// Frames after which nothing submitted before can still be running: a
+/// texture's last frame, and before it an upload copy, are both done.
+const RETIRE_FRAMES: u64 = crate::FRAMES_IN_FLIGHT as u64 + 1;
+
 impl Textures {
-    /// Upload the images that became ready since the last frame, or all of
-    /// them after a GPU move.
-    fn upload(
+    fn grow(&mut self, n: usize) {
+        if self.list.len() < n {
+            self.list.resize_with(n, || None);
+            self.sets.resize(n, vk::DescriptorSet::null());
+        }
+    }
+
+    fn install(
+        &mut self,
+        made: Made,
+        filter: Filter,
+        device: &ash::Device,
+        renderer: &Renderer2d,
+    ) -> Result<(), String> {
+        let filter = made.opts.filter.unwrap_or(filter);
+        let set = renderer.register_texture_with(device, &made.texture, filter)?;
+        self.sets[made.image.0] = set;
+        self.list[made.image.0] = Some(made.texture);
+        Ok(())
+    }
+
+    /// Stop drawing an image, and destroy its texture once no frame in
+    /// flight can sample it.
+    fn retire(&mut self, image: Image, frames: u64) {
+        let Some(texture) = self.list.get_mut(image.0).and_then(Option::take) else {
+            return;
+        };
+        let set = std::mem::replace(&mut self.sets[image.0], vk::DescriptorSet::null());
+        self.retired.push((frames, texture, set));
+        self.loaded_now.remove(&image.0);
+    }
+
+    /// Each frame, before the app draws: start uploading newly decoded
+    /// images, submit the copies of those staged within this frame's
+    /// budget, and let go of freed ones. Nothing here waits on the GPU.
+    fn sync(
+        &mut self,
+        images: &mut Images,
+        filter: Filter,
+        gfx: &Gfx,
+        renderer: &Renderer2d,
+        frames: u64,
+    ) -> Result<(), String> {
+        for image in images.take_freed() {
+            self.retire(image, frames);
+        }
+        // Images loaded with `load` before this poll draw this frame too.
+        self.upload_now(images, filter, gfx, renderer)?;
+        let mut uploader = match self.uploader.take() {
+            Some(u) => u,
+            None => Uploader::new(gfx)?,
+        };
+        for up in images.take_decoded() {
+            match self.loaded_now.remove(&up.image.0) {
+                Some(ms) => {
+                    images.uploaded(up.image, true, ms);
+                }
+                None => uploader.send(up),
+            }
+        }
+        for (image, e) in uploader.poll(gfx) {
+            crate::log_w!("Images", "{e}");
+            images.uploaded(image, false, 0.0);
+        }
+        let made = uploader.submit(gfx);
+        self.uploader = Some(uploader);
+        for m in made? {
+            if images.uploaded(m.image, true, m.ms) {
+                self.install(m, filter, &gfx.device, renderer)?;
+            } else {
+                // Freed while it uploaded; its copy may still be running.
+                self.retired
+                    .push((frames, m.texture, vk::DescriptorSet::null()));
+            }
+        }
+        self.sweep(frames, &gfx.device, renderer);
+        Ok(())
+    }
+
+    /// Before drawing: upload the images the app loaded this frame with
+    /// `load`, which it expects to draw at once.
+    fn upload_now(
         &mut self,
         images: &Images,
         filter: Filter,
         gfx: &Gfx,
-        renderer: &mut Renderer2d,
+        renderer: &Renderer2d,
     ) -> Result<(), String> {
-        self.list.resize_with(images.len(), || None);
-        self.sets.resize(images.len(), vk::DescriptorSet::null());
-        for id in 0..images.len() {
-            if self.list[id].is_some() {
+        self.grow(images.len());
+        if self.uploader.is_none() {
+            self.uploader = Some(Uploader::new(gfx)?);
+        }
+        let uploader = self.uploader.as_mut().expect("made above");
+        let mut staged = Vec::new();
+        for (image, bitmap, opts) in images.decoded_now() {
+            if self.list[image.0].is_some() {
                 continue;
             }
-            let Some(bitmap) = images.get(crate::Image(id)) else {
-                continue;
-            };
-            let desc = TextureDesc::color(bitmap.width, bitmap.height, vk::Format::R8G8B8A8_UNORM);
-            let texture = gfx.upload_texture(desc, &bitmap.pixels)?;
-            self.sets[id] = renderer.register_texture_with(&gfx.device, &texture, filter)?;
-            self.list[id] = Some(texture);
+            match uploader.stage_now(image, bitmap, opts) {
+                Ok(s) => staged.push(s),
+                // The next poll hands it to the uploader, which reports it.
+                Err(e) => crate::log_w!("Images", "{e}"),
+            }
+        }
+        if staged.is_empty() {
+            return Ok(());
+        }
+        for m in uploader.submit_only(gfx, staged)? {
+            self.loaded_now.insert(m.image.0, m.ms);
+            self.install(m, filter, &gfx.device, renderer)?;
         }
         Ok(())
     }
 
+    /// Destroy retired textures no frame can still be using.
+    fn sweep(&mut self, frames: u64, device: &ash::Device, renderer: &Renderer2d) {
+        self.retired.retain(|(at, texture, set)| {
+            if frames < at + RETIRE_FRAMES {
+                return true;
+            }
+            if *set != vk::DescriptorSet::null() {
+                renderer.free_texture_set(device, *set);
+            }
+            unsafe { upload::destroy_texture(device, texture) };
+            false
+        });
+    }
+
     /// Free every texture and layer. The caller has waited for the GPU to
     /// be idle, and frees the renderer (whose pools hold the sets) after.
-    fn release(&mut self, device: &ash::Device) {
+    fn release(&mut self, gfx: &Gfx) {
+        let device = &gfx.device;
+        if let Some(mut u) = self.uploader.take() {
+            u.destroy(gfx);
+        }
         for texture in self.list.drain(..).flatten() {
+            unsafe { upload::destroy_texture(device, &texture) };
+        }
+        for (_, texture, _) in self.retired.drain(..) {
             unsafe { upload::destroy_texture(device, &texture) };
         }
         for layer in self.layers.drain(..).chain(self.post.drain(..)) {
             layer.target.destroy(device);
         }
         self.sets.clear();
+        self.loaded_now.clear();
         self.materials = 0;
     }
 }
@@ -199,7 +322,7 @@ impl crate::GpuState for GpuState<'_> {
         if let Some(d) = self.depth.take() {
             d.destroy(&gfx.device);
         }
-        self.textures.release(&gfx.device);
+        self.textures.release(gfx);
         self.ts.destroy_atlases(&gfx.device);
         // Last: its pool holds the descriptor sets.
         self.renderer.destroy(&gfx.device);
@@ -211,7 +334,7 @@ impl crate::GpuState for GpuState<'_> {
         *self.atlas_set = self
             .renderer
             .register_texture(&gfx.device, &self.ts.texture)?;
-        // Images upload again before the next frame.
+        // The window has the images load again from their files.
         Ok(())
     }
 }
@@ -263,6 +386,8 @@ fn tint(color: u32, alpha: f32) -> Rgba {
 struct Composer<'a, A> {
     stage: &'a Stage<A>,
     frame: &'a Frame,
+    /// Each image's descriptor set: null until it can draw.
+    sets: &'a [vk::DescriptorSet],
     segs: Vec<Seg>,
     /// Open groups: the group and its layer.
     stack: Vec<(crate::Group, usize)>,
@@ -272,10 +397,15 @@ struct Composer<'a, A> {
 }
 
 impl<'a, A> Composer<'a, A> {
-    fn new(stage: &'a Stage<A>, frame: &'a Frame) -> Composer<'a, A> {
+    fn new(
+        stage: &'a Stage<A>,
+        frame: &'a Frame,
+        sets: &'a [vk::DescriptorSet],
+    ) -> Composer<'a, A> {
         Composer {
             stage,
             frame,
+            sets,
             segs: vec![Seg {
                 dst: Dst::Root,
                 clear: true,
@@ -369,14 +499,23 @@ impl<'a, A> Composer<'a, A> {
         self.cur().reset_style();
     }
 
+    /// An image's size, if it can draw this frame.
+    fn drawable(&self, image: Image) -> Option<(u32, u32)> {
+        let set = self.sets.get(image.0)?;
+        if *set == vk::DescriptorSet::null() {
+            return None;
+        }
+        self.stage.images.dims(image)
+    }
+
     /// A source rectangle's UVs, a hair inside so sampling at a sprite
     /// sheet frame's edge never picks up the neighbouring frame.
-    fn uvs(&self, img: &crate::Bitmap, src: [f32; 4]) -> [f32; 4] {
+    fn uvs(&self, (iw, ih): (u32, u32), src: [f32; 4]) -> [f32; 4] {
         let inset = match self.frame.filter {
             Filter::Nearest => 0.01,
             Filter::Linear => 0.5,
         };
-        let (iw, ih) = (img.width as f32, img.height as f32);
+        let (iw, ih) = (iw as f32, ih as f32);
         [
             (src[0] + inset) / iw,
             (src[1] + inset) / ih,
@@ -386,7 +525,6 @@ impl<'a, A> Composer<'a, A> {
     }
 
     fn draw(&mut self, ts: &mut TextSystem, draw: &Draw) {
-        let stage = self.stage;
         match draw {
             Draw::Image {
                 image,
@@ -480,7 +618,7 @@ impl<'a, A> Composer<'a, A> {
                 h,
                 alpha,
             } => {
-                let Some(img) = stage.images.get(*image) else {
+                let Some(img) = self.drawable(*image) else {
                     return;
                 };
                 let [l, t, r, b] = *border;
@@ -523,7 +661,7 @@ impl<'a, A> Composer<'a, A> {
     }
 
     fn sprite(&mut self, s: &crate::Sprite) {
-        let Some(img) = self.stage.images.get(s.image) else {
+        let Some(img) = self.drawable(s.image) else {
             return;
         };
         let [mut u0, mut v0, mut u1, mut v1] = self.uvs(img, s.src);
@@ -558,7 +696,7 @@ impl<'a, A> Composer<'a, A> {
     }
 
     fn mesh(&mut self, m: &crate::Mesh2d) {
-        if self.stage.images.get(m.image).is_none() {
+        if self.drawable(m.image).is_none() {
             return;
         }
         let styled = m.blend != crate::BlendMode::Normal || m.shade.is_some();
@@ -895,30 +1033,12 @@ impl Window {
             Some(size) => Window::headless(config, stage, size.unwrap_or(config.window))?,
             None => Window::open(config, stage)?,
         };
-        if opts.pads == crate::args::PadSource::Devices {
-            window.read_device_pads();
-        }
         if let Some(path) = &opts.script {
             let text =
                 std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
             window.play(Script::parse(&text)?);
         }
         Ok(window)
-    }
-
-    /// Read gamepads from the devices even where the compositor offers them,
-    /// as other desktops do. Call it before the first poll.
-    pub fn read_device_pads(&mut self) {
-        let Backend::Wayland { platform, .. } = &mut self.backend else {
-            return;
-        };
-        if platform.has_compositor_pads() {
-            platform.release_compositor_pads();
-            crate::log_i!("Input", "gamepads from the devices, as asked");
-        }
-        if self.pads.is_none() {
-            self.pads = Some(crate::gamepad::Pads::open());
-        }
     }
 
     /// Play a script's input and screenshots from the next frame on. A
@@ -1168,6 +1288,16 @@ impl Window {
 
         self.take_fonts(false);
         stage.images.collect(false);
+        let synced = self.textures.sync(
+            &mut stage.images,
+            self.filter,
+            &self.gfx,
+            &self.renderer,
+            self.frames,
+        );
+        if let Err(e) = synced {
+            crate::log_e!("Render", "image upload failed: {e}");
+        }
         if stage
             .status
             .as_ref()
@@ -1215,6 +1345,10 @@ impl Window {
             Ok(settled) => {
                 if settled.scale_changed {
                     self.ts.set_scale(platform.scale() as f32);
+                }
+                // The textures went with the old GPU.
+                if settled.moved {
+                    stage.images.reload();
                 }
             }
             Err(e) => {
@@ -1311,7 +1445,7 @@ impl Window {
         let scale = self.platform().map_or(1.0, |p| p.scale() as f32);
         let textures = &mut self.textures;
         textures
-            .upload(&stage.images, self.filter, &self.gfx, &mut self.renderer)
+            .upload_now(&stage.images, self.filter, &self.gfx, &self.renderer)
             .map_err(|e| format!("image upload failed: {e}"))?;
         for spv in &stage.shaders[textures.materials..] {
             self.renderer.register_material(spv.clone());
@@ -1328,7 +1462,7 @@ impl Window {
             scale,
             layer_base: stage.images.len() as u32,
         };
-        let mut composer = Composer::new(stage, &frame);
+        let mut composer = Composer::new(stage, &frame, &textures.sets);
         for draw in &stage.draws {
             composer.draw(&mut self.ts, draw);
         }
@@ -1643,7 +1777,7 @@ impl Drop for Window {
         if let Some(d) = self.depth.take() {
             d.destroy(&self.gfx.device);
         }
-        self.textures.release(&self.gfx.device);
+        self.textures.release(&self.gfx);
         unsafe {
             upload::destroy_texture(&self.gfx.device, &self.ts.texture);
             upload::destroy_texture(&self.gfx.device, &self.ts.icon_texture);
