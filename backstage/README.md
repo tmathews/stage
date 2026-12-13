@@ -54,6 +54,7 @@ game's own values in place.
 | Colour | A swatch; a click opens a picker of shades, hues, opacity and a hex field |
 | Tabs | Icons down an area's side, choosing what the area shows |
 | Icon toggle | An icon that's on or off, such as whether a thing shows |
+| List | `list` and `wide_row` lay the next widgets across the whole width, with no label: files to pick, buttons under them |
 
 ## Areas
 

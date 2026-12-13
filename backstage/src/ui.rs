@@ -528,6 +528,28 @@ impl<'a, A> Frame<'a, A> {
         }
     }
 
+    /// The next `n` widgets stack in joined rows across the whole width,
+    /// with no label beside them: a list to pick from, such as files.
+    pub fn list(&mut self, n: usize) {
+        let row = self.p.theme.metrics.row;
+        let r = self.next_row(row * n as f32);
+        let rows = self.p.join_rows(r, n, row);
+        for (i, c) in rows.into_iter().enumerate() {
+            self.slots.push_back((c, crate::joined_column(i, n)));
+        }
+    }
+
+    /// The next `n` widgets share one row across the whole width, joined,
+    /// with no label: a row of buttons under a list.
+    pub fn wide_row(&mut self, n: usize) {
+        let row = self.p.theme.metrics.row;
+        let r = self.next_row(row);
+        let cols = self.p.join_columns(r, n);
+        for (i, c) in cols.into_iter().enumerate() {
+            self.slots.push_back((c, crate::joined_row(i, n)));
+        }
+    }
+
     /// The next `n` widgets stack in joined rows, `label` beside the first.
     pub fn column(&mut self, label: &str, n: usize) {
         let row = self.p.theme.metrics.row;
@@ -2025,6 +2047,23 @@ mod tests {
 
     /// A point in the first row's field.
     const FIELD: (f32, f32) = (200.0, 10.0);
+
+    #[test]
+    fn a_list_runs_the_whole_width() {
+        let (mut stage, mut ui) = setup();
+        let mut on = [false, false];
+        // The region is 300 wide: a click near its left edge reaches the
+        // second item, where a labelled row would have its label.
+        let events = [to(10.0, 34.0), button(true), button(false)];
+        for e in [&events[..1], &events[1..2], &events[2..]] {
+            frame(&mut stage, &mut ui, e, |f| {
+                f.list(2);
+                f.toggle("one", &mut on[0]);
+                f.toggle("two", &mut on[1]);
+            });
+        }
+        assert_eq!(on, [false, true]);
+    }
 
     #[test]
     fn a_canvas_holds_the_pointer_without_locking_it() {

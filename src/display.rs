@@ -1233,15 +1233,25 @@ impl Window {
         })
     }
 
-    /// Change how the app's pixels cover the window, from the next poll:
-    /// `size` is the app's resolution for [`Fit::Letterbox`], and
-    /// [`Fit::Window`] ignores it. A game and its editor share a window
-    /// this way, the game letterboxed and the editor over the whole window.
-    pub fn set_fit(&mut self, fit: Fit, size: (f32, f32)) {
+    /// Change how the app's pixels cover the window, at once: `size` is
+    /// the app's resolution for [`Fit::Letterbox`], and [`Fit::Window`]
+    /// ignores it. A game and its editor share a window this way, the game
+    /// letterboxed and the editor over the whole window.
+    pub fn set_fit<A: Copy + Eq + Hash>(
+        &mut self,
+        fit: Fit,
+        size: (f32, f32),
+        stage: &mut Stage<A>,
+    ) {
+        if fit == self.fit && (fit == Fit::Window || size == self.game_size) {
+            return;
+        }
         self.fit = fit;
         if fit == Fit::Letterbox {
             self.game_size = size;
         }
+        let display = self.platform().map_or(1.0, |p| p.scale() as f32);
+        self.view = refit(self.fit, &mut self.game_size, self.size, display, stage);
     }
 
     /// Frames presented so far.
