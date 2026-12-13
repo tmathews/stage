@@ -14,15 +14,33 @@
 //! | [`theme`] | Colours and sizes |
 //! | [`paint`] | Boxes, text and marks, snapped to screen pixels |
 //! | [`widgets`] | How each widget looks in each state |
+//! | [`Ui`], [`Frame`] | Widgets laid out and responding, frame by frame |
+//!
+//! ```no_run
+//! # fn f(stage: &mut stage::Stage<u8>, ui: &mut stage_ui::Ui) {
+//! # let (mut roughness, mut name) = (0.5, String::new());
+//! let mut f = ui.frame(stage);
+//! f.begin_region(stage_ui::Rect::new(0.0, 0.0, 320.0, 600.0));
+//! if f.begin_panel("Material") {
+//!     f.slider("Roughness", &mut roughness, 0.0, 1.0);
+//!     f.text("Name", &mut name);
+//!     f.end_panel();
+//! }
+//! f.end_region();
+//! f.finish();
+//! # }
+//! ```
 
 mod color;
 pub mod paint;
 pub mod theme;
+mod ui;
 pub mod widgets;
 
 pub use color::Color;
 pub use paint::{joined_column, joined_row, Painter, Rect};
 pub use theme::{Metrics, Theme, WidgetColors};
+pub use ui::{Frame, Id, Num, Ui};
 pub use widgets::State;
 
 use stage::{Engine, FontId};

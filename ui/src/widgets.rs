@@ -176,30 +176,44 @@ pub fn slider<A>(
 }
 
 /// Text to type into. While editing, `caret` is the byte index the caret
-/// sits before.
+/// sits before, and `selected` marks the whole text as chosen, to be
+/// replaced by what's typed.
 pub fn text_field<A>(
     p: &mut Painter<A>,
     r: Rect,
     corners: Corners,
     text: &str,
     caret: Option<usize>,
+    selected: bool,
     s: State,
 ) {
     let c = p.theme.text_field;
     body(p, r, &c, s, corners);
     let pad = p.theme.metrics.pad;
     let inner = Rect::new(r.x + pad, r.y, (r.w - 2.0 * pad).max(0.0), r.h);
+    let m = p.font_metrics();
+    let h = m.ascent + m.descent;
+    let top = r.y + (r.h - h) * 0.5;
+    if selected && s.active && !text.is_empty() {
+        let w = p.text_width(text);
+        let pick = p.theme.accent.with_alpha(0.55);
+        p.fill(Rect::new(inner.x, top, w, h), pick, 2.0, Corners::ALL);
+    }
     p.text(inner, text, text_of(&c, s), Align::Left);
-    if let Some(i) = caret.filter(|_| s.active) {
+    if let Some(i) = caret.filter(|_| s.active && !selected) {
         let before = &text[..i.min(text.len())];
         let before_w = p.text_width(before);
         let x = p.snap(inner.x + before_w);
-        let m = p.font_metrics();
-        let h = m.ascent + m.descent;
-        let top = r.y + (r.h - h) * 0.5;
         let w = p.hairline().max(1.0);
         p.fill(Rect::new(x, top, w, h), fade(c.item, s), 0.0, Corners::NONE);
     }
+}
+
+/// The box a text field's text sits in, for placing a caret by the
+/// pointer.
+pub fn text_inner<A>(p: &Painter<A>, r: Rect) -> Rect {
+    let pad = p.theme.metrics.pad;
+    Rect::new(r.x + pad, r.y, (r.w - 2.0 * pad).max(0.0), r.h)
 }
 
 /// A choice from a list: the chosen one's name, and a chevron to open it.
@@ -254,24 +268,12 @@ pub fn property<A>(p: &mut Painter<A>, r: Rect, label: &str) -> Rect {
 /// inset by twice the theme's gap at the top and sides; empty while
 /// folded.
 pub fn panel<A>(p: &mut Painter<A>, r: Rect, title: &str, open: bool, hover: bool) -> Rect {
-    let t = *p.theme;
-    let m = t.metrics;
+    let m = p.theme.metrics;
     let (header, rest) = r.cut_top(m.panel_header);
-    let corners = if open { Corners::TOP } else { Corners::ALL };
-    let head = if hover {
-        t.panel_header.shade(6)
-    } else {
-        t.panel_header
-    };
     if open {
-        p.fill(r, t.panel, m.panel_radius, Corners::ALL);
+        panel_body(p, r);
     }
-    p.fill(header, head, m.panel_radius, corners);
-    let cy = header.y + header.h * 0.5;
-    let cx = header.x + m.pad + 4.0;
-    p.chevron(cx, cy, m.row * 0.35, !open, t.text_dim);
-    let title_r = Rect::new(cx + m.pad + 2.0, header.y, header.w, header.h);
-    p.text(title_r, title, t.text, Align::Left);
+    panel_header(p, header, title, open, hover);
     if open {
         let pad = m.gap * 2.0;
         Rect::new(rest.x + pad, rest.y + pad, rest.w - pad * 2.0, rest.h - pad)
@@ -280,10 +282,34 @@ pub fn panel<A>(p: &mut Painter<A>, r: Rect, title: &str, open: bool, hover: boo
     }
 }
 
+/// A panel's background, header included, drawn beneath its header.
+pub fn panel_body<A>(p: &mut Painter<A>, r: Rect) {
+    let t = p.theme;
+    p.fill(r, t.panel, t.metrics.panel_radius, Corners::ALL);
+}
+
+/// A panel's header: a chevron saying whether it's open, and its title.
+pub fn panel_header<A>(p: &mut Painter<A>, header: Rect, title: &str, open: bool, hover: bool) {
+    let t = p.theme;
+    let m = t.metrics;
+    let corners = if open { Corners::TOP } else { Corners::ALL };
+    let head = if hover {
+        t.panel_header.shade(6)
+    } else {
+        t.panel_header
+    };
+    p.fill(header, head, m.panel_radius, corners);
+    let cy = header.y + header.h * 0.5;
+    let cx = header.x + m.pad + 4.0;
+    p.chevron(cx, cy, m.row * 0.35, !open, t.text_dim);
+    let title_r = Rect::new(cx + m.pad + 2.0, header.y, header.w, header.h);
+    p.text(title_r, title, t.text, Align::Left);
+}
+
 /// An area: a rounded region with a header bar along its top. Returns the
 /// header's box and the region's.
 pub fn area<A>(p: &mut Painter<A>, r: Rect) -> (Rect, Rect) {
-    let t = *p.theme;
+    let t = p.theme;
     let m = t.metrics;
     p.fill(r, t.region, m.panel_radius, Corners::ALL);
     let (header, body) = r.cut_top(m.area_header);
@@ -306,4 +332,63 @@ pub fn tab<A>(p: &mut Painter<A>, r: Rect, label: &str, chosen: bool, s: State) 
         p.fill(bar, c.item, 1.0, Corners::ALL);
     }
     p.text(r, label, text_of(&c, s), Align::Center);
+}
+
+/// An open menu's list: a shadowed box of rows, the hovered one lit and
+/// the chosen one marked.
+pub fn menu_list<A>(
+    p: &mut Painter<A>,
+    r: Rect,
+    options: &[&str],
+    hovered: Option<usize>,
+    chosen: usize,
+) {
+    let t = p.theme;
+    let m = t.metrics;
+    let c = t.menu;
+    let r = p.snap_rect(r);
+    p.draw(stage::Draw::Shadow {
+        x: r.x,
+        y: r.y + 2.0,
+        w: r.w,
+        h: r.h,
+        blur: 10.0,
+        color: 0x000000,
+        alpha: 0.5,
+    });
+    p.shaded(
+        r,
+        c.fill.shade(-4),
+        c.fill.shade(-4),
+        Some(c.outline),
+        m.radius,
+        Corners::ALL,
+    );
+    for (i, name) in options.iter().enumerate() {
+        let row = menu_row(r, i, m.row, m.gap);
+        if hovered == Some(i) {
+            p.fill(row, t.accent, m.radius, Corners::ALL);
+        }
+        let text = if hovered == Some(i) {
+            c.text_active
+        } else {
+            c.text
+        };
+        let inner = Rect::new(row.x + m.pad, row.y, row.w - m.pad * 2.0, row.h);
+        p.text(inner, name, text, Align::Left);
+        if i == chosen {
+            let side = m.row * 0.5;
+            p.check(
+                row.right() - m.pad - side * 0.5,
+                row.y + row.h * 0.5,
+                side,
+                text,
+            );
+        }
+    }
+}
+
+/// The `i`th row of a menu list in `r`.
+pub fn menu_row(r: Rect, i: usize, row: f32, gap: f32) -> Rect {
+    Rect::new(r.x + gap, r.y + gap + i as f32 * row, r.w - gap * 2.0, row)
 }

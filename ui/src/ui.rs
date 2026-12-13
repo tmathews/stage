@@ -1,0 +1,1084 @@
+//! The interface's state between frames, and the frame being built.
+//!
+//! Widgets are called each frame in the order they appear, and each call
+//! draws the widget and says what the user did to it. What must outlive a
+//! frame (the widget being pressed, a drag's start, text being typed, an
+//! open menu, folded panels) is kept in [`Ui`] by each widget's [`Id`].
+
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
+
+use stage::input::{Key, MouseButton};
+use stage::{Align, Corners, Engine, FontId};
+
+use crate::paint::{Painter, Rect};
+use crate::widgets::{self, State};
+use crate::Theme;
+
+/// How far the pointer moves, in app pixels, before a press on a number
+/// becomes a drag rather than a click.
+const DRAG_START: f32 = 3.0;
+
+/// A widget's name for its state between frames: its label, within the
+/// panels and scopes it's drawn in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Id(u64);
+
+impl Id {
+    const ROOT: Id = Id(0);
+
+    fn child(self, part: impl Hash) -> Id {
+        let mut h = DefaultHasher::new();
+        self.0.hash(&mut h);
+        part.hash(&mut h);
+        Id(h.finish())
+    }
+}
+
+/// How a number is changed and shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Num {
+    /// Change per app pixel dragged.
+    pub speed: f32,
+    pub min: f32,
+    pub max: f32,
+    /// What the arrows add, and what Ctrl snaps a drag to.
+    pub step: f32,
+    /// Digits after the point.
+    pub decimals: usize,
+    /// Shown after the value, such as " m" or "°".
+    pub unit: &'static str,
+}
+
+impl Default for Num {
+    fn default() -> Num {
+        Num {
+            speed: 0.01,
+            min: f32::NEG_INFINITY,
+            max: f32::INFINITY,
+            step: 0.1,
+            decimals: 3,
+            unit: "",
+        }
+    }
+}
+
+impl Num {
+    /// Within `min` and `max`.
+    pub fn range(min: f32, max: f32) -> Num {
+        Num {
+            min,
+            max,
+            ..Num::default()
+        }
+    }
+
+    fn show(&self, v: f32) -> String {
+        format!("{v:.*}{}", self.decimals, self.unit)
+    }
+
+    /// What's typed, as a number: its unit, if given, ignored.
+    fn parse(&self, s: &str) -> Option<f32> {
+        let s = s.trim();
+        let s = s.strip_suffix(self.unit.trim()).unwrap_or(s).trim();
+        s.parse::<f32>().ok().filter(|v| v.is_finite())
+    }
+}
+
+/// The pointer, buttons and keys as the interface reads them this frame.
+#[derive(Default)]
+struct Input {
+    x: f32,
+    y: f32,
+    down: bool,
+    pressed: bool,
+    released: bool,
+    text: String,
+    /// Presses and repeats, in order.
+    keys: Vec<Key>,
+    shift: bool,
+    ctrl: bool,
+}
+
+impl Input {
+    fn read<A>(e: &dyn Engine<A>) -> Input {
+        let d = e.devices();
+        let m = &d.mouse;
+        Input {
+            x: m.x,
+            y: m.y,
+            down: m.down(MouseButton::Left),
+            pressed: m.pressed(MouseButton::Left),
+            released: m.released(MouseButton::Left),
+            text: d.text.chars().filter(|c| !c.is_control()).collect(),
+            keys: d.repeats.clone(),
+            shift: d.key_down(Key::LeftShift) || d.key_down(Key::RightShift),
+            ctrl: d.key_down(Key::LeftCtrl) || d.key_down(Key::RightCtrl),
+        }
+    }
+
+    fn key(&self, k: Key) -> bool {
+        self.keys.contains(&k)
+    }
+}
+
+/// A drag in progress: where it started, and the value then.
+#[derive(Clone, Copy, Default)]
+struct Drag {
+    x: f32,
+    value: f32,
+    moved: bool,
+}
+
+/// Text being typed into a field.
+struct Edit {
+    id: Id,
+    text: String,
+    /// The byte the caret sits before.
+    caret: usize,
+    /// The whole text is chosen, so typing replaces it.
+    all: bool,
+}
+
+/// What became of an edit this frame.
+enum Typed {
+    Editing,
+    Done(String),
+    Cancelled,
+}
+
+/// An open menu, and where its list was last drawn.
+struct Menu {
+    id: Id,
+    list: Rect,
+    field: Rect,
+}
+
+/// The interface's state between frames.
+pub struct Ui {
+    pub theme: Theme,
+    font: FontId,
+    /// The widget being pressed or dragged, and whether it was drawn this
+    /// frame; one that stops being drawn lets go.
+    active: Option<Id>,
+    active_seen: bool,
+    drag: Drag,
+    edit: Option<Edit>,
+    edit_seen: bool,
+    menu: Option<Menu>,
+    menu_seen: bool,
+    folded: HashSet<Id>,
+}
+
+impl Ui {
+    /// An interface in `theme`, its typeface loaded into `engine`.
+    pub fn new<A>(engine: &mut dyn Engine<A>, theme: Theme) -> Result<Ui, String> {
+        Ok(Ui {
+            theme,
+            font: crate::font(engine)?,
+            active: None,
+            active_seen: false,
+            drag: Drag::default(),
+            edit: None,
+            edit_seen: false,
+            menu: None,
+            menu_seen: false,
+            folded: HashSet::new(),
+        })
+    }
+
+    /// Start this frame's interface. Draw it through the frame, then
+    /// [`Frame::finish`] hands its draws to `engine`.
+    pub fn frame<'a, A>(&'a mut self, engine: &'a mut dyn Engine<A>) -> Frame<'a, A> {
+        let input = Input::read(engine);
+        let p = Painter::new(engine, self.theme, self.font);
+        self.active_seen = false;
+        self.edit_seen = false;
+        self.menu_seen = false;
+        Frame {
+            ui: self,
+            p,
+            input,
+            regions: Vec::new(),
+            ids: vec![Id::ROOT],
+            slots: VecDeque::new(),
+            panels: Vec::new(),
+            over: false,
+        }
+    }
+
+    /// Whether text is being typed into a field, so the game can leave
+    /// the keyboard to it.
+    pub fn typing(&self) -> bool {
+        self.edit.is_some()
+    }
+}
+
+/// A box widgets are laid out down, and how far down they've reached.
+struct Region {
+    r: Rect,
+    y: f32,
+}
+
+/// A panel being filled: where its background goes once its height is
+/// known.
+struct OpenPanel {
+    mark: usize,
+    top: f32,
+    x: f32,
+    w: f32,
+}
+
+/// What the pointer did to a widget this frame.
+#[derive(Clone, Copy, Default)]
+struct Response {
+    hover: bool,
+    pressed: bool,
+    held: bool,
+    released: bool,
+    clicked: bool,
+}
+
+/// One frame of the interface: widgets laid out in rows down regions.
+pub struct Frame<'a, A> {
+    ui: &'a mut Ui,
+    p: Painter<'a, A>,
+    input: Input,
+    regions: Vec<Region>,
+    ids: Vec<Id>,
+    /// Boxes set aside for the next widgets, by [`Frame::row`] and
+    /// [`Frame::column`], with the corners each rounds.
+    slots: VecDeque<(Rect, Corners)>,
+    panels: Vec<OpenPanel>,
+    /// Whether the pointer is over the interface.
+    over: bool,
+}
+
+impl<'a, A> Frame<'a, A> {
+    /// The painter, for drawing what the widgets don't cover.
+    pub fn painter(&mut self) -> &mut Painter<'a, A> {
+        &mut self.p
+    }
+
+    /// Whether the pointer is over the interface, or it holds the pointer
+    /// or keyboard, so the game should leave them be.
+    pub fn wants_input(&self) -> bool {
+        self.over || self.ui.active.is_some() || self.ui.edit.is_some() || self.ui.menu.is_some()
+    }
+
+    /// Hand the frame's draws to the engine, and let go of whatever
+    /// wasn't drawn this frame.
+    pub fn finish(self) {
+        let ui = self.ui;
+        if !ui.active_seen {
+            ui.active = None;
+        }
+        if !ui.edit_seen {
+            ui.edit = None;
+        }
+        if !ui.menu_seen {
+            ui.menu = None;
+        }
+        self.p.finish();
+    }
+
+    // Layout.
+
+    /// Lay widgets out down `r` until [`Frame::end_region`].
+    pub fn begin_region(&mut self, r: Rect) {
+        if r.contains(self.input.x, self.input.y) {
+            self.over = true;
+        }
+        self.regions.push(Region { r, y: r.y });
+    }
+
+    pub fn end_region(&mut self) {
+        self.regions.pop();
+    }
+
+    /// Name the widgets that follow within `part` as well as their
+    /// labels, for widgets sharing a label: one per item in a list.
+    pub fn push_id(&mut self, part: impl Hash) {
+        let id = self.id_of(part);
+        self.ids.push(id);
+    }
+
+    pub fn pop_id(&mut self) {
+        if self.ids.len() > 1 {
+            self.ids.pop();
+        }
+    }
+
+    fn id_of(&self, part: impl Hash) -> Id {
+        self.ids.last().copied().unwrap_or(Id::ROOT).child(part)
+    }
+
+    fn region(&mut self) -> &mut Region {
+        if self.regions.is_empty() {
+            self.regions.push(Region {
+                r: Rect::new(0.0, 0.0, 0.0, 0.0),
+                y: 0.0,
+            });
+        }
+        self.regions.last_mut().expect("a region")
+    }
+
+    /// The next row's box, down the current region.
+    fn next_row(&mut self, h: f32) -> Rect {
+        let gap = self.p.theme.metrics.gap;
+        let reg = self.region();
+        let r = Rect::new(reg.r.x, reg.y, reg.r.w, h);
+        reg.y += h + gap;
+        r
+    }
+
+    /// A wider gap before the next row.
+    pub fn space(&mut self) {
+        let gap = self.p.theme.metrics.gap;
+        self.region().y += gap * 2.0;
+    }
+
+    /// The next `n` widgets share one row, joined, under `label`.
+    pub fn row(&mut self, label: &str, n: usize) {
+        let row = self.p.theme.metrics.row;
+        let r = self.next_row(row);
+        let field = widgets::property(&mut self.p, r, label);
+        let cols = self.p.join_columns(field, n);
+        for (i, c) in cols.into_iter().enumerate() {
+            self.slots.push_back((c, crate::joined_row(i, n)));
+        }
+    }
+
+    /// The next `n` widgets stack in joined rows, `label` beside the first.
+    pub fn column(&mut self, label: &str, n: usize) {
+        let row = self.p.theme.metrics.row;
+        let r = self.next_row(row * n as f32);
+        let field = widgets::property(&mut self.p, Rect::new(r.x, r.y, r.w, row), label);
+        let field = Rect::new(field.x, r.y, field.w, r.h);
+        let rows = self.p.join_rows(field, n, row);
+        for (i, c) in rows.into_iter().enumerate() {
+            self.slots.push_back((c, crate::joined_column(i, n)));
+        }
+    }
+
+    /// A widget's box and corners: the next slot set aside, with `label`
+    /// inside it; or a row of its own, with `label` beside it.
+    fn place<'l>(&mut self, label: &'l str) -> (Rect, Corners, &'l str) {
+        if let Some((r, c)) = self.slots.pop_front() {
+            return (r, c, label);
+        }
+        let row = self.p.theme.metrics.row;
+        let r = self.next_row(row);
+        let field = widgets::property(&mut self.p, r, label);
+        (field, Corners::ALL, "")
+    }
+
+    // Interaction.
+
+    /// Whether an open menu's list covers the pointer, so what's beneath
+    /// it can't take it.
+    fn covered(&self) -> bool {
+        self.ui
+            .menu
+            .as_ref()
+            .is_some_and(|m| m.list.contains(self.input.x, self.input.y))
+    }
+
+    fn interact(&mut self, id: Id, r: Rect) -> Response {
+        let inside = r.contains(self.input.x, self.input.y) && !self.covered();
+        if self.ui.active == Some(id) {
+            self.ui.active_seen = true;
+        }
+        let free = self.ui.active.is_none() || self.ui.active == Some(id);
+        let mut resp = Response {
+            hover: inside && free,
+            ..Response::default()
+        };
+        if resp.hover && self.input.pressed && self.ui.active.is_none() {
+            self.ui.active = Some(id);
+            self.ui.active_seen = true;
+            resp.pressed = true;
+        }
+        if self.ui.active == Some(id) {
+            resp.held = true;
+            if self.input.released || !self.input.down {
+                resp.released = true;
+                resp.clicked = inside;
+                self.ui.active = None;
+            }
+        }
+        resp
+    }
+
+    fn state(resp: Response) -> State {
+        State {
+            hover: resp.hover || resp.held,
+            active: resp.held && resp.hover,
+            disabled: false,
+        }
+    }
+
+    // Widgets.
+
+    /// A line of text.
+    pub fn label(&mut self, text: &str) {
+        let row = self.p.theme.metrics.row;
+        let r = self.next_row(row);
+        let color = self.p.theme.text;
+        self.p.text(r, text, color, Align::Left);
+    }
+
+    /// A button: true on the frame it's clicked.
+    pub fn button(&mut self, text: &str) -> bool {
+        let id = self.id_of(text);
+        let (r, corners, _) = self.place("");
+        let resp = self.interact(id, r);
+        widgets::button(&mut self.p, r, corners, text, Self::state(resp));
+        resp.clicked
+    }
+
+    /// A button that stays down while `on`: true when clicked, having
+    /// flipped `on`.
+    pub fn toggle(&mut self, text: &str, on: &mut bool) -> bool {
+        let id = self.id_of(text);
+        let (r, corners, _) = self.place("");
+        let resp = self.interact(id, r);
+        if resp.clicked {
+            *on = !*on;
+        }
+        widgets::toggle(&mut self.p, r, corners, text, *on, Self::state(resp));
+        resp.clicked
+    }
+
+    /// One of `options`, as a row of joined toggles under `label`: true
+    /// when the choice changes.
+    pub fn choice(&mut self, label: &str, chosen: &mut usize, options: &[&str]) -> bool {
+        self.push_id(label);
+        self.row(label, options.len());
+        let mut changed = false;
+        for (i, name) in options.iter().enumerate() {
+            let mut on = *chosen == i;
+            if self.toggle(name, &mut on) && *chosen != i {
+                *chosen = i;
+                changed = true;
+            }
+        }
+        self.pop_id();
+        changed
+    }
+
+    /// A box to tick: true when clicked, having flipped `on`.
+    pub fn checkbox(&mut self, text: &str, on: &mut bool) -> bool {
+        let id = self.id_of(text);
+        let (r, _, _) = self.place("");
+        let resp = self.interact(id, r);
+        if resp.clicked {
+            *on = !*on;
+        }
+        let s = State {
+            hover: resp.hover,
+            active: false,
+            disabled: false,
+        };
+        widgets::checkbox(&mut self.p, r, text, *on, s);
+        resp.clicked
+    }
+
+    /// A number: dragged sideways to change it, clicked to type it, or
+    /// stepped by the arrows at its ends. Shift drags finely and Ctrl
+    /// snaps to steps. True when it changes.
+    pub fn number(&mut self, label: &str, v: &mut f32, n: Num) -> bool {
+        let id = self.id_of(label);
+        let (r, corners, inner) = self.place(label);
+        self.drag_number(id, r, corners, inner, v, n, None)
+    }
+
+    /// A number within `min` and `max`, drawn as a bar filled to it.
+    pub fn slider(&mut self, label: &str, v: &mut f32, min: f32, max: f32) -> bool {
+        let id = self.id_of(label);
+        let (r, corners, inner) = self.place(label);
+        let n = Num {
+            speed: (max - min) / r.w.max(1.0),
+            step: (max - min) / 100.0,
+            ..Num::range(min, max)
+        };
+        self.drag_number(id, r, corners, inner, v, n, Some((min, max)))
+    }
+
+    /// Three numbers in a joined column under `label`, as X, Y and Z.
+    pub fn vector(&mut self, label: &str, v: &mut [f32; 3], n: Num) -> bool {
+        self.push_id(label);
+        self.column(label, 3);
+        let mut changed = false;
+        for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
+            changed |= self.number(axis, &mut v[i], n);
+        }
+        self.pop_id();
+        changed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drag_number(
+        &mut self,
+        id: Id,
+        r: Rect,
+        corners: Corners,
+        inner: &str,
+        v: &mut f32,
+        n: Num,
+        bar: Option<(f32, f32)>,
+    ) -> bool {
+        if self.editing(id) {
+            return match self.type_into(id, r, corners) {
+                Typed::Done(s) => match n.parse(&s) {
+                    Some(x) => {
+                        let x = x.clamp(n.min, n.max);
+                        let changed = x != *v;
+                        *v = x;
+                        changed
+                    }
+                    None => false,
+                },
+                _ => false,
+            };
+        }
+        let resp = self.interact(id, r);
+        let mut changed = false;
+        if resp.pressed {
+            self.ui.drag = Drag {
+                x: self.input.x,
+                value: *v,
+                moved: false,
+            };
+        }
+        if resp.held && !resp.released {
+            let dx = self.input.x - self.ui.drag.x;
+            if dx.abs() > DRAG_START {
+                self.ui.drag.moved = true;
+            }
+            if self.ui.drag.moved {
+                let fine = if self.input.shift { 0.1 } else { 1.0 };
+                let mut x = self.ui.drag.value + dx * n.speed * fine;
+                if self.input.ctrl && n.step > 0.0 {
+                    x = (x / n.step).round() * n.step;
+                }
+                let x = x.clamp(n.min, n.max);
+                if x != *v {
+                    *v = x;
+                    changed = true;
+                }
+            }
+        }
+        if resp.clicked && !self.ui.drag.moved {
+            let ends = self.p.theme.metrics.row * 0.75;
+            let step = if bar.is_none() && self.input.x < r.x + ends {
+                -n.step
+            } else if bar.is_none() && self.input.x > r.right() - ends {
+                n.step
+            } else {
+                0.0
+            };
+            if step != 0.0 {
+                *v = (*v + step).clamp(n.min, n.max);
+                changed = true;
+            } else {
+                self.start_edit(id, format!("{:.*}", n.decimals, *v));
+            }
+        }
+        let dragging = resp.held && self.ui.drag.moved;
+        let s = State {
+            hover: (resp.hover || resp.held) && !dragging,
+            active: false,
+            disabled: false,
+        };
+        let shown = n.show(*v);
+        match bar {
+            Some((min, max)) => {
+                let f = (*v - min) / (max - min).max(f32::EPSILON);
+                widgets::slider(&mut self.p, r, corners, inner, &shown, f, s);
+            }
+            None => widgets::number(&mut self.p, r, corners, inner, &shown, s),
+        }
+        changed
+    }
+
+    /// A line of text to edit: true when an edit is confirmed with Enter
+    /// or a click elsewhere, having changed `text`. Escape cancels.
+    pub fn text(&mut self, label: &str, text: &mut String) -> bool {
+        let id = self.id_of(label);
+        let (r, corners, _) = self.place(label);
+        if self.editing(id) {
+            return match self.type_into(id, r, corners) {
+                Typed::Done(s) => {
+                    let changed = s != *text;
+                    *text = s;
+                    changed
+                }
+                _ => false,
+            };
+        }
+        let resp = self.interact(id, r);
+        if resp.clicked {
+            self.start_edit(id, text.clone());
+            if let Some(e) = &mut self.ui.edit {
+                e.all = false;
+                e.caret = caret_at(&mut self.p, r, &e.text, self.input.x);
+            }
+        }
+        let s = Self::state(resp);
+        widgets::text_field(&mut self.p, r, corners, text, None, false, s);
+        false
+    }
+
+    fn editing(&mut self, id: Id) -> bool {
+        let on = self.ui.edit.as_ref().is_some_and(|e| e.id == id);
+        if on {
+            self.ui.edit_seen = true;
+        }
+        on
+    }
+
+    fn start_edit(&mut self, id: Id, text: String) {
+        self.ui.edit = Some(Edit {
+            id,
+            caret: text.len(),
+            text,
+            all: true,
+        });
+        self.ui.edit_seen = true;
+    }
+
+    /// Apply this frame's typing to the edit in `r`, and draw it.
+    fn type_into(&mut self, id: Id, r: Rect, corners: Corners) -> Typed {
+        let inside = r.contains(self.input.x, self.input.y);
+        let input = &self.input;
+        let Some(e) = self.ui.edit.as_mut().filter(|e| e.id == id) else {
+            return Typed::Cancelled;
+        };
+        let mut done = None;
+        if input.pressed && !inside {
+            done = Some(Typed::Done(e.text.clone()));
+        } else if input.pressed {
+            e.all = false;
+            e.caret = caret_at(&mut self.p, r, &e.text, input.x);
+        }
+        if !input.text.is_empty() {
+            if e.all {
+                e.text.clear();
+                e.caret = 0;
+                e.all = false;
+            }
+            e.text.insert_str(e.caret, &input.text);
+            e.caret += input.text.len();
+        }
+        for &k in &input.keys {
+            match k {
+                Key::Enter | Key::PadEnter | Key::Tab => {
+                    done = Some(Typed::Done(e.text.clone()));
+                }
+                Key::Escape => done = Some(Typed::Cancelled),
+                Key::A if input.ctrl => e.all = true,
+                Key::Backspace | Key::Delete if e.all => {
+                    e.text.clear();
+                    e.caret = 0;
+                    e.all = false;
+                }
+                Key::Backspace => {
+                    if let Some(c) = e.text[..e.caret].chars().next_back() {
+                        e.caret -= c.len_utf8();
+                        e.text.remove(e.caret);
+                    }
+                }
+                Key::Delete => {
+                    if e.caret < e.text.len() {
+                        e.text.remove(e.caret);
+                    }
+                }
+                Key::Left => {
+                    if e.all {
+                        e.caret = 0;
+                    } else if let Some(c) = e.text[..e.caret].chars().next_back() {
+                        e.caret -= c.len_utf8();
+                    }
+                    e.all = false;
+                }
+                Key::Right => {
+                    if e.all {
+                        e.caret = e.text.len();
+                    } else if let Some(c) = e.text[e.caret..].chars().next() {
+                        e.caret += c.len_utf8();
+                    }
+                    e.all = false;
+                }
+                Key::Home => {
+                    e.caret = 0;
+                    e.all = false;
+                }
+                Key::End => {
+                    e.caret = e.text.len();
+                    e.all = false;
+                }
+                _ => {}
+            }
+        }
+        let (text, caret, all) = (e.text.clone(), e.caret, e.all);
+        if done.is_some() {
+            self.ui.edit = None;
+        }
+        widgets::text_field(
+            &mut self.p,
+            r,
+            corners,
+            &text,
+            Some(caret),
+            all,
+            State::ACTIVE,
+        );
+        done.unwrap_or(Typed::Editing)
+    }
+
+    /// One of `options`, chosen from a list that opens over everything:
+    /// true when the choice changes.
+    pub fn menu(&mut self, label: &str, chosen: &mut usize, options: &[&str]) -> bool {
+        let id = self.id_of(label);
+        let (r, corners, _) = self.place(label);
+        let m = self.p.theme.metrics;
+        let open = self.ui.menu.as_ref().is_some_and(|m| m.id == id);
+        let over_field = r.contains(self.input.x, self.input.y) && !self.covered();
+        // Opens on press, so a drag down the list and a release picks.
+        if !open && over_field && self.input.pressed && self.ui.active.is_none() {
+            let h = options.len() as f32 * m.row + m.gap * 2.0;
+            let list = Rect::new(r.x, r.bottom() + 2.0, r.w, h);
+            self.ui.menu = Some(Menu { id, list, field: r });
+        }
+        let mut changed = false;
+        let hover = over_field && self.ui.active.is_none();
+        let s = State {
+            hover,
+            active: self.ui.menu.as_ref().is_some_and(|m| m.id == id),
+            disabled: false,
+        };
+        let current = options.get(*chosen).copied().unwrap_or("");
+        widgets::menu(&mut self.p, r, corners, current, s);
+
+        let Some(menu) = self.ui.menu.as_ref().filter(|m| m.id == id) else {
+            return false;
+        };
+        self.ui.menu_seen = true;
+        let (list, field) = (menu.list, menu.field);
+        let (x, y) = (self.input.x, self.input.y);
+        let hovered =
+            (0..options.len()).find(|&i| widgets::menu_row(list, i, m.row, m.gap).contains(x, y));
+        let mut close = self.input.key(Key::Escape);
+        if self.input.released {
+            if let Some(i) = hovered {
+                changed = *chosen != i;
+                *chosen = i;
+                close = true;
+            } else if !field.contains(x, y) {
+                close = true;
+            }
+        }
+        if self.input.pressed && !list.contains(x, y) && !field.contains(x, y) {
+            close = true;
+        }
+        if list.contains(x, y) {
+            self.over = true;
+        }
+        self.p.set_on_top(true);
+        widgets::menu_list(&mut self.p, list, options, hovered, *chosen);
+        self.p.set_on_top(false);
+        if close {
+            self.ui.menu = None;
+        }
+        changed
+    }
+
+    /// A panel: a titled box that folds away when its header is clicked.
+    /// True while open, when its rows follow and [`Frame::end_panel`]
+    /// closes it.
+    pub fn begin_panel(&mut self, title: &str) -> bool {
+        let id = self.id_of(title);
+        let m = self.p.theme.metrics;
+        let mark = self.p.mark();
+        let reg = self.region();
+        let (x, top, w) = (reg.r.x, reg.y, reg.r.w);
+        let header = Rect::new(x, top, w, m.panel_header);
+        let resp = self.interact(id, header);
+        if resp.clicked && !self.ui.folded.remove(&id) {
+            self.ui.folded.insert(id);
+        }
+        let open = !self.ui.folded.contains(&id);
+        widgets::panel_header(&mut self.p, header, title, open, resp.hover);
+        if !open {
+            self.region().y = top + m.panel_header + m.gap * 2.0;
+            return false;
+        }
+        let pad = m.gap * 2.0;
+        let body = Rect::new(x + pad, top + m.panel_header + pad, w - pad * 2.0, 0.0);
+        self.regions.push(Region { r: body, y: body.y });
+        self.panels.push(OpenPanel { mark, top, x, w });
+        self.ids.push(id);
+        true
+    }
+
+    /// Close the panel [`Frame::begin_panel`] opened, drawing its
+    /// background now its height is known.
+    pub fn end_panel(&mut self) {
+        let Some(panel) = self.panels.pop() else {
+            return;
+        };
+        self.pop_id();
+        let m = self.p.theme.metrics;
+        let bottom = self.regions.pop().map_or(panel.top, |r| r.y) + m.gap;
+        let r = Rect::new(panel.x, panel.top, panel.w, bottom - panel.top);
+        self.p.insert_at(panel.mark, |p| widgets::panel_body(p, r));
+        self.region().y = bottom + m.gap * 2.0;
+    }
+}
+
+/// The byte nearest `x` in `text` as a field in `r` shows it.
+fn caret_at<A>(p: &mut Painter<A>, r: Rect, text: &str, x: f32) -> usize {
+    let inner = widgets::text_inner(p, r);
+    let mut label = stage::Label::new(text, 0.0, 0.0, p.theme.metrics.text_size, 0);
+    label.font = Some(p.font);
+    p.engine().measure(&label).index_at(x - inner.x, 0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stage::input::InputEvent;
+    use stage::{Config, Filter, Fit, Stage, Vfs};
+
+    const CONFIG: Config<u8> = Config {
+        title: "test",
+        app_id: "stage.ui-test",
+        window: (640, 480),
+        fit: Fit::Window,
+        width: 640.0,
+        height: 480.0,
+        clear: [0.0; 4],
+        filter: Filter::Linear,
+        images: "images",
+        audio: "audio",
+        font: None,
+        fallback_fonts: &[],
+        volume: 1.0,
+        bindings: |_| {},
+        quit: &[],
+    };
+
+    /// A window-less engine and an interface on it.
+    fn setup() -> (Stage<u8>, Ui) {
+        let mut stage = Stage::new(&CONFIG, Vfs::new(), false);
+        let ui = Ui::new(&mut stage, Theme::dark()).unwrap();
+        (stage, ui)
+    }
+
+    /// Feed `events`, then lay out one frame with `build`.
+    fn frame(
+        stage: &mut Stage<u8>,
+        ui: &mut Ui,
+        events: &[InputEvent],
+        build: impl FnOnce(&mut Frame<u8>),
+    ) {
+        for e in events {
+            stage.devices.apply(e);
+        }
+        let mut f = ui.frame(stage);
+        f.begin_region(Rect::new(0.0, 0.0, 300.0, 600.0));
+        build(&mut f);
+        f.end_region();
+        f.finish();
+        stage.end_tick();
+        stage.clear_draws();
+    }
+
+    fn to(x: f32, y: f32) -> InputEvent {
+        InputEvent::MouseMove { x, y }
+    }
+
+    fn button(down: bool) -> InputEvent {
+        InputEvent::MouseButton {
+            button: MouseButton::Left,
+            down,
+        }
+    }
+
+    fn key(key: Key) -> [InputEvent; 2] {
+        [
+            InputEvent::Key { key, down: true },
+            InputEvent::Key { key, down: false },
+        ]
+    }
+
+    /// A point in the first row's field.
+    const FIELD: (f32, f32) = (200.0, 10.0);
+
+    #[test]
+    fn dragging_a_number_moves_it_by_the_distance() {
+        let (mut stage, mut ui) = setup();
+        let mut v = 1.0;
+        let n = Num::default();
+        let mut run = |stage: &mut Stage<u8>, ev: &[InputEvent], v: &mut f32| {
+            frame(stage, &mut ui, ev, |f| {
+                f.number("Speed", v, n);
+            });
+        };
+        run(&mut stage, &[to(FIELD.0, FIELD.1), button(true)], &mut v);
+        run(&mut stage, &[to(FIELD.0 + 50.0, FIELD.1)], &mut v);
+        assert!((v - 1.5).abs() < 1e-4, "{v}");
+        run(&mut stage, &[button(false)], &mut v);
+        // Let go, the pointer moving no longer changes it.
+        run(&mut stage, &[to(FIELD.0 + 90.0, FIELD.1)], &mut v);
+        assert!((v - 1.5).abs() < 1e-4, "{v}");
+        assert!(ui.edit.is_none(), "a drag doesn't start typing");
+    }
+
+    #[test]
+    fn clicking_a_number_types_into_it() {
+        let (mut stage, mut ui) = setup();
+        let mut v = 1.0;
+        let n = Num::range(0.0, 10.0);
+        let run = |stage: &mut Stage<u8>, ui: &mut Ui, ev: &[InputEvent], v: &mut f32| {
+            frame(stage, ui, ev, |f| {
+                f.number("Speed", v, n);
+            });
+        };
+        run(
+            &mut stage,
+            &mut ui,
+            &[to(FIELD.0, FIELD.1), button(true), button(false)],
+            &mut v,
+        );
+        assert!(ui.edit.as_ref().is_some_and(|e| e.all && e.text == "1.000"));
+        // Typing replaces it all; the value waits for Enter.
+        run(
+            &mut stage,
+            &mut ui,
+            &[InputEvent::Text("42".into())],
+            &mut v,
+        );
+        assert_eq!(v, 1.0);
+        run(&mut stage, &mut ui, &key(Key::Enter), &mut v);
+        assert_eq!(v, 10.0, "clamped to the range");
+        assert!(ui.edit.is_none());
+
+        // Escape leaves it as it was.
+        run(&mut stage, &mut ui, &[button(true), button(false)], &mut v);
+        run(&mut stage, &mut ui, &[InputEvent::Text("3".into())], &mut v);
+        run(&mut stage, &mut ui, &key(Key::Escape), &mut v);
+        assert_eq!(v, 10.0);
+    }
+
+    #[test]
+    fn a_text_field_edits_at_its_caret() {
+        let (mut stage, mut ui) = setup();
+        let mut s = String::from("abc");
+        let run = |stage: &mut Stage<u8>, ui: &mut Ui, ev: &[InputEvent], s: &mut String| {
+            let mut changed = false;
+            frame(stage, ui, ev, |f| changed = f.text("Name", s));
+            changed
+        };
+        // A click past the end puts the caret there.
+        run(
+            &mut stage,
+            &mut ui,
+            &[to(290.0, 10.0), button(true), button(false)],
+            &mut s,
+        );
+        assert_eq!(ui.edit.as_ref().map(|e| e.caret), Some(3));
+        let held = [
+            InputEvent::Key {
+                key: Key::Backspace,
+                down: true,
+            },
+            InputEvent::Key {
+                key: Key::Backspace,
+                down: true,
+            },
+        ];
+        run(&mut stage, &mut ui, &held, &mut s);
+        run(&mut stage, &mut ui, &[InputEvent::Text("z".into())], &mut s);
+        assert_eq!(ui.edit.as_ref().map(|e| e.text.as_str()), Some("az"));
+        // A click elsewhere confirms it.
+        let changed = run(
+            &mut stage,
+            &mut ui,
+            &[to(10.0, 300.0), button(true)],
+            &mut s,
+        );
+        assert!(changed);
+        assert_eq!(s, "az");
+    }
+
+    #[test]
+    fn a_menu_opens_on_press_and_picks_on_release() {
+        let (mut stage, mut ui) = setup();
+        let mut chosen = 0;
+        let options = ["One", "Two", "Three"];
+        let run = |stage: &mut Stage<u8>, ui: &mut Ui, ev: &[InputEvent], c: &mut usize| {
+            frame(stage, ui, ev, |f| {
+                f.menu("Pick", c, &options);
+            });
+        };
+        run(
+            &mut stage,
+            &mut ui,
+            &[to(FIELD.0, FIELD.1), button(true)],
+            &mut chosen,
+        );
+        let list = ui.menu.as_ref().map(|m| m.list).expect("open");
+        let m = ui.theme.metrics;
+        let third = widgets::menu_row(list, 2, m.row, m.gap);
+        let (x, y) = (third.x + 5.0, third.y + 5.0);
+        run(&mut stage, &mut ui, &[to(x, y), button(false)], &mut chosen);
+        assert_eq!(chosen, 2);
+        assert!(ui.menu.is_none());
+    }
+
+    #[test]
+    fn a_panel_folds_and_its_rows_go() {
+        let (mut stage, mut ui) = setup();
+        let mut on = false;
+        let mut below = 0.0;
+        let mut run = |stage: &mut Stage<u8>, ui: &mut Ui, ev: &[InputEvent], on: &mut bool| {
+            frame(stage, ui, ev, |f| {
+                if f.begin_panel("Panel") {
+                    f.checkbox("Thing", on);
+                    f.end_panel();
+                }
+                below = f.region().y;
+            });
+            below
+        };
+        let open = run(&mut stage, &mut ui, &[], &mut on);
+        let header = ui.theme.metrics.panel_header;
+        let folded = run(
+            &mut stage,
+            &mut ui,
+            &[to(50.0, header * 0.5), button(true), button(false)],
+            &mut on,
+        );
+        assert!(folded < open, "{folded} {open}");
+        assert!(!on);
+    }
+
+    #[test]
+    fn a_widget_not_drawn_lets_go_of_the_pointer() {
+        let (mut stage, mut ui) = setup();
+        frame(
+            &mut stage,
+            &mut ui,
+            &[to(FIELD.0, FIELD.1), button(true)],
+            |f| {
+                f.button("Gone");
+            },
+        );
+        assert!(ui.active.is_some());
+        frame(&mut stage, &mut ui, &[], |_| {});
+        assert!(ui.active.is_none());
+    }
+}

@@ -89,7 +89,7 @@ fn vector(
 }
 
 fn properties(p: &mut Painter<Action>, body: Rect) {
-    let t = *p.theme;
+    let t = p.theme;
     let m = t.metrics;
     let tabs_w = m.row + 8.0;
     let (tabs, content) = body.cut_left(tabs_w);
@@ -138,7 +138,7 @@ fn properties(p: &mut Painter<Action>, body: Rect) {
         let field = widgets::property(p, r, if i == 0 { "Scale" } else { "" });
         let corners = joined_column(i, 3);
         if i == 1 {
-            widgets::text_field(p, field, corners, "1.5", Some(3), State::ACTIVE);
+            widgets::text_field(p, field, corners, "1.5", Some(3), false, State::ACTIVE);
         } else {
             widgets::number(p, field, corners, ["X", "Y", "Z"][i], "1.000", State::IDLE);
         }
@@ -180,7 +180,15 @@ fn properties(p: &mut Painter<Action>, body: Rect) {
     let field = widgets::property(p, rows.next(), "Surface");
     widgets::menu(p, field, Corners::ALL, "Brushed steel", State::HOVER);
     let field = widgets::property(p, rows.next(), "Name");
-    widgets::text_field(p, field, Corners::ALL, "Hull plating", None, State::IDLE);
+    widgets::text_field(
+        p,
+        field,
+        Corners::ALL,
+        "Hull plating",
+        None,
+        false,
+        State::IDLE,
+    );
     rows.space();
     let field = widgets::property(p, rows.next(), "Roughness");
     widgets::slider(p, field, Corners::ALL, "", "0.350", 0.35, State::IDLE);
@@ -203,7 +211,7 @@ fn properties(p: &mut Painter<Action>, body: Rect) {
 }
 
 fn viewport(p: &mut Painter<Action>, header: Rect, body: Rect) {
-    let t = *p.theme;
+    let t = p.theme;
     let m = t.metrics;
     let mut x = header.x + m.pad;
     for name in ["View", "Select", "Add", "Object"] {
@@ -245,7 +253,7 @@ fn draw(stage: &mut Stage<Action>, theme: &Theme, font: FontId) {
     let (w, h) = stage.size();
     let gap = theme.metrics.area_gap;
     let props_w = 340.0_f32.min(w * 0.5);
-    let mut p = Painter::new(stage, theme, font);
+    let mut p = Painter::new(stage, *theme, font);
     let screen = Rect::new(gap, gap, w - 2.0 * gap, h - 2.0 * gap);
     let (props, rest) = screen.cut_right(props_w);
     let view = Rect::new(rest.x, rest.y, rest.w - gap, rest.h);
@@ -256,6 +264,7 @@ fn draw(stage: &mut Stage<Action>, theme: &Theme, font: FontId) {
     let title = Rect::new(header.x + theme.metrics.pad, header.y, header.w, header.h);
     p.text(title, "Properties", theme.text, Align::Left);
     properties(&mut p, body);
+    p.finish();
 }
 
 fn main() -> ExitCode {

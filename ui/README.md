@@ -5,11 +5,52 @@ itself: level editors, tuning panels, debug views. A game adds it as its
 own dependency next to Stage.
 
 ```sh
-cargo run -p stage-ui --example mock
+cargo run -p stage-ui --example editor
 ```
 
-That opens a still editor with every widget in each of its states, for
-tuning the look. The `-` and `=` keys change the UI scale.
+That opens an editor whose panels move, turn, size and colour a box in a
+viewport. The `-` and `=` keys change the UI scale.
+
+| Example | Shows |
+| --- | --- |
+| `editor` | Every widget responding, laid out in folding panels |
+| `mock` | Every widget in each of its states, still, for tuning the look |
+
+## How It's Used
+
+Each frame, the game calls widgets in the order they appear, and each call
+draws its widget and returns what changed. What must last between frames,
+such as a drag or text being typed, is kept by the interface itself.
+
+```rust
+let mut f = ui.frame(&mut stage);
+f.begin_region(sidebar);
+if f.begin_panel("Material") {
+    f.slider("Roughness", &mut roughness, 0.0, 1.0);
+    f.text("Name", &mut name);
+    f.end_panel();
+}
+f.end_region();
+f.finish();
+```
+
+That draws a folding panel with a slider and a text field, editing the
+game's own values in place.
+
+| Widget | How It's Used |
+| --- | --- |
+| Number | Dragged sideways, typed after a click, stepped by its end arrows |
+| Slider | A number within limits, shown as a filled bar |
+| Text | Typed into after a click; Enter or a click elsewhere confirms it |
+| Menu | Opens a list on press; a release over a choice picks it |
+| Choice | Joined toggles, one of which is on |
+
+While a field is being typed into, `Ui::typing` is true, so a game can
+leave the keyboard to it. `Frame::wants_input` says the same of the
+pointer while it's over the interface.
+
+> [!NOTE]
+> Holding Shift drags a number finely, and Ctrl snaps it to its steps.
 
 ## Why It Exists
 

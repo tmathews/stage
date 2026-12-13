@@ -107,9 +107,17 @@ pub fn joined_column(i: usize, n: usize) -> Corners {
 }
 
 /// Draws the interface's parts for one frame.
+///
+/// Draws are kept until [`Painter::finish`] hands them to Stage, so a box
+/// can go in under parts already drawn once its size is known, such as a
+/// panel's background under its rows.
 pub struct Painter<'a, A> {
     engine: &'a mut dyn Engine<A>,
-    pub theme: &'a Theme,
+    pub theme: Theme,
+    draws: Vec<Draw>,
+    /// Draws over everything else, such as an open menu's list.
+    overlay: Vec<Draw>,
+    on_top: bool,
     pub font: FontId,
     metrics: FontMetrics,
     /// Screen pixels per app pixel.
@@ -117,12 +125,15 @@ pub struct Painter<'a, A> {
 }
 
 impl<'a, A> Painter<'a, A> {
-    pub fn new(engine: &'a mut dyn Engine<A>, theme: &'a Theme, font: FontId) -> Painter<'a, A> {
+    pub fn new(engine: &'a mut dyn Engine<A>, theme: Theme, font: FontId) -> Painter<'a, A> {
         let px = engine.pixel_scale().max(1e-3);
         let metrics = engine.font_metrics(Some(font), theme.metrics.text_size);
         Painter {
             engine,
             theme,
+            draws: Vec::new(),
+            overlay: Vec::new(),
+            on_top: false,
             font,
             metrics,
             px,
@@ -176,7 +187,42 @@ impl<'a, A> Painter<'a, A> {
     }
 
     pub fn draw(&mut self, draw: Draw) {
-        self.engine.draw(draw);
+        if self.on_top {
+            self.overlay.push(draw);
+        } else {
+            self.draws.push(draw);
+        }
+    }
+
+    /// Draw over everything else from now on, or go back beneath.
+    pub fn set_on_top(&mut self, on: bool) {
+        self.on_top = on;
+    }
+
+    /// Where the next draw goes, to put draws in under it later.
+    pub fn mark(&self) -> usize {
+        self.draws.len()
+    }
+
+    /// Put what `paint` draws in at `mark`, beneath what came after it.
+    pub fn insert_at(&mut self, mark: usize, paint: impl FnOnce(&mut Self)) {
+        let after = self.draws.split_off(mark.min(self.draws.len()));
+        let on_top = std::mem::replace(&mut self.on_top, false);
+        paint(self);
+        self.on_top = on_top;
+        self.draws.extend(after);
+    }
+
+    /// Hand the frame's draws to Stage, the overlay last.
+    pub fn finish(mut self) {
+        for d in self.draws.drain(..).chain(self.overlay.drain(..)) {
+            self.engine.draw(d);
+        }
+    }
+
+    /// The engine, for what the painter doesn't cover.
+    pub fn engine(&mut self) -> &mut dyn Engine<A> {
+        &mut *self.engine
     }
 
     /// A flat box.
@@ -197,7 +243,7 @@ impl<'a, A> Painter<'a, A> {
     ) {
         let r = self.snap_rect(r);
         let outline = outline.unwrap_or(Color(0));
-        self.engine.draw(Draw::RoundRect(RoundRect {
+        self.draw(Draw::RoundRect(RoundRect {
             x: r.x,
             y: r.y,
             w: r.w,
@@ -250,7 +296,7 @@ impl<'a, A> Painter<'a, A> {
         label.alpha = color.alpha();
         label.align = align;
         label.font = Some(self.font);
-        self.engine.draw(Draw::Label(label));
+        self.draw(Draw::Label(label));
     }
 
     /// How wide a line of text is.
@@ -266,7 +312,7 @@ impl<'a, A> Painter<'a, A> {
     }
 
     fn line(&mut self, a: [f32; 2], b: [f32; 2], width: f32, color: Color) {
-        self.engine.draw(Draw::Line {
+        self.draw(Draw::Line {
             from: a,
             to: b,
             width,
