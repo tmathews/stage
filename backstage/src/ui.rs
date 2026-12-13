@@ -1391,7 +1391,9 @@ impl<'a, A> Frame<'a, A> {
     /// pick, a click elsewhere or Escape.
     pub fn begin_menu_bar(&mut self, r: Rect) {
         self.ui.bar_seen = true;
-        let color = self.p.theme.area_header.shade(-5);
+        // The colour the areas rest on, so the bar and the gaps between
+        // areas are one surface.
+        let color = self.p.theme.background;
         self.p.fill(r, color, 0.0, Corners::NONE);
         if r.contains(self.input.x, self.input.y) {
             self.over = true;
