@@ -1,0 +1,1311 @@
+//! Single-pipeline 2D batch renderer. CPU-built quads, SDF rounded rects in
+//! the fragment shader, premultiplied blending. The draw API takes logical
+//! pixels and multiplies by the output scale when emitting vertices.
+
+use ash::vk;
+
+use crate::geom::{Point, Rect};
+use crate::gpu::pipeline::{self, Blend, PipelineBuilder, VertexLayout};
+use crate::gpu::upload::{self, Buffer, PendingUpload, Texture};
+use crate::FRAMES_IN_FLIGHT;
+
+static UI_VERT: &[u8] = include_bytes!("../shaders/ui.vert.spv");
+static UI_FRAG: &[u8] = include_bytes!("../shaders/ui.frag.spv");
+
+pub const MODE_SOLID: u32 = 0;
+pub const MODE_RRECT_FILL: u32 = 1;
+pub const MODE_RRECT_BORDER: u32 = 2;
+pub const MODE_GLYPH: u32 = 3;
+pub const MODE_IMAGE: u32 = 4;
+/// A full-screen texture sampled through a rounded-rect mask (via gl_FragCoord),
+/// for a rounded frosted backdrop with no inset gap.
+pub const MODE_IMAGE_RRECT: u32 = 5;
+/// An RGBA icon (premultiplied) multiplied by the vertex tint: a whitened
+/// monochrome icon takes the tint's colour; a colour icon (drawn white) keeps
+/// its own colours.
+pub const MODE_ICON: u32 = 6;
+/// A box blurred by a Gaussian: a drop shadow or a glow.
+pub const MODE_RRECT_SHADOW: u32 = 7;
+/// An arc of a ring with round ends: `extra` is the sine and cosine of half
+/// its sweep, its radius and half its width (physical px), `uv` the
+/// fragment about its centre with +y through the middle of the sweep.
+pub const MODE_ARC: u32 = 8;
+
+/// Descriptor sets per pool. Pools are added as needed, so this is a
+/// growth granularity rather than a cap.
+const POOL_SETS: u32 = 64;
+
+/// Anti-aliasing margin added around SDF quads, in physical pixels.
+const AA_MARGIN: f32 = 1.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rgba(pub [u8; 4]);
+
+impl Rgba {
+    pub const WHITE: Rgba = Rgba([255, 255, 255, 255]);
+
+    pub fn new(r: f32, g: f32, b: f32, a: f32) -> Rgba {
+        Rgba([
+            (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (a.clamp(0.0, 1.0) * 255.0).round() as u8,
+        ])
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Vertex {
+    pub pos: [f32; 2],
+    pub uv: [f32; 2],
+    pub color: [u8; 4],
+    pub mode: u32,
+    pub extra: [f32; 4],
+    /// A vertical fade, physical px: alpha rises from 0 at `mask[0]` to 1 at
+    /// `mask[1]`, and falls from 1 at `mask[2]` to 0 at `mask[3]`. See
+    /// [`DrawList::set_fade`].
+    pub mask: [f32; 4],
+}
+
+/// No fade: every row fully shown.
+const NO_MASK: [f32; 4] = [-1.0e6, -1.0e6, 1.0e6, 1.0e6];
+
+/// `a` toward `b` by `t` (0..1), channel by channel.
+pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    Rgba(std::array::from_fn(|i| {
+        (a.0[i] as f32 + (b.0[i] as f32 - a.0[i] as f32) * t).round() as u8
+    }))
+}
+
+/// How a registered texture is sampled when drawn at another size than its
+/// pixels. Linear suits photos, previews and anything scaled smoothly;
+/// nearest keeps pixel art's edges hard at any magnification (a game's
+/// sprites drawn at 3x).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Filter {
+    #[default]
+    Linear,
+    Nearest,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TexSlot {
+    Atlas,
+    /// A registered per-node texture (image preview), addressed by an opaque
+    /// id that indexes `TexSets::previews`. Keeps vk handles out of ui/model.
+    Tex(u32),
+    /// Offscreen canvas texture, composited by the overlay pass.
+    Scene,
+    /// Blurred toolbar band.
+    Blur,
+    /// RGBA icon atlas (SVG-rasterized).
+    Icons,
+}
+
+/// Descriptor sets for each slot a draw list may reference. Missing optional
+/// slots (and out-of-range preview ids) fall back to the atlas — harmless:
+/// nothing meaningful samples them.
+#[derive(Clone, Copy)]
+pub struct TexSets<'a> {
+    pub atlas: vk::DescriptorSet,
+    pub previews: &'a [vk::DescriptorSet],
+    pub scene: Option<vk::DescriptorSet>,
+    pub blur: Option<vk::DescriptorSet>,
+    pub icons: Option<vk::DescriptorSet>,
+}
+
+impl TexSets<'_> {
+    fn get(&self, slot: TexSlot) -> vk::DescriptorSet {
+        match slot {
+            TexSlot::Atlas => self.atlas,
+            TexSlot::Tex(i) => self.previews.get(i as usize).copied().unwrap_or(self.atlas),
+            TexSlot::Scene => self.scene.unwrap_or(self.atlas),
+            TexSlot::Blur => self.blur.unwrap_or(self.atlas),
+            TexSlot::Icons => self.icons.unwrap_or(self.atlas),
+        }
+    }
+}
+
+struct Range {
+    first: u32,
+    count: u32,
+    tex: TexSlot,
+}
+
+/// One frame's worth of geometry, built immediate-mode by ui code.
+pub struct DrawList {
+    verts: Vec<Vertex>,
+    ranges: Vec<Range>,
+    /// logical -> physical pixel scale
+    pub scale: f32,
+    /// Global opacity multiplied into every vertex, for whole-surface fades
+    /// (the C launcher's `kgfx_set_opacity` fade-in). 1.0 = opaque. Applies
+    /// to everything pushed *after* it is set — set it before drawing.
+    pub opacity: f32,
+    /// The fade applied to everything pushed while it is set (physical px).
+    mask: [f32; 4],
+}
+
+impl DrawList {
+    pub fn new(scale: f32) -> DrawList {
+        DrawList {
+            verts: Vec::with_capacity(4096),
+            ranges: vec![Range {
+                first: 0,
+                count: 0,
+                tex: TexSlot::Atlas,
+            }],
+            scale,
+            opacity: 1.0,
+            mask: NO_MASK,
+        }
+    }
+
+    /// Fade what is pushed from now on by its height on screen, per pixel:
+    /// `top` = (y where it is gone, y where it is whole), `bottom` = (y where
+    /// it starts going, y where it is gone), in logical px. Equal ys cut hard,
+    /// so this doubles as a vertical clip. A scrolled list gets soft edges
+    /// without anything opaque drawn over it, which a translucent window has
+    /// no colour for. `None` for either edge leaves that side alone.
+    pub fn set_fade(&mut self, top: Option<(f32, f32)>, bottom: Option<(f32, f32)>) {
+        let s = self.scale;
+        let (t0, t1) = top.map_or((NO_MASK[0], NO_MASK[1]), |(a, b)| (a * s, b * s));
+        let (b0, b1) = bottom.map_or((NO_MASK[2], NO_MASK[3]), |(a, b)| (a * s, b * s));
+        self.mask = [t0, t1, b0, b1];
+    }
+
+    /// Stop fading: what is pushed from now on is drawn whole.
+    pub fn clear_fade(&mut self) {
+        self.mask = NO_MASK;
+    }
+
+    /// A colour with the global opacity folded into its alpha. The shader
+    /// premultiplies by alpha in every mode (MODE_IMAGE* scale all four
+    /// channels by it), so scaling alpha alone fades each element correctly.
+    fn shade(&self, c: Rgba) -> [u8; 4] {
+        if self.opacity >= 1.0 {
+            return c.0;
+        }
+        let a = (c.0[3] as f32 * self.opacity.clamp(0.0, 1.0)).round() as u8;
+        [c.0[0], c.0[1], c.0[2], a]
+    }
+
+    fn require_tex(&mut self, tex: TexSlot) {
+        let cur = self.ranges.last_mut().unwrap();
+        if cur.tex != tex {
+            if cur.count == 0 {
+                cur.tex = tex;
+            } else {
+                let first = cur.first + cur.count;
+                self.ranges.push(Range {
+                    first,
+                    count: 0,
+                    tex,
+                });
+            }
+        }
+    }
+
+    fn push_quad(
+        &mut self,
+        corners: [[f32; 2]; 4],
+        uvs: [[f32; 2]; 4],
+        color: Rgba,
+        mode: u32,
+        extra: [f32; 4],
+    ) {
+        self.push_quad_colors(corners, uvs, [color; 4], mode, extra);
+    }
+
+    /// [`Self::push_quad`] with a colour per corner (TL, TR, BR, BL), which
+    /// the shader blends across the quad.
+    fn push_quad_colors(
+        &mut self,
+        corners: [[f32; 2]; 4],
+        uvs: [[f32; 2]; 4],
+        colors: [Rgba; 4],
+        mode: u32,
+        extra: [f32; 4],
+    ) {
+        let shaded = colors.map(|c| self.shade(c));
+        let mask = self.mask;
+        let v = |i: usize| Vertex {
+            pos: corners[i],
+            uv: uvs[i],
+            color: shaded[i],
+            mode,
+            extra,
+            mask,
+        };
+        // Two CCW triangles: 0-1-2, 0-2-3 (corners ordered TL, TR, BR, BL).
+        self.verts
+            .extend_from_slice(&[v(0), v(1), v(2), v(0), v(2), v(3)]);
+        self.ranges.last_mut().unwrap().count += 6;
+    }
+
+    /// Axis-aligned SDF quad centered on `center` (physical px), half size
+    /// `half` (physical px), inflated by `inflate` for AA/border coverage.
+    fn sdf_quad(
+        &mut self,
+        center: [f32; 2],
+        half: [f32; 2],
+        inflate: f32,
+        color: Rgba,
+        mode: u32,
+        extra: [f32; 4],
+    ) {
+        let hx = half[0] + inflate;
+        let hy = half[1] + inflate;
+        let corners = [
+            [center[0] - hx, center[1] - hy],
+            [center[0] + hx, center[1] - hy],
+            [center[0] + hx, center[1] + hy],
+            [center[0] - hx, center[1] + hy],
+        ];
+        let uvs = [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]];
+        self.push_quad(corners, uvs, color, mode, extra);
+    }
+
+    /// Filled rounded rect. `r` in logical px, `radius` in logical px.
+    pub fn rect(&mut self, r: Rect, color: Rgba, radius: f32) {
+        let s = self.scale;
+        let half = [r.width() * 0.5 * s, r.height() * 0.5 * s];
+        let center = [r.center().x * s, r.center().y * s];
+        self.sdf_quad(
+            center,
+            half,
+            AA_MARGIN,
+            color,
+            MODE_RRECT_FILL,
+            [half[0], half[1], radius * s, 0.0],
+        );
+    }
+
+    /// Filled rounded rect shaded from `from` to `to` along `dir` (a
+    /// direction, need not be unit): `from` at the corner furthest back
+    /// along it, `to` at the furthest forward, as a CSS linear gradient.
+    pub fn rect_gradient(&mut self, r: Rect, from: Rgba, to: Rgba, dir: Point, radius: f32) {
+        let s = self.scale;
+        let half = [r.width() * 0.5 * s, r.height() * 0.5 * s];
+        let center = [r.center().x * s, r.center().y * s];
+        let (hx, hy) = (half[0] + AA_MARGIN, half[1] + AA_MARGIN);
+        let uvs = [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]];
+        let len = (dir.x * dir.x + dir.y * dir.y).sqrt().max(1e-6);
+        let (dx, dy) = (dir.x / len, dir.y / len);
+        let reach = (hx * dx).abs() + (hy * dy).abs();
+        let colors = uvs.map(|[u, v]| {
+            let t = if reach > 0.0 {
+                ((u * dx + v * dy) / reach) * 0.5 + 0.5
+            } else {
+                0.0
+            };
+            mix(from, to, t)
+        });
+        let corners = uvs.map(|[u, v]| [center[0] + u, center[1] + v]);
+        self.push_quad_colors(
+            corners,
+            uvs,
+            colors,
+            MODE_RRECT_FILL,
+            [half[0], half[1], radius * s, 0.0],
+        );
+    }
+
+    /// The shadow `r` casts: the rounded rect moved by `offset` and grown by
+    /// `spread`, blurred by `blur` (as CSS's: twice the Gaussian's sigma),
+    /// all logical px. A `knockout` shadow is not drawn inside its own shape
+    /// (moved and grown as it is) — for a glow round something see-through,
+    /// which would otherwise show it through; with no offset or spread
+    /// that shape is `r`'s.
+    #[allow(clippy::too_many_arguments)]
+    pub fn shadow(
+        &mut self,
+        r: Rect,
+        color: Rgba,
+        radius: f32,
+        blur: f32,
+        offset: Point,
+        spread: f32,
+        knockout: bool,
+    ) {
+        let s = self.scale;
+        let half = [
+            (r.width() * 0.5 + spread).max(0.0) * s,
+            (r.height() * 0.5 + spread).max(0.0) * s,
+        ];
+        let center = [(r.center().x + offset.x) * s, (r.center().y + offset.y) * s];
+        let sigma = (blur * 0.5 * s).max(0.5);
+        let radius = ((radius + spread).max(0.0) * s).max(1e-3);
+        self.sdf_quad(
+            center,
+            half,
+            sigma * 3.0 + AA_MARGIN,
+            color,
+            MODE_RRECT_SHADOW,
+            [
+                half[0],
+                half[1],
+                if knockout { -radius } else { radius },
+                sigma,
+            ],
+        );
+    }
+
+    /// Stroked rounded rect; the stroke straddles the rect edge like a cairo
+    /// stroke does.
+    pub fn rect_stroke(&mut self, r: Rect, color: Rgba, radius: f32, width: f32) {
+        let s = self.scale;
+        let half = [r.width() * 0.5 * s, r.height() * 0.5 * s];
+        let center = [r.center().x * s, r.center().y * s];
+        let w_phys = (width * s).max(1.0);
+        self.sdf_quad(
+            center,
+            half,
+            w_phys * 0.5 + AA_MARGIN,
+            color,
+            MODE_RRECT_BORDER,
+            [half[0], half[1], radius * s, w_phys],
+        );
+    }
+
+    /// An arc of a circle round `c` of `radius`, `width` wide with round
+    /// ends, from angle `from` to `to` (radians, clockwise on screen from
+    /// +x; a whole turn or more is a ring). One shape: no seams, and a
+    /// see-through colour is even all along it.
+    pub fn arc(&mut self, c: Point, radius: f32, from: f32, to: f32, width: f32, color: Rgba) {
+        let s = self.scale;
+        let (ra, rb) = (radius * s, (width * s).max(1.0) * 0.5);
+        let half = ((to - from) * 0.5).abs().min(std::f32::consts::PI);
+        let mid = (from + to) * 0.5;
+        // The quad's frame: +y out through the middle of the sweep.
+        let (uy, ux) = ([mid.cos(), mid.sin()], [-mid.sin(), mid.cos()]);
+        let h = ra + rb + AA_MARGIN;
+        let (cx, cy) = (c.x * s, c.y * s);
+        let at = |lx: f32, ly: f32| [cx + ux[0] * lx + uy[0] * ly, cy + ux[1] * lx + uy[1] * ly];
+        let local = [[-h, -h], [h, -h], [h, h], [-h, h]];
+        let corners = local.map(|[x, y]| at(x, y));
+        self.push_quad(
+            corners,
+            local,
+            color,
+            MODE_ARC,
+            [half.sin(), half.cos(), ra, rb],
+        );
+    }
+
+    /// Line segment as a rotated SDF quad.
+    pub fn line(&mut self, a: Point, b: Point, width: f32, color: Rgba) {
+        let s = self.scale;
+        let ax = a.x * s;
+        let ay = a.y * s;
+        let bx = b.x * s;
+        let by = b.y * s;
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 0.001 {
+            return;
+        }
+        let (ux, uy) = (dx / len, dy / len); // unit along the line
+        let (nx, ny) = (-uy, ux); // unit normal
+        let cx = (ax + bx) * 0.5;
+        let cy = (ay + by) * 0.5;
+        let hw = len * 0.5;
+        let hh = (width * s).max(1.0) * 0.5;
+        let (ihw, ihh) = (hw + AA_MARGIN, hh + AA_MARGIN);
+        let corners = [
+            [cx - ux * ihw - nx * ihh, cy - uy * ihw - ny * ihh],
+            [cx + ux * ihw - nx * ihh, cy + uy * ihw - ny * ihh],
+            [cx + ux * ihw + nx * ihh, cy + uy * ihw + ny * ihh],
+            [cx - ux * ihw + nx * ihh, cy - uy * ihw + ny * ihh],
+        ];
+        let uvs = [[-ihw, -ihh], [ihw, -ihh], [ihw, ihh], [-ihw, ihh]];
+        self.push_quad(corners, uvs, color, MODE_RRECT_FILL, [hw, hh, 0.0, 0.0]);
+    }
+
+    /// Full-bleed solid rect (no AA) — for bars/background fills on pixel
+    /// boundaries.
+    pub fn solid(&mut self, r: Rect, color: Rgba) {
+        let s = self.scale;
+        let (x0, y0) = (r.min.x * s, r.min.y * s);
+        let (x1, y1) = (r.max.x * s, r.max.y * s);
+        self.push_quad(
+            [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+            [[0.0; 2]; 4],
+            color,
+            MODE_SOLID,
+            [0.0; 4],
+        );
+    }
+
+    /// One solid triangle with per-vertex colour, in logical px.
+    ///
+    /// The primitive tessellated paths emit through ([`crate::vg`]). Per-vertex
+    /// alpha is what makes the anti-aliasing fringe work: the outer ring of a
+    /// filled path is emitted at alpha 0, and `MODE_SOLID` already interpolates
+    /// the straight-alpha vertex colour before premultiplying per fragment, so
+    /// no shader change is needed.
+    pub fn tri(&mut self, a: Point, b: Point, c: Point, colors: [Rgba; 3]) {
+        let s = self.scale;
+        self.require_tex(TexSlot::Atlas);
+        let mask = self.mask;
+        let v = |p: Point, col: [u8; 4]| Vertex {
+            pos: [p.x * s, p.y * s],
+            uv: [0.0, 0.0],
+            color: col,
+            mode: MODE_SOLID,
+            extra: [0.0; 4],
+            mask,
+        };
+        let shaded = [
+            self.shade(colors[0]),
+            self.shade(colors[1]),
+            self.shade(colors[2]),
+        ];
+        self.verts
+            .extend_from_slice(&[v(a, shaded[0]), v(b, shaded[1]), v(c, shaded[2])]);
+        self.ranges.last_mut().unwrap().count += 3;
+    }
+
+    /// Icon quad sampling the RGBA icon atlas, tinted by `color` (see
+    /// MODE_ICON). Same geometry/rotation as `glyph_quad`.
+    pub fn icon_quad(&mut self, r: Rect, uv: [f32; 4], color: Rgba, rotation: f32) {
+        self.require_tex(TexSlot::Icons);
+        let s = self.scale;
+        let c = r.center();
+        let (cx, cy) = (c.x * s, c.y * s);
+        let hw = r.width() * 0.5 * s;
+        let hh = r.height() * 0.5 * s;
+        let (sin, cos) = rotation.sin_cos();
+        let rot = |x: f32, y: f32| [cx + x * cos - y * sin, cy + x * sin + y * cos];
+        let corners = [rot(-hw, -hh), rot(hw, -hh), rot(hw, hh), rot(-hw, hh)];
+        let uvs = [
+            [uv[0], uv[1]],
+            [uv[2], uv[1]],
+            [uv[2], uv[3]],
+            [uv[0], uv[3]],
+        ];
+        self.push_quad(corners, uvs, color, MODE_ICON, [0.0; 4]);
+    }
+
+    /// Icon-atlas quad in physical pixel coordinates, for colour (emoji)
+    /// glyphs drawn by the text system alongside its `glyph_quad_phys` calls.
+    /// White tint keeps the premultiplied texel's own colours; the alpha
+    /// carries the text colour's (and the global fade's).
+    pub fn icon_quad_phys(&mut self, r: [f32; 4], uv: [f32; 4], color: Rgba) {
+        self.require_tex(TexSlot::Icons);
+        let corners = [[r[0], r[1]], [r[2], r[1]], [r[2], r[3]], [r[0], r[3]]];
+        let uvs = [
+            [uv[0], uv[1]],
+            [uv[2], uv[1]],
+            [uv[2], uv[3]],
+            [uv[0], uv[3]],
+        ];
+        self.push_quad(corners, uvs, color, MODE_ICON, [0.0; 4]);
+    }
+
+    /// Glyph quad in physical pixel coordinates (text rendering rounds
+    /// per-glyph positions to physical pixels itself).
+    pub fn glyph_quad_phys(&mut self, r: [f32; 4], uv: [f32; 4], color: Rgba) {
+        self.require_tex(TexSlot::Atlas);
+        let corners = [[r[0], r[1]], [r[2], r[1]], [r[2], r[3]], [r[0], r[3]]];
+        let uvs = [
+            [uv[0], uv[1]],
+            [uv[2], uv[1]],
+            [uv[2], uv[3]],
+            [uv[0], uv[3]],
+        ];
+        self.push_quad(corners, uvs, color, MODE_GLYPH, [0.0; 4]);
+    }
+
+    /// Textured RGBA quad (the preview image).
+    /// Textured quad sampling a registered per-node texture (image preview).
+    pub fn image_tex(&mut self, r: Rect, tex: u32) {
+        self.image_slot(r, TexSlot::Tex(tex));
+    }
+
+    /// Full-uv textured quad sampling an arbitrary slot (scene composite,
+    /// blurred band).
+    pub fn image_slot(&mut self, r: Rect, slot: TexSlot) {
+        self.image_slot_uv(r, slot, [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    /// A `slot` texture modulated by `color`.
+    ///
+    /// [`image_slot`](Self::image_slot) emits the texel unchanged, so it cannot
+    /// fade. This takes the MODE_ICON path instead — a premultiplied texel
+    /// times a straight tint — so a white tint at alpha `a` fades the image to
+    /// `a`, and a coloured one recolours a whitened glyph. Same geometry as
+    /// `image_slot`, just tintable.
+    pub fn image_slot_tinted(&mut self, r: Rect, slot: TexSlot, color: Rgba) {
+        self.require_tex(slot);
+        let s = self.scale;
+        let (x0, y0) = (r.min.x * s, r.min.y * s);
+        let (x1, y1) = (r.max.x * s, r.max.y * s);
+        self.push_quad(
+            [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+            [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            color,
+            MODE_ICON,
+            [0.0; 4],
+        );
+    }
+
+    /// A full-screen `slot` texture (blur/scene) drawn through a rounded-rect
+    /// mask over `r`. The texture UV is derived per-fragment from screen
+    /// position, so the frosted backdrop reaches the rounded edge with no inset.
+    pub fn image_rrect(&mut self, r: Rect, slot: TexSlot, radius: f32) {
+        self.require_tex(slot);
+        let s = self.scale;
+        let half = [r.width() * 0.5 * s, r.height() * 0.5 * s];
+        let center = [r.center().x * s, r.center().y * s];
+        self.sdf_quad(
+            center,
+            half,
+            AA_MARGIN,
+            Rgba::WHITE,
+            MODE_IMAGE_RRECT,
+            [half[0], half[1], radius * s, 0.0],
+        );
+    }
+
+    /// Textured quad sampling `slot` over the UV sub-region `uv` = [u0,v0,u1,v1]
+    /// (0..1). Used to sample a region of the full-screen blur behind a panel.
+    pub fn image_slot_uv(&mut self, r: Rect, slot: TexSlot, uv: [f32; 4]) {
+        self.require_tex(slot);
+        let s = self.scale;
+        let (x0, y0) = (r.min.x * s, r.min.y * s);
+        let (x1, y1) = (r.max.x * s, r.max.y * s);
+        self.push_quad(
+            [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+            [
+                [uv[0], uv[1]],
+                [uv[2], uv[1]],
+                [uv[2], uv[3]],
+                [uv[0], uv[3]],
+            ],
+            Rgba::WHITE,
+            MODE_IMAGE,
+            [0.0; 4],
+        );
+    }
+
+    /// [`image_slot_uv`](Self::image_slot_uv) with a vertex colour: the
+    /// shader scales all four channels by its alpha, so white at alpha `a`
+    /// draws the (premultiplied) texture at opacity `a`.
+    pub fn image_slot_uv_tinted(&mut self, r: Rect, slot: TexSlot, uv: [f32; 4], color: Rgba) {
+        self.require_tex(slot);
+        let s = self.scale;
+        let (x0, y0) = (r.min.x * s, r.min.y * s);
+        let (x1, y1) = (r.max.x * s, r.max.y * s);
+        self.push_quad(
+            [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+            [
+                [uv[0], uv[1]],
+                [uv[2], uv[1]],
+                [uv[2], uv[3]],
+                [uv[0], uv[3]],
+            ],
+            color,
+            MODE_IMAGE,
+            [0.0; 4],
+        );
+    }
+
+    /// An image with a UV per corner (top-left, top-right, bottom-right,
+    /// bottom-left): a rotated or flipped buffer, as a compositor samples a
+    /// client's buffer_transform. White at alpha `a` in `color` fades it.
+    pub fn image_slot_uv_quad(&mut self, r: Rect, slot: TexSlot, uv: [[f32; 2]; 4], color: Rgba) {
+        self.require_tex(slot);
+        let s = self.scale;
+        let (x0, y0) = (r.min.x * s, r.min.y * s);
+        let (x1, y1) = (r.max.x * s, r.max.y * s);
+        self.push_quad(
+            [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+            uv,
+            color,
+            MODE_IMAGE,
+            [0.0; 4],
+        );
+    }
+
+    /// Where the list is now, for [`rotate_since`](Self::rotate_since).
+    pub fn mark(&self) -> usize {
+        self.verts.len()
+    }
+
+    /// Turn everything pushed since `mark` by `angle` radians (clockwise on
+    /// screen) about `about`, logical px — text up the side of something,
+    /// say. Shapes and glyphs keep their own coordinates, so they turn whole.
+    pub fn rotate_since(&mut self, mark: usize, about: Point, angle: f32) {
+        let (s, c) = angle.sin_cos();
+        let (ox, oy) = (about.x * self.scale, about.y * self.scale);
+        let from = mark.min(self.verts.len());
+        for v in &mut self.verts[from..] {
+            let (dx, dy) = (v.pos[0] - ox, v.pos[1] - oy);
+            v.pos = [ox + dx * c - dy * s, oy + dx * s + dy * c];
+        }
+    }
+
+    /// Make everything pushed since `mark` `alpha` (0..1) as opaque as it
+    /// was: a whole group fading in or out together, whatever its colours.
+    /// Vertex colours are straight alpha (the shader premultiplies), so only
+    /// the alpha channel scales.
+    pub fn fade_since(&mut self, mark: usize, alpha: f32) {
+        let a = alpha.clamp(0.0, 1.0);
+        let from = mark.min(self.verts.len());
+        for v in &mut self.verts[from..] {
+            v.color[3] = (v.color[3] as f32 * a).round() as u8;
+        }
+    }
+
+    /// The accumulated vertices, for tests and debugging.
+    pub fn vertices(&self) -> &[Vertex] {
+        &self.verts
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.verts.is_empty()
+    }
+
+    pub fn byte_size(&self) -> u64 {
+        (self.verts.len() * std::mem::size_of::<Vertex>()) as u64
+    }
+}
+
+struct FrameBuffers {
+    vertex: Buffer,
+    staging: Buffer,
+}
+
+pub struct Renderer2d {
+    mem_props: vk::PhysicalDeviceMemoryProperties,
+    pub desc_layout: vk::DescriptorSetLayout,
+    /// Descriptor pools, grown on demand. A pool has a fixed capacity, so an
+    /// app registering many textures (a launcher's icons, a file manager's
+    /// previews) exhausts the first one and needs another.
+    /// Behind a `RefCell` so `register_texture` keeps its `&self` signature:
+    /// callers hold the renderer immutably while recording a frame, and
+    /// growing the pool is bookkeeping they should not have to thread a
+    /// mutable borrow through.
+    desc_pools: std::cell::RefCell<Vec<vk::DescriptorPool>>,
+    /// Which pool each live set came from — `vkFreeDescriptorSets` must be
+    /// given the pool that allocated it.
+    set_pools: std::cell::RefCell<std::collections::HashMap<vk::DescriptorSet, vk::DescriptorPool>>,
+    /// [`Filter::Linear`]: every texture registered without a filter.
+    pub sampler: vk::Sampler,
+    /// [`Filter::Nearest`], for [`Renderer2d::register_texture_with`].
+    pub nearest_sampler: vk::Sampler,
+    pipeline_layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    frames: Vec<FrameBuffers>,
+    color_format: vk::Format,
+    /// YUV textures ([`Renderer2d::ycbcr_conversion`]): one variant of the
+    /// pipeline per (format, model, range), made on first use.
+    ycbcr: std::cell::RefCell<std::collections::HashMap<YcbcrKey, Ycbcr>>,
+    /// Which variant each YUV texture's set belongs to (record_pass binds it).
+    ycbcr_sets: std::cell::RefCell<std::collections::HashMap<vk::DescriptorSet, YcbcrKey>>,
+}
+
+/// A YUV format's conversion to RGB, as the sampler does it in hardware
+/// (VkSamplerYcbcrConversion): the multi-planar format, the matrix and the
+/// range. Chroma is sited at the midpoint and filtered linearly, as
+/// wlroots' Vulkan renderer does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct YcbcrKey {
+    pub format: vk::Format,
+    pub model: vk::SamplerYcbcrModelConversion,
+    pub range: vk::SamplerYcbcrRange,
+}
+
+/// A YUV variant: its conversion, the immutable sampler that applies it,
+/// a set layout naming that sampler, and the 2D pipeline over it — the
+/// same shaders: sampling a YUV image through it returns RGB.
+struct Ycbcr {
+    conversion: vk::SamplerYcbcrConversion,
+    sampler: vk::Sampler,
+    desc_layout: vk::DescriptorSetLayout,
+    pool: vk::DescriptorPool,
+    pipeline_layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+}
+
+const VERTEX_BUF_START: u64 = 256 * 1024;
+const STAGING_BUF_START: u64 = 1024 * 1024;
+
+impl Renderer2d {
+    pub fn new(
+        device: &ash::Device,
+        mem_props: vk::PhysicalDeviceMemoryProperties,
+        color_format: vk::Format,
+    ) -> Result<Renderer2d, String> {
+        unsafe { Self::new_inner(device, mem_props, color_format) }
+    }
+
+    unsafe fn new_inner(
+        device: &ash::Device,
+        mem_props: vk::PhysicalDeviceMemoryProperties,
+        color_format: vk::Format,
+    ) -> Result<Renderer2d, String> {
+        let bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+        let desc_layout = device
+            .create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )
+            .map_err(|e| format!("desc layout: {e}"))?;
+
+        let desc_pool = Self::new_pool(device)?;
+
+        let sampler = Self::new_sampler(device, vk::Filter::LINEAR)?;
+        let nearest_sampler = match Self::new_sampler(device, vk::Filter::NEAREST) {
+            Ok(s) => s,
+            Err(e) => {
+                device.destroy_sampler(sampler, None);
+                return Err(e);
+            }
+        };
+
+        // The push block is the output extent, read by both stages.
+        let pipeline_layout = pipeline::pipeline_layout(
+            device,
+            &[desc_layout],
+            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+            8,
+        )?;
+
+        let pipeline = Self::build_pipeline(device, pipeline_layout, color_format)?;
+
+        let mut frames = Vec::new();
+        for _ in 0..FRAMES_IN_FLIGHT {
+            frames.push(FrameBuffers {
+                vertex: upload::create_host_buffer(
+                    device,
+                    &mem_props,
+                    VERTEX_BUF_START,
+                    vk::BufferUsageFlags::VERTEX_BUFFER,
+                )?,
+                staging: upload::create_host_buffer(
+                    device,
+                    &mem_props,
+                    STAGING_BUF_START,
+                    vk::BufferUsageFlags::TRANSFER_SRC,
+                )?,
+            });
+        }
+
+        Ok(Renderer2d {
+            mem_props,
+            desc_layout,
+            desc_pools: std::cell::RefCell::new(vec![desc_pool]),
+            set_pools: std::cell::RefCell::new(std::collections::HashMap::new()),
+            sampler,
+            nearest_sampler,
+            pipeline_layout,
+            pipeline,
+            frames,
+            color_format,
+            ycbcr: Default::default(),
+            ycbcr_sets: Default::default(),
+        })
+    }
+
+    /// The conversion for `key`, making its variant on first use. A YUV
+    /// image's view must be created with it (VkSamplerYcbcrConversionInfo)
+    /// before [`Renderer2d::register_ycbcr_texture`]. Needs the device's
+    /// samplerYcbcrConversion feature.
+    pub fn ycbcr_conversion(
+        &self,
+        device: &ash::Device,
+        key: YcbcrKey,
+    ) -> Result<vk::SamplerYcbcrConversion, String> {
+        if let Some(y) = self.ycbcr.borrow().get(&key) {
+            return Ok(y.conversion);
+        }
+        let y = unsafe { self.new_ycbcr(device, key)? };
+        let c = y.conversion;
+        self.ycbcr.borrow_mut().insert(key, y);
+        Ok(c)
+    }
+
+    unsafe fn new_ycbcr(&self, device: &ash::Device, key: YcbcrKey) -> Result<Ycbcr, String> {
+        let conversion = device
+            .create_sampler_ycbcr_conversion(
+                &vk::SamplerYcbcrConversionCreateInfo::default()
+                    .format(key.format)
+                    .ycbcr_model(key.model)
+                    .ycbcr_range(key.range)
+                    .x_chroma_offset(vk::ChromaLocation::MIDPOINT)
+                    .y_chroma_offset(vk::ChromaLocation::MIDPOINT)
+                    .chroma_filter(vk::Filter::LINEAR),
+                None,
+            )
+            .map_err(|e| format!("ycbcr conversion: {e}"))?;
+        let mut info = vk::SamplerYcbcrConversionInfo::default().conversion(conversion);
+        let sampler = match device.create_sampler(
+            &vk::SamplerCreateInfo::default()
+                .push_next(&mut info)
+                .mag_filter(vk::Filter::LINEAR)
+                .min_filter(vk::Filter::LINEAR)
+                .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+            None,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                device.destroy_sampler_ycbcr_conversion(conversion, None);
+                return Err(format!("ycbcr sampler: {e}"));
+            }
+        };
+        let samplers = [sampler];
+        let bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+            .immutable_samplers(&samplers)];
+        let undo = |device: &ash::Device| {
+            device.destroy_sampler(sampler, None);
+            device.destroy_sampler_ycbcr_conversion(conversion, None);
+        };
+        let desc_layout = match device.create_descriptor_set_layout(
+            &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+            None,
+        ) {
+            Ok(l) => l,
+            Err(e) => {
+                undo(device);
+                return Err(format!("ycbcr desc layout: {e}"));
+            }
+        };
+        // A multi-planar sampler may take several descriptors a set
+        // (combinedImageSamplerDescriptorCount, up to 3): sized for that.
+        let pool_sizes = [vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(POOL_SETS * 3)];
+        let pool = device
+            .create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
+                    .max_sets(POOL_SETS)
+                    .pool_sizes(&pool_sizes),
+                None,
+            )
+            .map_err(|e| {
+                device.destroy_descriptor_set_layout(desc_layout, None);
+                undo(device);
+                format!("ycbcr desc pool: {e}")
+            })?;
+        let fail = |device: &ash::Device, e: String| {
+            device.destroy_descriptor_pool(pool, None);
+            device.destroy_descriptor_set_layout(desc_layout, None);
+            undo(device);
+            e
+        };
+        let pipeline_layout = pipeline::pipeline_layout(
+            device,
+            &[desc_layout],
+            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+            8,
+        )
+        .map_err(|e| fail(device, e))?;
+        let pipeline =
+            Self::build_pipeline(device, pipeline_layout, self.color_format).map_err(|e| {
+                device.destroy_pipeline_layout(pipeline_layout, None);
+                fail(device, e)
+            })?;
+        Ok(Ycbcr {
+            conversion,
+            sampler,
+            desc_layout,
+            pool,
+            pipeline_layout,
+            pipeline,
+        })
+    }
+
+    /// Bind a YUV texture — its view made with `key`'s conversion — to a
+    /// set of that variant; draw it like any texture set.
+    pub fn register_ycbcr_texture(
+        &self,
+        device: &ash::Device,
+        view: vk::ImageView,
+        key: YcbcrKey,
+    ) -> Result<vk::DescriptorSet, String> {
+        self.ycbcr_conversion(device, key)?;
+        let (pool, layout) = {
+            let y = self.ycbcr.borrow();
+            let y = &y[&key];
+            (y.pool, y.desc_layout)
+        };
+        unsafe {
+            let layouts = [layout];
+            let set = device
+                .allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(pool)
+                        .set_layouts(&layouts),
+                )
+                .map_err(|e| format!("ycbcr descriptor: {e}"))?[0];
+            // The immutable sampler is the layout's: only the view is written.
+            let image_info = [vk::DescriptorImageInfo::default()
+                .image_view(view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let write = vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&image_info);
+            device.update_descriptor_sets(&[write], &[]);
+            self.set_pools.borrow_mut().insert(set, pool);
+            self.ycbcr_sets.borrow_mut().insert(set, key);
+            Ok(set)
+        }
+    }
+
+    /// The 2D pipeline over `layout` (the plain one, or a YUV variant's).
+    fn build_pipeline(
+        device: &ash::Device,
+        layout: vk::PipelineLayout,
+        color_format: vk::Format,
+    ) -> Result<vk::Pipeline, String> {
+        PipelineBuilder::new(layout)
+            .vert(UI_VERT)
+            .frag(UI_FRAG)
+            .color(color_format)
+            .blend(Blend::Premultiplied)
+            .vertex(
+                VertexLayout::new()
+                    .buffer(0, std::mem::size_of::<Vertex>() as u32)
+                    .attr(0, vk::Format::R32G32_SFLOAT, 0) // pos
+                    .attr(1, vk::Format::R32G32_SFLOAT, 8) // uv
+                    .attr(2, vk::Format::R8G8B8A8_UNORM, 16) // color
+                    .attr(3, vk::Format::R32_UINT, 20) // mode
+                    .attr(4, vk::Format::R32G32B32A32_SFLOAT, 24) // extra
+                    .attr(5, vk::Format::R32G32B32A32_SFLOAT, 40), // mask
+            )
+            .build(device)
+    }
+
+    /// The sampler for a [`Filter`]; both clamp, so a sprite's edge never
+    /// samples the opposite side.
+    fn new_sampler(device: &ash::Device, filter: vk::Filter) -> Result<vk::Sampler, String> {
+        unsafe {
+            device.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(filter)
+                    .min_filter(filter)
+                    .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+                None,
+            )
+        }
+        .map_err(|e| format!("sampler: {e}"))
+    }
+
+    /// Allocate and write a descriptor set for sampling `texture`.
+    /// Create one descriptor pool.
+    fn new_pool(device: &ash::Device) -> Result<vk::DescriptorPool, String> {
+        let pool_sizes = [vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(POOL_SETS)];
+        unsafe {
+            device
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
+                        .max_sets(POOL_SETS)
+                        .pool_sizes(&pool_sizes),
+                    None,
+                )
+                .map_err(|e| format!("desc pool: {e}"))
+        }
+    }
+
+    /// Bind `texture` to a descriptor set for drawing.
+    ///
+    /// Allocates a fresh pool when the current one is full, so the number of
+    /// registered textures is not capped by the initial pool size.
+    pub fn register_texture(
+        &self,
+        device: &ash::Device,
+        texture: &Texture,
+    ) -> Result<vk::DescriptorSet, String> {
+        self.register_texture_with(device, texture, Filter::Linear)
+    }
+
+    /// [`Renderer2d::register_texture`], sampled with `filter`. The filter is
+    /// part of the descriptor, so one texture can be registered twice to be
+    /// drawn both ways.
+    pub fn register_texture_with(
+        &self,
+        device: &ash::Device,
+        texture: &Texture,
+        filter: Filter,
+    ) -> Result<vk::DescriptorSet, String> {
+        let sampler = match filter {
+            Filter::Linear => self.sampler,
+            Filter::Nearest => self.nearest_sampler,
+        };
+        unsafe {
+            let layouts = [self.desc_layout];
+            let alloc = |pool: vk::DescriptorPool| {
+                device.allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(pool)
+                        .set_layouts(&layouts),
+                )
+            };
+            let mut pool = *self.desc_pools.borrow().last().expect("at least one pool");
+            let set = match alloc(pool) {
+                Ok(sets) => sets[0],
+                // OUT_OF_POOL_MEMORY / FRAGMENTED_POOL both mean "this pool is
+                // done"; anything else is a real failure.
+                Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY)
+                | Err(vk::Result::ERROR_FRAGMENTED_POOL) => {
+                    pool = Self::new_pool(device)?;
+                    self.desc_pools.borrow_mut().push(pool);
+                    alloc(pool).map_err(|e| format!("alloc descriptor: {e}"))?[0]
+                }
+                Err(e) => return Err(format!("alloc descriptor: {e}")),
+            };
+            self.set_pools.borrow_mut().insert(set, pool);
+            let image_info = [vk::DescriptorImageInfo::default()
+                .sampler(sampler)
+                .image_view(texture.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let write = vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&image_info);
+            device.update_descriptor_sets(&[write], &[]);
+            Ok(set)
+        }
+    }
+
+    pub fn free_texture_set(&self, device: &ash::Device, set: vk::DescriptorSet) {
+        self.ycbcr_sets.borrow_mut().remove(&set);
+        let pool = self.set_pools.borrow_mut().remove(&set);
+        if let Some(pool) = pool {
+            unsafe {
+                device.free_descriptor_sets(pool, &[set]).ok();
+            }
+        }
+    }
+
+    /// Phase 1, outside the render pass: upload the vertices of all lists
+    /// (concatenated) + pending texture data. Must run after this frame's
+    /// fence has been waited on. Returns each list's base vertex offset.
+    pub fn record_pre(
+        &mut self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        frame_idx: usize,
+        lists: &[&DrawList],
+        uploads: &[PendingUpload],
+    ) -> Result<Vec<u32>, String> {
+        let fb = &mut self.frames[frame_idx];
+
+        let vb_size: u64 = lists.iter().map(|l| l.byte_size()).sum();
+        if vb_size > fb.vertex.size {
+            unsafe { upload::destroy_buffer(device, &fb.vertex) };
+            fb.vertex = upload::create_host_buffer(
+                device,
+                &self.mem_props,
+                vb_size.next_power_of_two(),
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+            )?;
+        }
+        let mut offsets = Vec::with_capacity(lists.len());
+        let mut byte_off = 0usize;
+        let mut vert_off = 0u32;
+        for list in lists {
+            offsets.push(vert_off);
+            let bytes: &[u8] = bytemuck::cast_slice(&list.verts);
+            if !bytes.is_empty() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        fb.vertex.mapped.add(byte_off),
+                        bytes.len(),
+                    );
+                }
+            }
+            byte_off += bytes.len();
+            vert_off += list.verts.len() as u32;
+        }
+
+        let up_size = upload::uploads_byte_size(uploads);
+        if up_size > fb.staging.size {
+            unsafe { upload::destroy_buffer(device, &fb.staging) };
+            fb.staging = upload::create_host_buffer(
+                device,
+                &self.mem_props,
+                up_size.next_power_of_two(),
+                vk::BufferUsageFlags::TRANSFER_SRC,
+            )?;
+        }
+        upload::record_uploads(device, cmd, &fb.staging, uploads);
+        Ok(offsets)
+    }
+
+    /// Phase 2, inside a render pass: bind and draw all ranges of one list,
+    /// whose vertices start at `base` in this frame's vertex buffer.
+    pub fn record_pass(
+        &self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        extent: vk::Extent2D,
+        frame_idx: usize,
+        list: &DrawList,
+        base: u32,
+        sets: &TexSets<'_>,
+    ) {
+        if list.is_empty() {
+            return;
+        }
+        unsafe {
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+            device.cmd_set_viewport(
+                cmd,
+                0,
+                &[vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: extent.width as f32,
+                    height: extent.height as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }],
+            );
+            device.cmd_set_scissor(
+                cmd,
+                0,
+                &[vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent,
+                }],
+            );
+            device.cmd_bind_vertex_buffers(cmd, 0, &[self.frames[frame_idx].vertex.buf], &[0]);
+            let viewport = [extent.width as f32, extent.height as f32];
+            device.cmd_push_constants(
+                cmd,
+                self.pipeline_layout,
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                0,
+                bytemuck::cast_slice(&viewport),
+            );
+            // The plain pipeline, or a YUV variant for a set of one.
+            let ycbcr = self.ycbcr.borrow();
+            let ycbcr_sets = self.ycbcr_sets.borrow();
+            let mut bound: Option<YcbcrKey> = None;
+            for range in &list.ranges {
+                if range.count == 0 {
+                    continue;
+                }
+                let set = sets.get(range.tex);
+                let want = ycbcr_sets.get(&set).copied();
+                if want != bound {
+                    let (pipe, layout) = match want.and_then(|k| ycbcr.get(&k)) {
+                        Some(y) => (y.pipeline, y.pipeline_layout),
+                        None => (self.pipeline, self.pipeline_layout),
+                    };
+                    device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
+                    device.cmd_push_constants(
+                        cmd,
+                        layout,
+                        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        bytemuck::cast_slice(&viewport),
+                    );
+                    bound = want;
+                }
+                let layout = bound
+                    .and_then(|k| ycbcr.get(&k))
+                    .map_or(self.pipeline_layout, |y| y.pipeline_layout);
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+                device.cmd_draw(cmd, range.count, 1, base + range.first, 0);
+            }
+        }
+    }
+
+    pub fn destroy(&mut self, device: &ash::Device) {
+        unsafe {
+            for fb in &self.frames {
+                upload::destroy_buffer(device, &fb.vertex);
+                upload::destroy_buffer(device, &fb.staging);
+            }
+            self.frames.clear();
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.pipeline_layout, None);
+            for (_, y) in self.ycbcr.borrow_mut().drain() {
+                device.destroy_pipeline(y.pipeline, None);
+                device.destroy_pipeline_layout(y.pipeline_layout, None);
+                device.destroy_descriptor_pool(y.pool, None);
+                device.destroy_descriptor_set_layout(y.desc_layout, None);
+                device.destroy_sampler(y.sampler, None);
+                device.destroy_sampler_ycbcr_conversion(y.conversion, None);
+            }
+            self.ycbcr_sets.borrow_mut().clear();
+            device.destroy_sampler(self.sampler, None);
+            device.destroy_sampler(self.nearest_sampler, None);
+            for pool in self.desc_pools.borrow_mut().drain(..) {
+                device.destroy_descriptor_pool(pool, None);
+            }
+            self.set_pools.borrow_mut().clear();
+            device.destroy_descriptor_set_layout(self.desc_layout, None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotate_since_turns_only_what_came_after_the_mark() {
+        let mut list = DrawList::new(2.0);
+        list.solid(Rect::from_xywh(0.0, 0.0, 1.0, 1.0), Rgba::WHITE);
+        let before = list.vertices().to_vec();
+        let mark = list.mark();
+        // A unit square at (10, 0), a quarter turn about the origin: (0, 10).
+        list.solid(Rect::from_xywh(10.0, 0.0, 1.0, 1.0), Rgba::WHITE);
+        list.rotate_since(mark, Point::new(0.0, 0.0), std::f32::consts::FRAC_PI_2);
+        assert_eq!(
+            &list.vertices()[..mark]
+                .iter()
+                .map(|v| v.pos)
+                .collect::<Vec<_>>(),
+            &before.iter().map(|v| v.pos).collect::<Vec<_>>()
+        );
+        for v in &list.vertices()[mark..] {
+            // Physical px: x in 0..-2, y in 20..22.
+            assert!(
+                v.pos[0] <= 1e-4
+                    && v.pos[0] >= -2.0001
+                    && v.pos[1] >= 19.999
+                    && v.pos[1] <= 22.0001,
+                "{:?}",
+                v.pos
+            );
+        }
+    }
+}

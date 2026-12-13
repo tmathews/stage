@@ -1,0 +1,26 @@
+[package]
+name = "stage"
+description = "A small Vulkan toolset for Linux apps and games: window, 2D renderer, text, images, sound, input and frame timing"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+ash = "0.38"
+bytemuck = { version = "1", features = ["derive"] }
+fontdb = { version = "0.24", default-features = false, features = ["std", "fs", "memmap", "fontconfig"] }
+glam = "0.33"
+harfrust = "0.15"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+libc = "0.2"
+lyon_tessellation = "1.0.20"
+resvg = { version = "0.47.0", default-features = false }
+rodio = { version = "0.22.2", default-features = false, features = ["playback", "wav", "vorbis"] }
+swash = "0.2.10"
+unicode-bidi = "0.3"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-cursor = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
+xkbcommon = "0.8"
