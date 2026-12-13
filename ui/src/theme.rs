@@ -59,6 +59,9 @@ pub struct Theme {
     pub text: Color,
     /// Labels beside fields, and anything secondary.
     pub text_dim: Color,
+    /// Drawn under all text, a pixel down, so it stands off what's behind
+    /// it. A clear colour draws none.
+    pub text_shadow: Color,
     /// The colour that marks what's chosen or on.
     pub accent: Color,
     pub button: WidgetColors,
@@ -86,10 +89,10 @@ impl Theme {
         let outline = Color::rgb(0x1C1C1E);
         Theme {
             metrics: Metrics {
-                row: 20.0,
+                row: 21.0,
                 gap: 4.0,
                 pad: 7.0,
-                text_size: 12.0,
+                text_size: 13.0,
                 radius: 4.0,
                 panel_radius: 5.0,
                 panel_header: 24.0,
@@ -104,6 +107,7 @@ impl Theme {
             panel_header: Color::rgb(0x343437),
             text,
             text_dim: Color::rgb(0xA4A4A9),
+            text_shadow: Color(0x0000_0099),
             accent,
             button: WidgetColors {
                 fill: Color::rgb(0x4A4A4E),

@@ -218,8 +218,22 @@ impl<'a, A> Painter<'a, A> {
     }
 
     /// A line of text in `r`, centred on it from top to bottom by its
-    /// capitals' height, so rows of mixed text line up.
+    /// capitals' height, so rows of mixed text line up. The theme's shadow
+    /// goes under it.
     pub fn text(&mut self, r: Rect, s: &str, color: Color, align: Align) {
+        let shadow = self.theme.text_shadow;
+        if shadow.alpha() > 0.0 {
+            // An app pixel down, so it grows with the UI scale, but never
+            // less than a screen pixel.
+            let down = self.snap(1.0).max(self.hairline());
+            let fade = shadow.alpha() * color.alpha();
+            let under = Rect::new(r.x, r.y + down, r.w, r.h);
+            self.text_plain(under, s, shadow.with_alpha(fade), align);
+        }
+        self.text_plain(r, s, color, align);
+    }
+
+    fn text_plain(&mut self, r: Rect, s: &str, color: Color, align: Align) {
         let baseline = r.y + (r.h + self.metrics.cap_height) * 0.5;
         let x = match align {
             Align::Left => r.x,
