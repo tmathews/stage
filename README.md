@@ -52,34 +52,9 @@ arrives as events, files come by name, and drawing is a list of 2D draws and
 consoles, renders those lists with its own API rather than emulating
 Vulkan.
 
-## Automated Runs
+## Documentation
 
-Any Stage app runs without a display, driven by a script, which suits tests
-and agents that need to see a change:
-
-```sh
-STAGE_HEADLESS=960x540 STAGE_SCRIPT=walk.txt cargo run --example hello
-```
-
-| Variable | Effect |
+| Document | Covers |
 | --- | --- |
-| `STAGE_HEADLESS` | Draw offscreen, at the window size or `WxH` |
-| `STAGE_SCRIPT` | Play input from a script, which can save screenshots |
-| `STAGE_LOG` | Log levels, overall or by category (`warn,Render=debug`) |
-
-A script line starts with the frame it happens on, such as `30 key Right
-up`, `40 pad 0 South down` or `60 shot out/frame.png`. A headless run steps
-time by a 60th of a second a frame, so it plays the same on any machine,
-and ends when its script does.
-
-## Shaders
-
-The engine's shaders are GLSL in `shaders`. A build compiles them when
-`glslc` is installed and otherwise uses the committed SPIR-V beside them.
-
-> [!IMPORTANT]
-> After editing a shader, commit its rebuilt `.spv` too. The build warns
-> when one is out of date.
-
-An app's own materials are SPIR-V fragment shaders read from its files.
-`shaders/blur.frag` shows what one receives.
+| [Automated Runs](docs/automated-runs.md) | Headless runs, input scripts and screenshots |
+| [Shaders](docs/shaders.md) | Building the engine's shaders, and writing materials |

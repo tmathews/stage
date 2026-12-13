@@ -1,0 +1,103 @@
+# Automated Runs
+
+Any Stage app can run without a display, driven by a script of input, and
+save screenshots along the way. This gives games tests that play them the
+way a player does, and gives tools and agents a way to see a change
+without a person at the screen.
+
+```sh
+STAGE_HEADLESS=960x540 STAGE_SCRIPT=walk.txt cargo run --example hello
+```
+
+That runs the example offscreen at 960x540, plays the input in `walk.txt`,
+and exits when the script ends.
+
+| Term | Meaning |
+| --- | --- |
+| Headless | Drawing into an offscreen image instead of a window |
+| Script | A text file of input events and screenshots, by frame |
+| Virtual time | A clock that moves a fixed step per frame, not with the wall |
+
+## Running
+
+| Variable | Effect |
+| --- | --- |
+| `STAGE_HEADLESS` | Draw offscreen, at the app's window size or at `WxH` |
+| `STAGE_SCRIPT` | Play the script at this path |
+
+Either works alone. A script in a real window plays over live input, which
+helps reproduce a bug by hand. A headless run without a script runs until
+the app quits.
+
+A headless run ends once its script has played and its last screenshot is
+saved. It needs a Vulkan 1.3 driver but no Wayland compositor.
+
+## Why Runs Repeat Exactly
+
+A headless run moves time by a 60th of a second each frame, whatever the
+machine's speed. Frame 120 is two seconds in on a laptop and on a build
+server alike, so a screenshot taken there shows the same thing every run.
+
+Some things still vary unless the app pins them:
+
+| Source | Fix |
+| --- | --- |
+| Random numbers | Seed them with `Stage::seed` in test builds |
+| Fonts | Headless runs wait for fallback fonts before the first frame |
+| Images loaded in the background | Wait for the load to finish before the shot |
+
+## Script Format
+
+Each line starts with the frame it happens on, counted from 0. Lines on the
+same frame run in file order, before that frame's tick. Blank lines and
+lines starting with `#` are skipped. A line that can't be read fails
+opening the window, with its line number in the error.
+
+```text
+# Start a round, walk right for a second, then take a picture.
+10  key Enter down
+11  key Enter up
+40  key Right down
+100 key Right up
+160 shot out/walked.png
+```
+
+| Command | Example | Effect |
+| --- | --- | --- |
+| `key <Key> down\|up` | `30 key Space down` | Press or release a key |
+| `text <text>` | `42 text hello there` | Type text, to the end of the line |
+| `mouse <x> <y>` | `40 mouse 120 80` | Move the mouse, in app pixels |
+| `click <Button> down\|up` | `41 click Left down` | Press or release a mouse button |
+| `pad <n> connect [family]` | `0 pad 0 connect playstation` | Plug in gamepad `n` (0 to 3) |
+| `pad <n> disconnect` | `90 pad 0 disconnect` | Unplug gamepad `n` |
+| `pad <n> <Button> down\|up` | `32 pad 0 South down` | Press or release a pad button |
+| `pad <n> axis <Axis> <value>` | `34 pad 0 axis LeftX -1` | Move a stick or trigger |
+| `shot <path>` | `60 shot out/frame.png` | Save this frame as a PNG |
+| `quit` | `61 quit` | End the run |
+
+Names follow Stage's input types and ignore case:
+
+| Kind | Names |
+| --- | --- |
+| Keys | Letters, `Num0` to `Num9`, `F1` to `F12`, `Left`, `Enter`, `Space`, `Escape`, `LeftShift`… |
+| Mouse buttons | `Left`, `Right`, `Middle`, `Back`, `Forward` |
+| Pad buttons | `South`, `East`, `West`, `North`, `LeftShoulder`, `Start`, `DpadUp`… |
+| Pad axes | `LeftX`, `LeftY`, `RightX`, `RightY`, `LeftTrigger`, `RightTrigger` |
+| Pad families | `xbox`, `playstation`, `nintendo`, `steamdeck` |
+
+Keys are named by position on a US keyboard, so a script plays the same
+under any layout. Pad buttons are named by position too: `South` is the
+bottom face button whatever is printed on it.
+
+Scripted input takes the same path as a player's, through the app's
+bindings. A script that presses `Enter` triggers whatever action `Enter`
+is bound to, which is what makes it a test of the game as played.
+
+## Checking Screenshots
+
+A screenshot is a plain PNG, so any image tool can compare it with a known
+good one. A small threshold absorbs driver differences in anti-aliasing:
+
+```sh
+magick compare -metric AE -fuzz 2% expected.png out/walked.png diff.png
+```
