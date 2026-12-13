@@ -756,12 +756,16 @@ impl TextSystem {
             let end = i + ch.len_utf8();
             let slot = match runs.last() {
                 Some(&(prev, _)) if joins_previous(ch) => prev,
-                // A fallback that covers this character keeps it, so a CJK
-                // run's punctuation stays in the CJK face.
+                // A fallback keeps punctuation and spaces it covers, so a CJK
+                // run's punctuation stays in the CJK face. Letters and digits
+                // the face has go back to it: CJK fonts carry Latin too, and
+                // keeping it would draw what follows CJK in the wrong weight.
                 Some(&(prev, _))
                     if prev != base
                         && prev != EMOJI_SLOT
-                        && self.font(prev).is_some_and(|f| f.covers(ch)) =>
+                        && self.font(prev).is_some_and(|f| f.covers(ch))
+                        && (!ch.is_alphanumeric()
+                            || !self.font(base).is_some_and(|f| f.covers(ch))) =>
                 {
                     prev
                 }
@@ -1783,6 +1787,12 @@ mod tests {
             assert!(t
                 .glyph(l.glyphs[0].font, l.glyphs[0].gid, FONT_SIZE)
                 .is_some_and(|g| g.w > 0.0));
+            // Latin after CJK returns to the asked-for weight; the CJK
+            // punctuation and the space before it stay in the fallback.
+            let runs = t.font_runs("漢字。 Bold 12", 1);
+            let slots: Vec<u16> = runs.iter().map(|(f, _)| *f).collect();
+            assert_eq!(slots, vec![FACES as u16, 1], "{runs:?}");
+            assert_eq!(&"漢字。 Bold 12"[runs[1].1.clone()], "Bold 12");
         }
         for f in fallbacks {
             t.add_fallback(f);
