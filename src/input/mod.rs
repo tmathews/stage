@@ -60,4 +60,9 @@ pub struct PointerState {
     pub shift: bool,
     /// Whether Alt is held, mirrored the same way.
     pub alt: bool,
+    /// Accumulated relative motion this iteration, in logical pixels: it
+    /// keeps coming while the pointer is held still, and past the screen's
+    /// edges.
+    pub rel_dx: f64,
+    pub rel_dy: f64,
 }

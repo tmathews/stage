@@ -67,6 +67,12 @@ pub enum InputEvent {
         x: f32,
         y: f32,
     },
+    /// The mouse moved by this much, in app pixels, while its pointer is
+    /// held still (see [`Engine::lock_pointer`](crate::Engine::lock_pointer)).
+    MouseMotion {
+        dx: f32,
+        dy: f32,
+    },
     MouseButton {
         button: MouseButton,
         down: bool,
@@ -89,6 +95,12 @@ pub struct Mouse {
     released: u8,
     /// Scrolled this tick.
     pub scroll: (f32, f32),
+    /// Moved this tick, in app pixels: what a drag follows, since it keeps
+    /// counting while the pointer is held still.
+    pub motion: (f32, f32),
+    /// Whether a position has arrived yet, so the first isn't a leap from
+    /// the corner.
+    placed: bool,
 }
 
 impl Mouse {
@@ -172,8 +184,17 @@ impl DeviceState {
             }
             InputEvent::Text(t) => self.text.push_str(t),
             InputEvent::MouseMove { x, y } => {
+                if self.mouse.placed {
+                    self.mouse.motion.0 += x - self.mouse.x;
+                    self.mouse.motion.1 += y - self.mouse.y;
+                }
                 self.mouse.x = *x;
                 self.mouse.y = *y;
+                self.mouse.placed = true;
+            }
+            InputEvent::MouseMotion { dx, dy } => {
+                self.mouse.motion.0 += dx;
+                self.mouse.motion.1 += dy;
             }
             InputEvent::MouseButton { button, down } => {
                 let bit = button.bit();
@@ -296,6 +317,7 @@ impl DeviceState {
         self.mouse.pressed = 0;
         self.mouse.released = 0;
         self.mouse.scroll = (0.0, 0.0);
+        self.mouse.motion = (0.0, 0.0);
         self.text.clear();
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             pad.pressed = 0;
@@ -326,6 +348,18 @@ mod tests {
 
     fn key(key: Key, down: bool) -> InputEvent {
         InputEvent::Key { key, down }
+    }
+
+    #[test]
+    fn motion_counts_moves_and_held_still_motion() {
+        let mut d = DeviceState::default();
+        d.apply(&InputEvent::MouseMove { x: 100.0, y: 50.0 });
+        assert_eq!(d.mouse.motion, (0.0, 0.0), "the first place isn't a move");
+        d.apply(&InputEvent::MouseMove { x: 110.0, y: 45.0 });
+        d.apply(&InputEvent::MouseMotion { dx: 3.0, dy: 1.0 });
+        assert_eq!(d.mouse.motion, (13.0, -4.0));
+        d.end_tick();
+        assert_eq!(d.mouse.motion, (0.0, 0.0));
     }
 
     #[test]

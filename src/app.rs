@@ -193,6 +193,12 @@ pub trait Engine<A> {
     /// The cursor's shape over the window, until set again: such as arrows
     /// over a border that can be dragged, or a bar over text.
     fn set_cursor(&mut self, cursor: crate::Cursor);
+    /// Hold the pointer still and hide it, or let it go back to where it
+    /// was held. While held, the mouse's
+    /// [`motion`](crate::input::Mouse::motion) keeps counting however far
+    /// it goes: for dragging a value as far as the user likes. A desktop
+    /// that can't hold it lets the drag stop at the screen's edge.
+    fn lock_pointer(&mut self, on: bool);
     /// Pause what plays on a bus where it is, fades included, for a pause
     /// menu; false carries on. [`Bus::Master`] pauses everything. Sounds
     /// played on a paused bus wait too.
@@ -266,6 +272,7 @@ pub struct Stage<A> {
     pub(crate) fullscreen: bool,
     pub(crate) cursor_shown: bool,
     pub(crate) cursor: crate::Cursor,
+    pub(crate) pointer_lock: bool,
     /// Icons by the order they were added, and by name.
     pub(crate) icons: Vec<(&'static [u8], bool)>,
     icon_names: HashMap<String, Icon>,
@@ -335,6 +342,7 @@ impl<A: Copy + Eq + Hash> Stage<A> {
             fullscreen: false,
             cursor_shown: true,
             cursor: crate::Cursor::Default,
+            pointer_lock: false,
             icons: Vec::new(),
             icon_names: HashMap::new(),
             size: match config.fit {
@@ -602,6 +610,10 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
 
     fn set_cursor(&mut self, cursor: crate::Cursor) {
         self.cursor = cursor;
+    }
+
+    fn lock_pointer(&mut self, on: bool) {
+        self.pointer_lock = on;
     }
 
     fn pause_bus(&mut self, bus: Bus, paused: bool) {

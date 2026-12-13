@@ -32,6 +32,7 @@ use xkbcommon::xkb;
 
 mod cursor;
 mod gamepad;
+mod lock;
 
 pub const BTN_LEFT: u32 = 272;
 pub const BTN_RIGHT: u32 = 273;
@@ -187,6 +188,11 @@ pub struct Platform {
 
     /// The seat's gamepads, when the compositor hands them out itself.
     gamepads: Option<gamepad::Pads>,
+
+    /// Holding the pointer still for a drag; see `lock.rs`.
+    lock: lock::Lock,
+    /// For objects made after setup, such as a pointer hold.
+    qh: QueueHandle<Platform>,
 }
 
 /// Did this error kill the connection, or is it just "not right now"?
@@ -343,6 +349,12 @@ pub fn init(title: &str, app_id: &str, logical: (u32, u32)) -> Result<Init, Stri
         main_device: None,
         gpu_changed: false,
         pointer_state: PointerState::default(),
+        lock: lock::Lock {
+            constraints: globals.bind(&qh, 1..=1, ()).ok(),
+            relative_manager: globals.bind(&qh, 1..=1, ()).ok(),
+            ..Default::default()
+        },
+        qh: qh.clone(),
         gamepads,
     };
 
@@ -474,6 +486,8 @@ impl Platform {
         self.pointer_state.scroll_dx = 0.0;
         self.pointer_state.scroll_dy = 0.0;
         self.pointer_state.scroll_finger = false;
+        self.pointer_state.rel_dx = 0.0;
+        self.pointer_state.rel_dy = 0.0;
     }
 
     /// When the next key repeat is due, if a repeating key is held.
@@ -768,6 +782,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for Platform {
             if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
                 let pointer = seat.get_pointer(qh, ());
                 state.cursor_shape_device = state.pointer_shape_device(&pointer, qh);
+                state.follow_relative(&pointer, qh);
                 state.pointer = Some(pointer);
             }
             if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {

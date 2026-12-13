@@ -1270,7 +1270,8 @@ impl Window {
                     platform.unset_fullscreen();
                 }
             }
-            platform.set_cursor_hidden(!stage.cursor_shown);
+            platform.lock_pointer(stage.pointer_lock);
+            platform.set_cursor_hidden(!stage.cursor_shown || platform.pointer_locked());
             platform.set_cursor(stage.cursor);
             stage.fullscreen = platform.fullscreen;
         }
@@ -1405,6 +1406,14 @@ impl Window {
         let (x, y) = self.view.to_game(pointer.x as f32, pointer.y as f32);
         if (x, y) != (stage.devices.mouse.x, stage.devices.mouse.y) {
             stage.devices.apply(&InputEvent::MouseMove { x, y });
+        }
+        // Held still, the pointer doesn't move; its motion comes this way.
+        if platform.pointer_locked() && (pointer.rel_dx, pointer.rel_dy) != (0.0, 0.0) {
+            let s = self.view.scale;
+            stage.devices.apply(&InputEvent::MouseMotion {
+                dx: pointer.rel_dx as f32 / s,
+                dy: pointer.rel_dy as f32 / s,
+            });
         }
         for ev in mouse_events(&pointer, |b| stage.devices.mouse.down(b)) {
             stage.devices.apply(&ev);
