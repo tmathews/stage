@@ -96,6 +96,8 @@ opening the window, with its line number in the error.
 | `click <Button> down\|up` | `41 click Left down` | Press or release a mouse button |
 | `paste <text>` | `50 paste hello there` | Paste text, as if a paste asked for had arrived |
 | `scroll <dx> <dy>` | `44 scroll 0 3` | Turn the wheel, in notches: positive `dy` scrolls down |
+| `swipe <dx> <dy>` | `45 swipe 0 -40` | Move two fingers on a touchpad, in app pixels, without the scroll a real one also sends |
+| `pinch <scale>` | `46 pinch 1.25` | Pinch a touchpad: 1.25 grows a quarter, 0.8 shrinks |
 | `pad <n> connect [family] [motion]` | `0 pad 0 connect playstation motion` | Plug in gamepad `n` (0 to 3), with motion sensors when `motion` is given |
 | `pad <n> disconnect` | `90 pad 0 disconnect` | Unplug gamepad `n` |
 | `pad <n> <Button> down\|up` | `32 pad 0 South down` | Press or release a pad button |

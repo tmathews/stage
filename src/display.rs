@@ -1233,6 +1233,17 @@ impl Window {
         })
     }
 
+    /// Change how the app's pixels cover the window, from the next poll:
+    /// `size` is the app's resolution for [`Fit::Letterbox`], and
+    /// [`Fit::Window`] ignores it. A game and its editor share a window
+    /// this way, the game letterboxed and the editor over the whole window.
+    pub fn set_fit(&mut self, fit: Fit, size: (f32, f32)) {
+        self.fit = fit;
+        if fit == Fit::Letterbox {
+            self.game_size = size;
+        }
+    }
+
     /// Frames presented so far.
     pub fn frames(&self) -> u64 {
         self.frames
@@ -1452,6 +1463,18 @@ impl Window {
         }
         for ev in mouse_events(&pointer, |b| stage.devices.mouse.down(b)) {
             stage.devices.apply(&ev);
+        }
+        if pointer.scroll_finger && (pointer.scroll_dx, pointer.scroll_dy) != (0.0, 0.0) {
+            let s = self.view.scale;
+            stage.devices.apply(&InputEvent::Swipe {
+                dx: pointer.scroll_dx as f32 / s,
+                dy: pointer.scroll_dy as f32 / s,
+            });
+        }
+        if pointer.pinch > 0.0 {
+            stage.devices.apply(&InputEvent::Pinch {
+                scale: pointer.pinch as f32,
+            });
         }
         platform.end_input_frame();
         true

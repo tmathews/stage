@@ -85,6 +85,18 @@ pub enum InputEvent {
         dx: f32,
         dy: f32,
     },
+    /// Two fingers moved on a touchpad, in app pixels. The same movement
+    /// also arrives as a [`Scroll`](Self::Scroll), for what scrolls
+    /// either way.
+    Swipe {
+        dx: f32,
+        dy: f32,
+    },
+    /// A touchpad pinch: `scale` is how much it grew, 1.1 being a tenth
+    /// larger.
+    Pinch {
+        scale: f32,
+    },
     Pad(PadEvent),
 }
 
@@ -98,6 +110,12 @@ pub struct Mouse {
     released: u8,
     /// Scrolled this tick.
     pub scroll: (f32, f32),
+    /// Two fingers moved on a touchpad this tick, in app pixels: a pan in
+    /// an editor. Zero for a wheel, whose turns are only in `scroll`.
+    pub swipe: (f32, f32),
+    /// How much a touchpad pinch grew this tick, less one: 0.1 is a tenth
+    /// larger, and 0 no pinch.
+    pub pinch: f32,
     /// Moved this tick, in app pixels: what a drag follows, since it keeps
     /// counting while the pointer is held still.
     pub motion: (f32, f32),
@@ -219,6 +237,13 @@ impl DeviceState {
                 self.mouse.scroll.0 += dx;
                 self.mouse.scroll.1 += dy;
             }
+            InputEvent::Swipe { dx, dy } => {
+                self.mouse.swipe.0 += dx;
+                self.mouse.swipe.1 += dy;
+            }
+            InputEvent::Pinch { scale } => {
+                self.mouse.pinch = (1.0 + self.mouse.pinch) * scale - 1.0;
+            }
             InputEvent::Pad(p) => self.apply_pad(p),
         }
     }
@@ -323,6 +348,8 @@ impl DeviceState {
         self.mouse.pressed = 0;
         self.mouse.released = 0;
         self.mouse.scroll = (0.0, 0.0);
+        self.mouse.swipe = (0.0, 0.0);
+        self.mouse.pinch = 0.0;
         self.mouse.motion = (0.0, 0.0);
         self.text.clear();
         self.pasted = None;
@@ -382,6 +409,20 @@ mod tests {
         assert_eq!(d.repeats, vec![Key::Backspace, Key::Backspace]);
         d.end_tick();
         assert!(d.repeats.is_empty());
+    }
+
+    #[test]
+    fn pinches_multiply_and_swipes_add_until_the_tick_ends() {
+        let mut d = DeviceState::default();
+        d.apply(&InputEvent::Pinch { scale: 1.25 });
+        d.apply(&InputEvent::Pinch { scale: 1.2 });
+        d.apply(&InputEvent::Swipe { dx: 3.0, dy: 1.0 });
+        d.apply(&InputEvent::Swipe { dx: 2.0, dy: -4.0 });
+        assert!((d.mouse.pinch - 0.5).abs() < 1e-6);
+        assert_eq!(d.mouse.swipe, (5.0, -3.0));
+        assert_eq!(d.mouse.scroll, (0.0, 0.0));
+        d.end_tick();
+        assert_eq!((d.mouse.pinch, d.mouse.swipe), (0.0, (0.0, 0.0)));
     }
 
     #[test]

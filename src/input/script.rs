@@ -90,6 +90,11 @@ impl Script {
                     dx: num(dx)?,
                     dy: num(dy)?,
                 }),
+                ["swipe", dx, dy] => Step::Input(InputEvent::Swipe {
+                    dx: num(dx)?,
+                    dy: num(dy)?,
+                }),
+                ["pinch", scale] => Step::Input(InputEvent::Pinch { scale: num(scale)? }),
                 ["click", b, d] => Step::Input(InputEvent::MouseButton {
                     button: MouseButton::from_name(b).ok_or_else(bad)?,
                     down: down(d)?,
@@ -179,6 +184,19 @@ mod tests {
         assert_eq!(
             s.due(1)[0].1,
             Step::Input(InputEvent::Paste("two words".into()))
+        );
+    }
+
+    #[test]
+    fn touchpad_gestures_play() {
+        let mut s = Script::parse("1 swipe 4 -8\n1 pinch 1.25\n").unwrap();
+        let due: Vec<Step> = s.due(1).iter().map(|(_, step)| step.clone()).collect();
+        assert_eq!(
+            due,
+            [
+                Step::Input(InputEvent::Swipe { dx: 4.0, dy: -8.0 }),
+                Step::Input(InputEvent::Pinch { scale: 1.25 }),
+            ]
         );
     }
 

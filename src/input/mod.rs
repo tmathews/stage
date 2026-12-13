@@ -53,6 +53,9 @@ pub struct PointerState {
     /// rather than a mouse wheel: a wheel notch is a discrete jump, while a
     /// finger tracks 1:1.
     pub scroll_finger: bool,
+    /// How much a touchpad pinch grew this iteration, as a factor: 1.1 is
+    /// a tenth larger. 0 when there was no pinch.
+    pub pinch: f64,
     /// Whether Ctrl is held, mirrored from the keyboard's modifier state so
     /// click handling can see it.
     pub ctrl: bool,
