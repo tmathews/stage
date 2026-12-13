@@ -43,7 +43,7 @@ const CONFIG: Config<Action> = Config {
     audio: "audio",
     font: None,
     volume: 1.0,
-    mute_env: "HELLO_MUTE",
+    fallback_fonts: &[],
     bindings,
     quit: &[Key::Escape],
 };
@@ -92,10 +92,16 @@ impl Hello {
 
 fn main() -> ExitCode {
     stage::log::init();
+    let opts = match stage::args::Options::parse() {
+        Ok(opts) => opts,
+        Err(e) => {
+            eprintln!("{e}\n\n{}", stage::args::USAGE);
+            return ExitCode::from(2);
+        }
+    };
     let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/assets");
-    let mute = std::env::var_os(CONFIG.mute_env).is_some();
-    let mut stage = Stage::new(&CONFIG, Vfs::dir(assets), !mute);
-    let mut window = match Window::open(&CONFIG, &stage) {
+    let mut stage = Stage::new(&CONFIG, Vfs::dir(assets), !opts.mute);
+    let mut window = match Window::with_options(&CONFIG, &stage, &opts) {
         Ok(window) => window,
         Err(e) => {
             eprintln!("{e}");

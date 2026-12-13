@@ -6,7 +6,7 @@ way a player does, and gives tools and agents a way to see a change
 without a person at the screen.
 
 ```sh
-STAGE_HEADLESS=960x540 STAGE_SCRIPT=walk.txt cargo run --example hello
+cargo run --example hello -- --headless=960x540 --script walk.txt
 ```
 
 That runs the example offscreen at 960x540, plays the input in `walk.txt`,
@@ -20,17 +20,42 @@ and exits when the script ends.
 
 ## Running
 
-| Variable | Effect |
+| Flag | Effect |
 | --- | --- |
-| `STAGE_HEADLESS` | Draw offscreen, at the app's window size or at `WxH` |
-| `STAGE_SCRIPT` | Play the script at this path |
+| `--headless[=WxH]` | Draw offscreen, at the app's window size or at `WxH` |
+| `--script PATH` | Play the script at this path |
+| `--mute` | Run without sound |
+| `--log SPEC` | Log levels, such as `debug` or `warn,Render=debug` |
 
-Either works alone. A script in a real window plays over live input, which
-helps reproduce a bug by hand. A headless run without a script runs until
-the app quits.
+Either of the first two works alone. A script in a real window plays over
+live input, which helps reproduce a bug by hand. A headless run without a
+script runs until the app quits.
 
 A headless run ends once its script has played and its last screenshot is
 saved. It needs a Vulkan 1.3 driver but no Wayland compositor.
+
+### Taking the Flags in an App
+
+Stage never reads the command line itself, so an app chooses whether to
+take these flags. One that does parses them and opens its window from the
+result; arguments Stage doesn't know come back for the app's own use:
+
+```rust
+stage::log::init();
+let opts = stage::args::Options::parse()?;
+let mut stage = Stage::new(&CONFIG, files, !opts.mute);
+let mut window = Window::with_options(&CONFIG, &stage, &opts)?;
+```
+
+An app with its own argument parser skips that and calls the pieces
+directly: `Window::headless` opens an offscreen window, and `Window::play`
+plays a parsed `Script`. A script's frame 0 is the frame it starts on.
+
+### Logging
+
+The `STAGE_LOG` variable sets log levels as `--log` does, and stays a
+variable on purpose: it works before an app parses its arguments, and in
+tests, which take no flags. `--log` wins when both are given.
 
 ## Why Runs Repeat Exactly
 

@@ -2,15 +2,9 @@
 //! one for headless runs. The app's loop polls it for input, then presents
 //! the frame the app drew.
 //!
-//! Two environment variables turn any app into an automated test:
-//!
-//! | Variable | Effect |
-//! | --- | --- |
-//! | `STAGE_HEADLESS` | Draw offscreen with no display, at the window size or `WxH` |
-//! | `STAGE_SCRIPT` | Play input from a script file (see [`crate::input::Script`]) |
-//!
-//! A headless run steps time by a 60th of a second a frame, so a scripted
-//! run plays the same however fast the machine is.
+//! A headless window steps time by a 60th of a second a frame, so a
+//! scripted run plays the same however fast the machine is. See
+//! [`crate::args`] for the flags that ask for one.
 
 use std::hash::Hash;
 use std::os::fd::AsRawFd;
@@ -832,6 +826,8 @@ pub struct Window {
     size: Point,
     quit: &'static [Key],
     script: Option<Script>,
+    /// The frame the script started on: its frame 0.
+    script_start: u64,
     /// A picture asked for this frame, saved once it's drawn.
     shot: Option<PathBuf>,
     frames: u64,
@@ -847,29 +843,35 @@ pub struct Window {
 }
 
 impl Window {
-    /// Open the window and its renderer, or an offscreen one when
-    /// `STAGE_HEADLESS` is set. `STAGE_SCRIPT` names a script to play.
+    /// Open the window and its renderer.
     pub fn open<A>(config: &Config<A>, stage: &Stage<A>) -> Result<Window, String> {
-        let script = match std::env::var_os("STAGE_SCRIPT") {
-            Some(path) => {
-                let text = std::fs::read_to_string(&path)
-                    .map_err(|e| format!("{}: {e}", Path::new(&path).display()))?;
-                Some(Script::parse(&text)?)
-            }
-            None => None,
+        Window::wayland(config, stage)
+    }
+
+    /// Open the window the flags ask for: offscreen with `--headless`, and
+    /// playing the script `--script` names.
+    pub fn with_options<A>(
+        config: &Config<A>,
+        stage: &Stage<A>,
+        opts: &crate::args::Options,
+    ) -> Result<Window, String> {
+        let mut window = match opts.headless {
+            Some(size) => Window::headless(config, stage, size.unwrap_or(config.window))?,
+            None => Window::open(config, stage)?,
         };
-        let mut window = match std::env::var("STAGE_HEADLESS") {
-            Ok(size) => {
-                let size = size
-                    .split_once('x')
-                    .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
-                    .unwrap_or(config.window);
-                Window::headless(config, stage, size)?
-            }
-            Err(_) => Window::wayland(config, stage)?,
-        };
-        window.script = script;
+        if let Some(path) = &opts.script {
+            let text =
+                std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            window.play(Script::parse(&text)?);
+        }
         Ok(window)
+    }
+
+    /// Play a script's input and screenshots from the next frame on. A
+    /// headless window ends the run when the script does.
+    pub fn play(&mut self, script: Script) {
+        self.script = Some(script);
+        self.script_start = self.frames;
     }
 
     /// An offscreen window of `size` pixels, with time made virtual: each
@@ -982,6 +984,17 @@ impl Window {
         let mut ts = TextSystem::new(&gfx.device, &gfx.mem_props, scale)?;
         let atlas_set = renderer.register_texture(&gfx.device, &ts.texture)?;
         let face = load_font(&mut ts, stage, config.font);
+        // The app's fallbacks come before the system's, so they win.
+        for name in config.fallback_fonts {
+            match stage
+                .vfs
+                .read(name)
+                .and_then(|b| Font::from_bytes(b, 0).ok_or("not a font".to_string()))
+            {
+                Ok(font) => ts.add_fallback(font),
+                Err(e) => crate::log_w!("Text", "{name}: {e}"),
+            }
+        }
         let game_size = (config.width, config.height);
         Ok(Window {
             backend,
@@ -1001,6 +1014,7 @@ impl Window {
             size: Point::new(w as f32, h as f32),
             quit: config.quit,
             script: None,
+            script_start: 0,
             shot: None,
             frames: 0,
             pads: None,
@@ -1030,7 +1044,7 @@ impl Window {
 
         let headless = matches!(self.backend, Backend::Headless { .. });
         if let Some(script) = &mut self.script {
-            for (_, step) in script.due(self.frames) {
+            for (_, step) in script.due(self.frames - self.script_start) {
                 match step {
                     Step::Input(ev) => stage.devices.apply(ev),
                     Step::Shot(path) => self.shot = Some(path.clone()),

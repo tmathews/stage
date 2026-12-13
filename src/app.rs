@@ -37,10 +37,12 @@ pub struct Config<A: 'static> {
     /// A font in the app's file system for [`Draw::Text`]; the engine's
     /// bold face if none.
     pub font: Option<&'static str>,
+    /// Fonts in the app's file system for scripts its font lacks, such as
+    /// CJK, tried before the system's fallbacks. Shipping one makes the
+    /// game look the same on every machine.
+    pub fallback_fonts: &'static [&'static str],
     /// Scales every sound: 1.0 as mastered.
     pub volume: f32,
-    /// An environment variable that, when set, turns sound off.
-    pub mute_env: &'static str,
     /// The default bindings of the app's actions. Players can rebind them
     /// through [`Stage::input`].
     pub bindings: fn(&mut InputMap<A>),

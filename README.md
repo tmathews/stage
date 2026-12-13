@@ -23,8 +23,8 @@ That opens a window with a box that the arrow keys, WASD or a gamepad move.
 | `showcase3d` | Lit, skinned and blended models under a 2D HUD |
 | `pads` | Gamepad events as they arrive, with rumble |
 
-The 3D example also shows a glTF model named by `STAGE_MODEL`, animated by
-its own clips or those in `STAGE_CLIPS`.
+The 3D example also shows a glTF model named after `--`, animated by its own
+clips or those in a second file named after it.
 
 ## What It Provides
 
@@ -58,3 +58,4 @@ Vulkan.
 | --- | --- |
 | [Automated Runs](docs/automated-runs.md) | Headless runs, input scripts and screenshots |
 | [Shaders](docs/shaders.md) | Building the engine's shaders, and writing materials |
+| [Testing](docs/testing.md) | Running Stage's own tests, and what they need |

@@ -50,6 +50,7 @@
 //! | [`camera`], [`camera2d`] | 3D orbit and fly cameras; a following 2D camera |
 //! | [`geom`], [`math`] | 2D points and rects; 3D math in Vulkan's conventions |
 //! | [`log`] | Leveled, categorised logging to stderr and a file |
+//! | [`args`] | The flags every app can take: headless, script, mute, log |
 //!
 //! The Linux backend draws with Vulkan in a Wayland window. Its lower layers
 //! are public for apps that need more than [`Draw`]:
@@ -68,6 +69,7 @@ mod app;
 mod audio;
 mod images;
 
+pub mod args;
 pub mod camera;
 pub mod camera2d;
 pub mod clock;

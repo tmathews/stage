@@ -192,10 +192,6 @@ pub const ICON_RASTER: f32 = 48.0;
 const SIZED_EXACT: u32 = 48;
 const SIZED_STEP: f32 = 1.125;
 
-/// Environment variable that overrides the CJK fallback font path, skipping the
-/// fontconfig lookup.
-pub const CJK_FONT_ENV: &str = "STAGE_CJK_FONT";
-
 /// Handle for an icon in the shared icon atlas. Apps choose their own ids
 /// (typically an enum discriminant); the only reserved value is [`IconId::BUSY`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -1498,7 +1494,7 @@ const SCRIPTS: &[(char, &[&str])] = &[
 /// Fallback fonts for scripts the embedded face lacks, best first (CJK
 /// leads): for each script, the most preferred installed face that actually
 /// maps its probe character — a name is not a promise — unless a font already
-/// chosen covers it. An explicit [`CJK_FONT_ENV`] stands in for the CJK one.
+/// chosen covers it.
 /// Each is passed to `found` as soon as it is read. Nothing installed for a
 /// script: its text renders as tofu, exactly as without a fallback.
 fn load_fallback_fonts(db: &fontdb::Database, mut found: impl FnMut(Font)) {
@@ -1510,26 +1506,20 @@ fn load_fallback_fonts(db: &fontdb::Database, mut found: impl FnMut(Font)) {
         {
             continue;
         }
-        let font = if probe == CJK_PROBE && std::env::var_os(CJK_FONT_ENV).is_some() {
-            std::env::var_os(CJK_FONT_ENV)
-                .and_then(|p| std::fs::read(p).ok())
-                .and_then(|b| Font::from_bytes(b, 0))
-        } else {
-            ranked(db, prefer).into_iter().find_map(|f| {
-                // Cheap test on the mapped data before copying a 20 MB file.
-                let covers = db
-                    .with_face_data(f.id, |data, index| {
-                        swash::FontRef::from_index(data, index as usize)
-                            .is_some_and(|r| r.charmap().map(probe) != 0)
-                    })
-                    .unwrap_or(false);
-                if covers {
-                    face_bytes(db, f.id).and_then(|(b, i)| Font::from_bytes(b, i))
-                } else {
-                    None
-                }
-            })
-        };
+        let font = ranked(db, prefer).into_iter().find_map(|f| {
+            // Cheap test on the mapped data before copying a 20 MB file.
+            let covers = db
+                .with_face_data(f.id, |data, index| {
+                    swash::FontRef::from_index(data, index as usize)
+                        .is_some_and(|r| r.charmap().map(probe) != 0)
+                })
+                .unwrap_or(false);
+            if covers {
+                face_bytes(db, f.id).and_then(|(b, i)| Font::from_bytes(b, i))
+            } else {
+                None
+            }
+        });
         if let Some(font) = font {
             chosen.push(font.clone());
             found(font);

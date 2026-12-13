@@ -1,9 +1,13 @@
 //! 3D in a Stage app: an orbit camera over a ground plane and a few
 //! shapes, lit by one light, with a 2D HUD drawn over the top.
 //!
-//! Set `STAGE_MODEL` to a `.glb` file to show it in the middle; it plays
-//! its first animation, or the first one in `STAGE_CLIPS`, another `.glb`
-//! whose clips share the model's bone names. Its first morph target pulses.
+//! Name a `.glb` file to show it in the middle; it plays its first
+//! animation, or the first one in a second `.glb` named after it whose clips
+//! share the model's bone names. Its first morph target pulses:
+//!
+//! ```sh
+//! cargo run --example showcase3d -- model.glb clips.glb
+//! ```
 //!
 //! Arrows or the left stick orbit the camera; Escape quits.
 
@@ -43,7 +47,7 @@ const CONFIG: Config<Action> = Config {
     audio: "audio",
     font: None,
     volume: 1.0,
-    mute_env: "SHOWCASE_MUTE",
+    fallback_fonts: &[],
     bindings,
     quit: &[Key::Escape],
 };
@@ -67,16 +71,16 @@ struct Scene {
     time: f32,
 }
 
-/// The model in `STAGE_MODEL`, its folder mounted so its files resolve.
-fn character(engine: &mut Stage<Action>) -> Result<Option<Character>, String> {
-    let Some(path) = std::env::var_os("STAGE_MODEL") else {
+/// The model named on the command line, with clips from a second file.
+fn character(engine: &mut Stage<Action>, files: &[String]) -> Result<Option<Character>, String> {
+    let Some(path) = files.first() else {
         return Ok(None);
     };
-    let bytes = std::fs::read(&path).map_err(|e| format!("{path:?}: {e}"))?;
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let model = Model::from_glb(&bytes)?;
     let mut clips: Vec<Arc<model::Clip>> = model.clips.iter().cloned().map(Arc::new).collect();
-    if let Some(extra) = std::env::var_os("STAGE_CLIPS") {
-        let bytes = std::fs::read(&extra).map_err(|e| format!("{extra:?}: {e}"))?;
+    if let Some(extra) = files.get(1) {
+        let bytes = std::fs::read(extra).map_err(|e| format!("{extra}: {e}"))?;
         clips = Model::from_glb(&bytes)?
             .clips
             .into_iter()
@@ -111,7 +115,7 @@ fn character(engine: &mut Stage<Action>) -> Result<Option<Character>, String> {
 }
 
 impl Scene {
-    fn new(engine: &mut Stage<Action>) -> Result<Scene, String> {
+    fn new(engine: &mut Stage<Action>, files: &[String]) -> Result<Scene, String> {
         let orbit = OrbitCamera {
             target: Vec3::new(0.0, 1.0, 0.0),
             distance: 6.0,
@@ -133,7 +137,7 @@ impl Scene {
                 model::capsule(0.35, 1.2, 24, 8),
                 [0.95, 0.8, 0.3, 0.6],
             )),
-            character: character(engine)?,
+            character: character(engine, files)?,
             orbit,
             time: 0.0,
         })
@@ -209,12 +213,18 @@ impl Scene {
 
 fn main() -> ExitCode {
     stage::log::init();
+    let opts = match stage::args::Options::parse() {
+        Ok(opts) => opts,
+        Err(e) => {
+            eprintln!("{e}\n\n{}", stage::args::USAGE);
+            return ExitCode::from(2);
+        }
+    };
     let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/assets");
-    let mute = std::env::var_os(CONFIG.mute_env).is_some();
-    let mut stage = Stage::new(&CONFIG, Vfs::dir(assets), !mute);
+    let mut stage = Stage::new(&CONFIG, Vfs::dir(assets), !opts.mute);
     let mut run = || -> Result<(), String> {
-        let mut window = Window::open(&CONFIG, &stage)?;
-        let mut scene = Scene::new(&mut stage)?;
+        let mut window = Window::with_options(&CONFIG, &stage, &opts)?;
+        let mut scene = Scene::new(&mut stage, &opts.rest)?;
         let mut clock = Clock::new();
         while window.poll(&mut stage) {
             scene.tick(&mut stage, clock.dt());
