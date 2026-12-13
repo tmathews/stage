@@ -14,4 +14,9 @@ author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 severity = 3
 state = "open"
 created_at = "2026-12-13T18:48:19.406167994Z"
-updated_at = "2026-12-13T18:48:19.406204232Z"
+updated_at = "2026-12-13T19:32:14.401452103Z"
+
+[[notes]]
+timestamp = "2026-12-13T19:32:14.401451131Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = "Key repeat was missing: DeviceState folded repeats into the first press. It now lists them separately. Cursor shapes, pointer lock and clipboard remain."
