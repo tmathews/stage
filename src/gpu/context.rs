@@ -102,8 +102,8 @@ pub struct Gfx {
     /// owning clone, not a raw `wl_display` pointer, deliberately: the
     /// driver's WSI sends Wayland requests when the surface and swapchain are
     /// destroyed, so this `Gfx` must keep the display alive until its own
-    /// `Drop` has run. An app that let its connection die first was irokesim
-    /// bug #15 — a segfault inside RADV on every clean quit.
+    /// `Drop` has run. An app that lets its connection die first segfaults
+    /// inside the driver on every clean quit.
     ///
     /// `None` for a [`headless`](Gfx::headless) context, which has no display
     /// and no windows.

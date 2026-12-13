@@ -64,6 +64,7 @@ mod app;
 mod audio;
 mod images;
 
+pub mod camera2d;
 pub mod clock;
 pub mod geom;
 pub mod input;
@@ -87,7 +88,10 @@ pub mod vg;
 #[cfg(target_os = "linux")]
 pub mod window;
 
-pub use app::{Config, Draw, Engine, Filter, Pointer, Stage, Status};
+pub use app::{
+    Align, BlendMode, Config, Draw, Engine, Filter, Group, Label, Material, Pointer, Ruby, Shade,
+    Sprite, Stage, Status, View2d, MATERIAL_PARAMS,
+};
 pub use audio::{Audio, Bus, Mixer, Play, SoundHandle};
 pub use clock::{Clock, FixedStep, GameClock};
 pub use images::{Bitmap, Image, Images};

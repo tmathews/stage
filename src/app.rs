@@ -2,6 +2,7 @@
 //! code is written against, and [`Stage`], the engine's state that
 //! implements it.
 
+use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 use std::time::Duration;
@@ -111,6 +112,11 @@ pub trait Engine<A> {
     fn stop_music(&mut self, fade: f32);
     /// A bus's volume: 1.0 as mastered. For a settings screen's sliders.
     fn set_volume(&mut self, bus: Bus, volume: f32);
+    /// Load a material: a SPIR-V fragment shader in the app's files (see
+    /// `shaders/blur.frag` for what it's given). Once per name.
+    fn material(&mut self, name: &str) -> Result<Material, String>;
+    /// Full-screen effects run over each frame in order, until replaced.
+    fn set_post(&mut self, effects: Vec<Shade>);
     /// A random int with min <= n < max.
     fn random(&mut self, min: i64, max: i64) -> i64;
     /// Game seconds: stops while the window is hidden or the game paused.
@@ -140,6 +146,11 @@ pub struct Stage<A> {
     /// What the app drew this frame, in order. The app's loop clears it
     /// before drawing a frame.
     pub draws: Vec<Draw>,
+    /// Materials by name, and the shaders not yet given to the renderer.
+    materials: HashMap<String, Material>,
+    pub(crate) shaders: Vec<Vec<u8>>,
+    /// Effects over the whole frame.
+    pub(crate) post: Vec<Shade>,
     /// Rumble asked for this frame: pad slot, strong, weak, seconds.
     pub(crate) rumbles: Vec<(usize, f32, f32, f32)>,
     pub(crate) status: Option<Status>,
@@ -167,6 +178,9 @@ impl<A: Copy + Eq + Hash> Stage<A> {
             players: vec![Player::default()],
             clock: GameClock::new(),
             draws: Vec::new(),
+            materials: HashMap::new(),
+            shaders: Vec::new(),
+            post: Vec::new(),
             rumbles: Vec::new(),
             status: None,
             quit: false,
@@ -308,6 +322,24 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
         }
     }
 
+    fn material(&mut self, name: &str) -> Result<Material, String> {
+        if let Some(&m) = self.materials.get(name) {
+            return Ok(m);
+        }
+        let spv = self.vfs.read(name)?;
+        if spv.len() < 20 || spv[..4] != [0x03, 0x02, 0x23, 0x07] {
+            return Err(format!("{name}: not SPIR-V"));
+        }
+        let m = Material(Material::FIRST_APP + self.shaders.len() as u32);
+        self.shaders.push(spv);
+        self.materials.insert(name.to_string(), m);
+        Ok(m)
+    }
+
+    fn set_post(&mut self, effects: Vec<Shade>) {
+        self.post = effects;
+    }
+
     /// xorshift64: plenty for an app.
     fn random(&mut self, min: i64, max: i64) -> i64 {
         let (lo, hi) = (min.min(max), min.max(max));
@@ -373,6 +405,21 @@ pub enum Filter {
     Nearest,
 }
 
+/// How a draw combines with what's beneath it. Colour is premultiplied
+/// throughout, so each works with translucent art.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BlendMode {
+    /// Over what's beneath, by alpha.
+    #[default]
+    Normal,
+    /// Brightens: light, fire, glow.
+    Add,
+    /// Darkens by the draw's colour: shadows, tints.
+    Multiply,
+    /// Brightens without blowing out: haze, soft light.
+    Screen,
+}
+
 /// The mouse in app pixels, y down. `released`: the left button came up
 /// this tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -381,6 +428,217 @@ pub struct Pointer {
     pub y: f32,
     pub down: bool,
     pub released: bool,
+}
+
+/// Floats of parameters a material gets per draw: seven vec4s.
+pub const MATERIAL_PARAMS: usize = 28;
+
+/// A fragment shader that shades draws in place of the built-in one, from
+/// [`Engine::material`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Material(pub u32);
+
+impl Material {
+    /// A Gaussian blur; parameter 0 is the radius in source pixels. Cheap
+    /// and wide on a reduced-resolution [`Group`].
+    pub const BLUR: Material = Material(1);
+    /// The first id given to an app's own materials.
+    pub(crate) const FIRST_APP: u32 = 2;
+}
+
+/// A material and what it's given for one draw.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shade {
+    pub material: Material,
+    pub params: [f32; MATERIAL_PARAMS],
+    /// A second texture the material samples, such as a mask or pattern.
+    pub texture: Option<Image>,
+}
+
+impl Shade {
+    /// `material` with its first parameters set from `params`.
+    pub fn new(material: Material, params: &[f32]) -> Shade {
+        let mut p = [0.0; MATERIAL_PARAMS];
+        let n = params.len().min(MATERIAL_PARAMS);
+        p[..n].copy_from_slice(&params[..n]);
+        Shade {
+            material,
+            params: p,
+            texture: None,
+        }
+    }
+
+    pub fn with_texture(mut self, image: Image) -> Shade {
+        self.texture = Some(image);
+        self
+    }
+}
+
+/// An image drawn with every option: turned, scaled, tinted, blended and
+/// shaded. [`Sprite::new`] gives the plain defaults.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sprite {
+    pub image: Image,
+    /// Source rectangle in image pixels: x, y, width, height.
+    pub src: [f32; 4],
+    /// Where the origin lands.
+    pub x: f32,
+    pub y: f32,
+    /// The point turned and scaled about, in source pixels from the source
+    /// rectangle's top-left.
+    pub origin: [f32; 2],
+    pub scale: [f32; 2],
+    /// Clockwise, in radians.
+    pub rotation: f32,
+    pub flip_x: bool,
+    pub flip_y: bool,
+    /// Multiplies the image's colour: 0xFFFFFF leaves it as it is.
+    pub tint: u32,
+    pub alpha: f32,
+    pub blend: BlendMode,
+    pub shade: Option<Shade>,
+}
+
+impl Sprite {
+    /// `src` of `image` with its top-left at (x, y), drawn as it is.
+    pub fn new(image: Image, src: [f32; 4], x: f32, y: f32) -> Sprite {
+        Sprite {
+            image,
+            src,
+            x,
+            y,
+            origin: [0.0, 0.0],
+            scale: [1.0, 1.0],
+            rotation: 0.0,
+            flip_x: false,
+            flip_y: false,
+            tint: 0xFFFFFF,
+            alpha: 1.0,
+            blend: BlendMode::Normal,
+            shade: None,
+        }
+    }
+
+    /// Turn and scale about the source's centre, placed at (x, y).
+    pub fn centered(mut self) -> Sprite {
+        self.origin = [self.src[2] / 2.0, self.src[3] / 2.0];
+        self
+    }
+}
+
+/// Where a label's lines sit against its x.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Align {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// A reading shown small above part of a label's text: furigana over kanji,
+/// or a gloss over a word.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ruby {
+    /// The byte range of the label's text it reads.
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+}
+
+/// Text with layout: wrapping, alignment, shrinking to fit, revealing a
+/// glyph at a time, and readings above.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Label {
+    pub text: String,
+    /// The top of the first line, at the side `align` names.
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
+    /// 0xRRGGBB.
+    pub color: u32,
+    pub alpha: f32,
+    pub align: Align,
+    /// Wrap lines longer than this. CJK text breaks between any two
+    /// characters; other text between words.
+    pub wrap: Option<f32>,
+    /// Shrink the text until it fits a box this wide and high, wrapping at
+    /// its width.
+    pub fit: Option<[f32; 2]>,
+    /// Show only this many characters, the last fractional one fading in:
+    /// typewriter text.
+    pub reveal: Option<f32>,
+    pub ruby: Vec<Ruby>,
+    /// Line spacing as a multiple of the font's line height.
+    pub spacing: f32,
+}
+
+impl Label {
+    pub fn new(text: impl Into<String>, x: f32, y: f32, size: f32, color: u32) -> Label {
+        Label {
+            text: text.into(),
+            x,
+            y,
+            size,
+            color,
+            alpha: 1.0,
+            align: Align::Left,
+            wrap: None,
+            fit: None,
+            reveal: None,
+            ruby: Vec::new(),
+            spacing: 1.0,
+        }
+    }
+}
+
+/// Draws between [`Draw::Begin`] and [`Draw::End`] are drawn together into
+/// an offscreen layer, then onto what's beneath as one: it fades as a
+/// whole without overlaps showing through, a material outlines or blurs the
+/// whole silhouette, and a lower resolution makes wide blurs cheap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Group {
+    pub alpha: f32,
+    pub blend: BlendMode,
+    pub shade: Option<Shade>,
+    /// The layer's size against the window: 0.5 draws at half size.
+    pub resolution: f32,
+}
+
+impl Default for Group {
+    fn default() -> Group {
+        Group {
+            alpha: 1.0,
+            blend: BlendMode::Normal,
+            shade: None,
+            resolution: 1.0,
+        }
+    }
+}
+
+/// A camera's view of a 2D world: app point = world point x zoom + offset.
+/// [`crate::camera2d::Camera2d`] makes one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct View2d {
+    pub zoom: f32,
+    pub offset: [f32; 2],
+}
+
+impl Default for View2d {
+    fn default() -> View2d {
+        View2d {
+            zoom: 1.0,
+            offset: [0.0, 0.0],
+        }
+    }
+}
+
+impl View2d {
+    pub fn apply(&self, x: f32, y: f32) -> (f32, f32) {
+        (
+            x * self.zoom + self.offset[0],
+            y * self.zoom + self.offset[1],
+        )
+    }
 }
 
 /// One thing drawn, in app pixels, y down from the top-left.
@@ -414,4 +672,53 @@ pub enum Draw {
         size: f32,
         color: u32,
     },
+    Sprite(Sprite),
+    /// A filled rectangle with rounded corners, anti-aliased.
+    Rect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        color: u32,
+        alpha: f32,
+        radius: f32,
+    },
+    Line {
+        from: [f32; 2],
+        to: [f32; 2],
+        width: f32,
+        color: u32,
+        alpha: f32,
+    },
+    /// A soft drop shadow under a rectangle, blurred by `blur` pixels.
+    Shadow {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        blur: f32,
+        color: u32,
+        alpha: f32,
+    },
+    Label(Label),
+    /// An image stretched to a box, its corners kept at their size and its
+    /// edges stretched one way: panels and buttons at any size.
+    NinePatch {
+        image: Image,
+        /// Source rectangle in image pixels.
+        src: [f32; 4],
+        /// Left, top, right and bottom borders, in source pixels.
+        border: [f32; 4],
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        alpha: f32,
+    },
+    /// Draw what follows through a camera; `None` goes back to app pixels.
+    View(Option<View2d>),
+    /// Start a [`Group`].
+    Begin(Group),
+    /// End the innermost group.
+    End,
 }

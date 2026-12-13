@@ -23,7 +23,7 @@ use ash::vk;
 use super::pipeline::PipelineBuilder;
 use super::target::Target;
 
-static FULLSCREEN_VERT: &[u8] = include_bytes!("../../shaders/fullscreen.vert.spv");
+static FULLSCREEN_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fullscreen.vert.spv"));
 
 /// How many distinct source targets one effect can sample before its descriptor
 /// pool is exhausted. Each recreated target consumes a fresh slot, so call

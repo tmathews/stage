@@ -528,7 +528,7 @@ mod tests {
     use super::*;
     use crate::gpu::{compute_pipeline, pipeline_layout, Gfx};
 
-    static PATTERN: &[u8] = include_bytes!("../../shaders/test_pattern.comp.spv");
+    static PATTERN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/test_pattern.comp.spv"));
 
     #[test]
     fn a_compute_pass_writes_a_storage_target() {

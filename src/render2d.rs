@@ -9,8 +9,19 @@ use crate::gpu::pipeline::{self, Blend, PipelineBuilder, VertexLayout};
 use crate::gpu::upload::{self, Buffer, PendingUpload, Texture};
 use crate::FRAMES_IN_FLIGHT;
 
-static UI_VERT: &[u8] = include_bytes!("../shaders/ui.vert.spv");
-static UI_FRAG: &[u8] = include_bytes!("../shaders/ui.frag.spv");
+static UI_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ui.vert.spv"));
+static UI_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ui.frag.spv"));
+static BLUR_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blur.frag.spv"));
+
+/// Floats of material parameters per draw: seven vec4s, which with the
+/// viewport fill the 128 bytes of push constants every Vulkan device has.
+pub const PARAMS: usize = crate::app::MATERIAL_PARAMS;
+/// Push constants: viewport, padding, then the material's parameters.
+const PUSH_SIZE: usize = 16 + PARAMS * 4;
+
+/// The built-in Gaussian blur material: `params[0]` is the radius in the
+/// source's pixels.
+pub const MATERIAL_BLUR: u32 = 1;
 
 pub const MODE_SOLID: u32 = 0;
 pub const MODE_RRECT_FILL: u32 = 1;
@@ -79,7 +90,7 @@ pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
     }))
 }
 
-pub use crate::app::Filter;
+pub use crate::app::{BlendMode, Filter};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TexSlot {
@@ -123,12 +134,28 @@ struct Range {
     first: u32,
     count: u32,
     tex: TexSlot,
+    style: Style,
+}
+
+/// How a range of draws is shaded and blended, beyond its texture.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Style {
+    pub blend: BlendMode,
+    /// 0 for the built-in shading, else a [`Renderer2d::register_material`]
+    /// id.
+    pub material: u32,
+    /// Index into the list's parameter blocks; 0 is all zeros.
+    params: u32,
+    /// The material's second texture, at set 1.
+    pub tex2: Option<TexSlot>,
 }
 
 /// One frame's worth of geometry, built immediate-mode by ui code.
 pub struct DrawList {
     verts: Vec<Vertex>,
     ranges: Vec<Range>,
+    /// Material parameter blocks, by [`Style`]'s index.
+    params: Vec<[f32; PARAMS]>,
     /// logical -> physical pixel scale
     pub scale: f32,
     /// Global opacity multiplied into every vertex, for whole-surface fades
@@ -147,7 +174,9 @@ impl DrawList {
                 first: 0,
                 count: 0,
                 tex: TexSlot::Atlas,
+                style: Style::default(),
             }],
+            params: vec![[0.0; PARAMS]],
             scale,
             opacity: 1.0,
             mask: NO_MASK,
@@ -189,14 +218,60 @@ impl DrawList {
             if cur.count == 0 {
                 cur.tex = tex;
             } else {
-                let first = cur.first + cur.count;
+                let (first, style) = (cur.first + cur.count, cur.style);
                 self.ranges.push(Range {
                     first,
                     count: 0,
                     tex,
+                    style,
                 });
             }
         }
+    }
+
+    /// Shade and blend what is pushed from now on this way: a blend mode,
+    /// and a material with its parameters and second texture. Starts a new
+    /// range, so it costs a pipeline or push-constant change on the GPU.
+    pub fn set_style(
+        &mut self,
+        blend: BlendMode,
+        material: u32,
+        params: Option<[f32; PARAMS]>,
+        tex2: Option<TexSlot>,
+    ) {
+        let params = match params {
+            Some(p) if p != [0.0; PARAMS] => {
+                self.params.push(p);
+                (self.params.len() - 1) as u32
+            }
+            _ => 0,
+        };
+        let style = Style {
+            blend,
+            material,
+            params,
+            tex2,
+        };
+        let cur = self.ranges.last_mut().unwrap();
+        if cur.style == style {
+            return;
+        }
+        if cur.count == 0 {
+            cur.style = style;
+        } else {
+            let (first, tex) = (cur.first + cur.count, cur.tex);
+            self.ranges.push(Range {
+                first,
+                count: 0,
+                tex,
+                style,
+            });
+        }
+    }
+
+    /// Back to plain drawing: normal blending, no material.
+    pub fn reset_style(&mut self) {
+        self.set_style(BlendMode::Normal, 0, None, None);
     }
 
     fn push_quad(
@@ -622,6 +697,27 @@ impl DrawList {
         );
     }
 
+    /// A tinted image on any four corners (TL, TR, BR, BL, logical px), for
+    /// sprites turned, scaled or skewed. The tint multiplies the
+    /// premultiplied texel, so white draws the image as it is.
+    pub fn image_quad(
+        &mut self,
+        corners: [Point; 4],
+        slot: TexSlot,
+        uv: [[f32; 2]; 4],
+        tint: Rgba,
+    ) {
+        self.require_tex(slot);
+        let s = self.scale;
+        self.push_quad(
+            corners.map(|p| [p.x * s, p.y * s]),
+            uv,
+            tint,
+            MODE_ICON,
+            [0.0; 4],
+        );
+    }
+
     /// Where the list is now, for [`rotate_since`](Self::rotate_since).
     pub fn mark(&self) -> usize {
         self.verts.len()
@@ -691,6 +787,10 @@ pub struct Renderer2d {
     pub nearest_sampler: vk::Sampler,
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    /// Pipelines for each blend mode and material in use, made on first use.
+    variants: std::cell::RefCell<std::collections::HashMap<(BlendMode, u32), vk::Pipeline>>,
+    /// Fragment shaders by material id less one.
+    materials: Vec<Vec<u8>>,
     frames: Vec<FrameBuffers>,
     color_format: vk::Format,
     /// YUV textures ([`Renderer2d::ycbcr_conversion`]): one variant of the
@@ -763,15 +863,22 @@ impl Renderer2d {
             }
         };
 
-        // The push block is the output extent, read by both stages.
+        // The push block is the output extent, read by both stages, then a
+        // material's parameters. Set 1 is a material's second texture.
         let pipeline_layout = pipeline::pipeline_layout(
             device,
-            &[desc_layout],
+            &[desc_layout, desc_layout],
             vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-            8,
+            PUSH_SIZE,
         )?;
 
-        let pipeline = Self::build_pipeline(device, pipeline_layout, color_format)?;
+        let pipeline = Self::build_pipeline(
+            device,
+            pipeline_layout,
+            color_format,
+            BlendMode::Normal,
+            UI_FRAG,
+        )?;
 
         let mut frames = Vec::new();
         for _ in 0..FRAMES_IN_FLIGHT {
@@ -800,6 +907,8 @@ impl Renderer2d {
             nearest_sampler,
             pipeline_layout,
             pipeline,
+            variants: Default::default(),
+            materials: vec![BLUR_FRAG.to_vec()],
             frames,
             color_format,
             ycbcr: Default::default(),
@@ -908,11 +1017,17 @@ impl Renderer2d {
             8,
         )
         .map_err(|e| fail(device, e))?;
-        let pipeline =
-            Self::build_pipeline(device, pipeline_layout, self.color_format).map_err(|e| {
-                device.destroy_pipeline_layout(pipeline_layout, None);
-                fail(device, e)
-            })?;
+        let pipeline = Self::build_pipeline(
+            device,
+            pipeline_layout,
+            self.color_format,
+            BlendMode::Normal,
+            UI_FRAG,
+        )
+        .map_err(|e| {
+            device.destroy_pipeline_layout(pipeline_layout, None);
+            fail(device, e)
+        })?;
         Ok(Ycbcr {
             conversion,
             sampler,
@@ -967,12 +1082,14 @@ impl Renderer2d {
         device: &ash::Device,
         layout: vk::PipelineLayout,
         color_format: vk::Format,
+        blend: BlendMode,
+        frag: &[u8],
     ) -> Result<vk::Pipeline, String> {
         PipelineBuilder::new(layout)
             .vert(UI_VERT)
-            .frag(UI_FRAG)
+            .frag(frag)
             .color(color_format)
-            .blend(Blend::Premultiplied)
+            .blend(blend_state(blend))
             .vertex(
                 VertexLayout::new()
                     .buffer(0, std::mem::size_of::<Vertex>() as u32)
@@ -1021,6 +1138,49 @@ impl Renderer2d {
                 )
                 .map_err(|e| format!("desc pool: {e}"))
         }
+    }
+
+    /// Add a material: a fragment shader (SPIR-V) drawn in place of the
+    /// built-in one. It sees the same inputs as `shaders/ui.frag`, the
+    /// draw's texture at set 0, a second texture at set 1, and push
+    /// constants of the viewport, eight bytes of padding and [`PARAMS`]
+    /// floats. Texels are premultiplied and so must its output be.
+    pub fn register_material(&mut self, spv: Vec<u8>) -> u32 {
+        self.materials.push(spv);
+        self.materials.len() as u32
+    }
+
+    /// The pipeline for a style, built on first use. A material that
+    /// fails to build is logged once and drawn with the built-in shading.
+    fn variant(&self, device: &ash::Device, blend: BlendMode, material: u32) -> vk::Pipeline {
+        if (blend, material) == (BlendMode::Normal, 0) {
+            return self.pipeline;
+        }
+        if let Some(&p) = self.variants.borrow().get(&(blend, material)) {
+            return p;
+        }
+        let frag = match material {
+            0 => UI_FRAG,
+            m => self
+                .materials
+                .get(m as usize - 1)
+                .map_or(UI_FRAG, Vec::as_slice),
+        };
+        let built =
+            Self::build_pipeline(device, self.pipeline_layout, self.color_format, blend, frag)
+                .or_else(|e| {
+                    crate::log_e!("Render", "material {material}: {e}");
+                    Self::build_pipeline(
+                        device,
+                        self.pipeline_layout,
+                        self.color_format,
+                        blend,
+                        UI_FRAG,
+                    )
+                })
+                .unwrap_or(self.pipeline);
+        self.variants.borrow_mut().insert((blend, material), built);
+        built
     }
 
     /// Bind `texture` to a descriptor set for drawing.
@@ -1197,34 +1357,43 @@ impl Renderer2d {
                 0,
                 bytemuck::cast_slice(&viewport),
             );
-            // The plain pipeline, or a YUV variant for a set of one.
+            // The style's pipeline, or a YUV variant for a set of one.
             let ycbcr = self.ycbcr.borrow();
             let ycbcr_sets = self.ycbcr_sets.borrow();
-            let mut bound: Option<YcbcrKey> = None;
+            let mut bound: Option<(vk::Pipeline, u32)> = None;
             for range in &list.ranges {
                 if range.count == 0 {
                     continue;
                 }
                 let set = sets.get(range.tex);
-                let want = ycbcr_sets.get(&set).copied();
-                if want != bound {
-                    let (pipe, layout) = match want.and_then(|k| ycbcr.get(&k)) {
-                        Some(y) => (y.pipeline, y.pipeline_layout),
-                        None => (self.pipeline, self.pipeline_layout),
-                    };
-                    device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
+                let yuv = ycbcr_sets.get(&set).and_then(|k| ycbcr.get(k));
+                let (pipe, layout) = match yuv {
+                    Some(y) => (y.pipeline, y.pipeline_layout),
+                    None => (
+                        self.variant(device, range.style.blend, range.style.material),
+                        self.pipeline_layout,
+                    ),
+                };
+                let params = if yuv.is_some() { 0 } else { range.style.params };
+                if bound != Some((pipe, params)) {
+                    if bound.map(|b| b.0) != Some(pipe) {
+                        device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
+                    }
+                    let mut push = [0f32; PUSH_SIZE / 4];
+                    push[..2].copy_from_slice(&viewport);
+                    if yuv.is_none() {
+                        push[4..].copy_from_slice(&list.params[params as usize]);
+                    }
+                    let size = if yuv.is_some() { 8 } else { PUSH_SIZE };
                     device.cmd_push_constants(
                         cmd,
                         layout,
                         vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                         0,
-                        bytemuck::cast_slice(&viewport),
+                        &bytemuck::cast_slice(&push)[..size],
                     );
-                    bound = want;
+                    bound = Some((pipe, params));
                 }
-                let layout = bound
-                    .and_then(|k| ycbcr.get(&k))
-                    .map_or(self.pipeline_layout, |y| y.pipeline_layout);
                 device.cmd_bind_descriptor_sets(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
@@ -1233,6 +1402,16 @@ impl Renderer2d {
                     &[set],
                     &[],
                 );
+                if let (Some(t2), None) = (range.style.tex2, yuv) {
+                    device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        layout,
+                        1,
+                        &[sets.get(t2)],
+                        &[],
+                    );
+                }
                 device.cmd_draw(cmd, range.count, 1, base + range.first, 0);
             }
         }
@@ -1246,6 +1425,11 @@ impl Renderer2d {
             }
             self.frames.clear();
             device.destroy_pipeline(self.pipeline, None);
+            for (_, p) in self.variants.borrow_mut().drain() {
+                if p != self.pipeline {
+                    device.destroy_pipeline(p, None);
+                }
+            }
             device.destroy_pipeline_layout(self.pipeline_layout, None);
             for (_, y) in self.ycbcr.borrow_mut().drain() {
                 device.destroy_pipeline(y.pipeline, None);
@@ -1267,9 +1451,55 @@ impl Renderer2d {
     }
 }
 
+/// Blend factors for each mode, over premultiplied colour.
+fn blend_state(mode: BlendMode) -> Blend {
+    use vk::BlendFactor as F;
+    let (src, dst, src_a, dst_a) = match mode {
+        BlendMode::Normal => return Blend::Premultiplied,
+        BlendMode::Add => (F::ONE, F::ONE, F::ZERO, F::ONE),
+        // src * dst, plus what shows through: dst * (1 - src alpha).
+        BlendMode::Multiply => (F::DST_COLOR, F::ONE_MINUS_SRC_ALPHA, F::ZERO, F::ONE),
+        // 1 - (1 - src)(1 - dst), with src premultiplied.
+        BlendMode::Screen => (
+            F::ONE,
+            F::ONE_MINUS_SRC_COLOR,
+            F::ONE,
+            F::ONE_MINUS_SRC_ALPHA,
+        ),
+    };
+    Blend::Custom(
+        vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(vk::ColorComponentFlags::RGBA)
+            .blend_enable(true)
+            .color_blend_op(vk::BlendOp::ADD)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .src_color_blend_factor(src)
+            .dst_color_blend_factor(dst)
+            .src_alpha_blend_factor(src_a)
+            .dst_alpha_blend_factor(dst_a),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn styles_split_ranges_and_share_param_blocks() {
+        let mut list = DrawList::new(1.0);
+        list.solid(Rect::from_xywh(0.0, 0.0, 1.0, 1.0), Rgba::WHITE);
+        let mut p = [0.0; PARAMS];
+        p[0] = 2.0;
+        list.set_style(BlendMode::Add, MATERIAL_BLUR, Some(p), None);
+        list.solid(Rect::from_xywh(0.0, 0.0, 1.0, 1.0), Rgba::WHITE);
+        // Nothing drawn under a style: the next one takes its range over.
+        list.set_style(BlendMode::Screen, 0, None, None);
+        list.reset_style();
+        assert_eq!(list.ranges.len(), 3);
+        assert_eq!(list.ranges[1].style.blend, BlendMode::Add);
+        assert_eq!(list.params.len(), 2);
+        assert_eq!(list.ranges[2].style, Style::default());
+    }
 
     #[test]
     fn rotate_since_turns_only_what_came_after_the_mark() {

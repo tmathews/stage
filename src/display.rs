@@ -71,6 +71,73 @@ fn rgb(color: u32) -> Rgba {
 struct Textures {
     list: Vec<Option<Texture>>,
     sets: Vec<vk::DescriptorSet>,
+    /// Offscreen layers for groups, by the frame's layer index.
+    layers: Vec<Layer>,
+    /// The scene and its ping-pong partner, while post effects run.
+    post: Vec<Layer>,
+    /// App materials handed to the renderer so far.
+    materials: usize,
+}
+
+/// An offscreen target the renderer can sample.
+struct Layer {
+    key: LayerKey,
+    target: Target,
+    set: vk::DescriptorSet,
+}
+
+impl Layer {
+    fn new(
+        gfx: &Gfx,
+        renderer: &Renderer2d,
+        key: LayerKey,
+        extent: vk::Extent2D,
+    ) -> Result<Layer, String> {
+        let target = gfx.create_target(extent, gfx.format())?;
+        let set = renderer.register_texture(&gfx.device, &target.texture)?;
+        Ok(Layer { key, target, set })
+    }
+
+    fn destroy(self, gfx_device: &ash::Device, renderer: &Renderer2d) {
+        renderer.free_texture_set(gfx_device, self.set);
+        self.target.destroy(gfx_device);
+    }
+}
+
+/// Keep `layers` matching `want`, each at its resolution of `extent`.
+fn fit_layers(
+    layers: &mut Vec<Layer>,
+    want: &[LayerKey],
+    extent: vk::Extent2D,
+    gfx: &Gfx,
+    renderer: &Renderer2d,
+) -> Result<(), String> {
+    let sized = |key: LayerKey| {
+        let res = f32::from_bits(key.1);
+        vk::Extent2D {
+            width: ((extent.width as f32 * res).ceil() as u32).max(1),
+            height: ((extent.height as f32 * res).ceil() as u32).max(1),
+        }
+    };
+    while layers.len() > want.len() {
+        layers.pop().unwrap().destroy(&gfx.device, renderer);
+    }
+    for (i, &key) in want.iter().enumerate() {
+        let e = sized(key);
+        let ok = layers
+            .get(i)
+            .is_some_and(|l| l.key == key && l.target.extent == e);
+        if ok {
+            continue;
+        }
+        let layer = Layer::new(gfx, renderer, key, e)?;
+        if i < layers.len() {
+            std::mem::replace(&mut layers[i], layer).destroy(&gfx.device, renderer);
+        } else {
+            layers.push(layer);
+        }
+    }
+    Ok(())
 }
 
 impl Textures {
@@ -100,12 +167,17 @@ impl Textures {
         Ok(())
     }
 
-    /// Free every texture. The caller has waited for the GPU to be idle.
+    /// Free every texture and layer. The caller has waited for the GPU to
+    /// be idle, and frees the renderer (whose pools hold the sets) after.
     fn release(&mut self, device: &ash::Device) {
         for texture in self.list.drain(..).flatten() {
             unsafe { upload::destroy_texture(device, &texture) };
         }
+        for layer in self.layers.drain(..).chain(self.post.drain(..)) {
+            layer.target.destroy(device);
+        }
         self.sets.clear();
+        self.materials = 0;
     }
 }
 
@@ -142,17 +214,171 @@ struct Frame {
     face: Weight,
     view: View,
     window: Point,
+    /// Physical pixels per logical one.
+    scale: f32,
+    /// Texture slots of the layer targets start here, after the images.
+    layer_base: u32,
 }
 
-fn build_frame<A>(list: &mut DrawList, ts: &mut TextSystem, stage: &Stage<A>, frame: &Frame) {
-    let view = &frame.view;
-    // A hair inside each source region, so sampling at a sprite sheet
-    // frame's edge never picks up the neighbouring frame.
-    let inset = match frame.filter {
-        Filter::Nearest => 0.01,
-        Filter::Linear => 0.5,
-    };
-    for draw in &stage.draws {
+/// Where a pass draws.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Dst {
+    /// The frame: the screen, or the scene target when post effects run.
+    Root,
+    Layer(usize),
+}
+
+/// One render pass of a frame: a list drawn into a target, after the
+/// layers it samples are drawn.
+struct Seg {
+    dst: Dst,
+    clear: bool,
+    list: DrawList,
+    reads: Vec<usize>,
+}
+
+/// An offscreen layer's key: its nesting depth and resolution. Siblings at
+/// one depth reuse a layer, since each is composited before the next draws.
+type LayerKey = (usize, u32);
+
+fn tint(color: u32, alpha: f32) -> Rgba {
+    let [_, r, g, b] = color.to_be_bytes();
+    Rgba::new(
+        r as f32 / 255.0,
+        g as f32 / 255.0,
+        b as f32 / 255.0,
+        alpha.clamp(0.0, 1.0),
+    )
+}
+
+/// Builds a frame's passes from its draws.
+struct Composer<'a, A> {
+    stage: &'a Stage<A>,
+    frame: &'a Frame,
+    segs: Vec<Seg>,
+    /// Open groups: the group and its layer.
+    stack: Vec<(crate::Group, usize)>,
+    /// The layers this frame needs, by key.
+    layers: Vec<LayerKey>,
+    camera: Option<crate::View2d>,
+}
+
+impl<'a, A> Composer<'a, A> {
+    fn new(stage: &'a Stage<A>, frame: &'a Frame) -> Composer<'a, A> {
+        Composer {
+            stage,
+            frame,
+            segs: vec![Seg {
+                dst: Dst::Root,
+                clear: true,
+                list: DrawList::new(frame.scale),
+                reads: Vec::new(),
+            }],
+            stack: Vec::new(),
+            layers: Vec::new(),
+            camera: None,
+        }
+    }
+
+    fn cur(&mut self) -> &mut DrawList {
+        &mut self.segs.last_mut().expect("a pass").list
+    }
+
+    /// App point to window point, through the camera if one is set.
+    fn at(&self, x: f32, y: f32) -> Point {
+        let (x, y) = self.camera.map_or((x, y), |c| c.apply(x, y));
+        self.frame.view.to_window(x, y)
+    }
+
+    /// App length to window length.
+    fn len(&self, l: f32) -> f32 {
+        l * self.camera.map_or(1.0, |c| c.zoom) * self.frame.view.scale
+    }
+
+    fn slot(image: crate::Image) -> TexSlot {
+        TexSlot::Tex(image.0 as u32)
+    }
+
+    fn style(&mut self, blend: crate::BlendMode, shade: Option<&crate::Shade>) {
+        match shade {
+            Some(sh) => {
+                let tex2 = sh.texture.map(Self::slot);
+                self.cur()
+                    .set_style(blend, sh.material.0, Some(sh.params), tex2)
+            }
+            None => self.cur().set_style(blend, 0, None, None),
+        }
+    }
+
+    fn begin(&mut self, g: crate::Group) {
+        let res = g.resolution.clamp(0.05, 1.0);
+        let key = (self.stack.len(), res.to_bits());
+        let layer = match self.layers.iter().position(|k| *k == key) {
+            Some(i) => i,
+            None => {
+                self.layers.push(key);
+                self.layers.len() - 1
+            }
+        };
+        self.stack.push((g, layer));
+        self.segs.push(Seg {
+            dst: Dst::Layer(layer),
+            clear: true,
+            list: DrawList::new(self.frame.scale * res),
+            reads: Vec::new(),
+        });
+    }
+
+    fn end(&mut self) {
+        let Some((g, layer)) = self.stack.pop() else {
+            return;
+        };
+        let (dst, scale) = match self.stack.last() {
+            Some((pg, pl)) => (
+                Dst::Layer(*pl),
+                self.frame.scale * pg.resolution.clamp(0.05, 1.0),
+            ),
+            None => (Dst::Root, self.frame.scale),
+        };
+        self.segs.push(Seg {
+            dst,
+            clear: false,
+            list: DrawList::new(scale),
+            reads: vec![layer],
+        });
+        let w = self.frame.window;
+        let slot = TexSlot::Tex(self.frame.layer_base + layer as u32);
+        self.style(g.blend, g.shade.as_ref());
+        let corners = [
+            Point::new(0.0, 0.0),
+            Point::new(w.x, 0.0),
+            Point::new(w.x, w.y),
+            Point::new(0.0, w.y),
+        ];
+        let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        self.cur()
+            .image_quad(corners, slot, uv, Rgba::new(1.0, 1.0, 1.0, g.alpha));
+        self.cur().reset_style();
+    }
+
+    /// A source rectangle's UVs, a hair inside so sampling at a sprite
+    /// sheet frame's edge never picks up the neighbouring frame.
+    fn uvs(&self, img: &crate::Bitmap, src: [f32; 4]) -> [f32; 4] {
+        let inset = match self.frame.filter {
+            Filter::Nearest => 0.01,
+            Filter::Linear => 0.5,
+        };
+        let (iw, ih) = (img.width as f32, img.height as f32);
+        [
+            (src[0] + inset) / iw,
+            (src[1] + inset) / ih,
+            (src[0] + src[2] - inset) / iw,
+            (src[1] + src[3] - inset) / ih,
+        ]
+    }
+
+    fn draw(&mut self, ts: &mut TextSystem, draw: &Draw) {
+        let stage = self.stage;
         match draw {
             Draw::Image {
                 image,
@@ -162,28 +388,63 @@ fn build_frame<A>(list: &mut DrawList, ts: &mut TextSystem, stage: &Stage<A>, fr
                 flip,
                 alpha,
             } => {
-                let Some(img) = stage.images.get(*image) else {
-                    continue;
-                };
-                let at = view.to_window(*x, *y);
-                let rect = Rect::from_xywh(at.x, at.y, src[2] * view.scale, src[3] * view.scale);
-                let (iw, ih) = (img.width as f32, img.height as f32);
-                let u0 = (src[0] + inset) / iw;
-                let v0 = (src[1] + inset) / ih;
-                let u1 = (src[0] + src[2] - inset) / iw;
-                let v1 = (src[1] + src[3] - inset) / ih;
-                let uv = if *flip {
-                    [[u1, v0], [u0, v0], [u0, v1], [u1, v1]]
-                } else {
-                    [[u0, v0], [u1, v0], [u1, v1], [u0, v1]]
-                };
-                let tint = Rgba::new(1.0, 1.0, 1.0, *alpha);
-                list.image_slot_uv_quad(rect, TexSlot::Tex(image.0 as u32), uv, tint);
+                let mut sprite = crate::Sprite::new(*image, *src, *x, *y);
+                sprite.flip_x = *flip;
+                sprite.alpha = *alpha;
+                self.sprite(&sprite);
             }
+            Draw::Sprite(sprite) => self.sprite(sprite),
             Draw::Outline { x, y, w, h, color } => {
-                let at = view.to_window(*x, *y);
-                let rect = Rect::from_xywh(at.x, at.y, w * view.scale, h * view.scale);
-                list.rect_stroke(rect, rgb(*color), 0.0, 1.0);
+                let at = self.at(*x, *y);
+                let rect = Rect::from_xywh(at.x, at.y, self.len(*w), self.len(*h));
+                self.cur().rect_stroke(rect, rgb(*color), 0.0, 1.0);
+            }
+            Draw::Rect {
+                x,
+                y,
+                w,
+                h,
+                color,
+                alpha,
+                radius,
+            } => {
+                let at = self.at(*x, *y);
+                let rect = Rect::from_xywh(at.x, at.y, self.len(*w), self.len(*h));
+                let r = self.len(*radius);
+                self.cur().rect(rect, tint(*color, *alpha), r);
+            }
+            Draw::Line {
+                from,
+                to,
+                width,
+                color,
+                alpha,
+            } => {
+                let (a, b) = (self.at(from[0], from[1]), self.at(to[0], to[1]));
+                let w = self.len(*width);
+                self.cur().line(a, b, w, tint(*color, *alpha));
+            }
+            Draw::Shadow {
+                x,
+                y,
+                w,
+                h,
+                blur,
+                color,
+                alpha,
+            } => {
+                let at = self.at(*x, *y);
+                let rect = Rect::from_xywh(at.x, at.y, self.len(*w), self.len(*h));
+                let b = self.len(*blur);
+                self.cur().shadow(
+                    rect,
+                    tint(*color, *alpha),
+                    0.0,
+                    b,
+                    Point::new(0.0, 0.0),
+                    0.0,
+                    false,
+                );
             }
             Draw::Text {
                 text,
@@ -192,51 +453,322 @@ fn build_frame<A>(list: &mut DrawList, ts: &mut TextSystem, stage: &Stage<A>, fr
                 size,
                 color,
             } => {
-                let size = size * view.scale;
-                let width = ts.measure_sized(text, frame.face, size).x;
-                let centre = view.to_window(*x, *y);
+                let size = self.len(*size);
+                let width = ts.measure_sized(text, self.frame.face, size).x;
+                let centre = self.at(*x, *y);
                 let baseline = Point::new(centre.x - width / 2.0, centre.y + size * 0.35);
-                ts.draw_baseline_sized(list, baseline, text, rgb(*color), frame.face, size);
+                let face = self.frame.face;
+                ts.draw_baseline_sized(self.cur(), baseline, text, rgb(*color), face, size);
+            }
+            Draw::Label(label) => self.label(ts, label),
+            Draw::NinePatch {
+                image,
+                src,
+                border,
+                x,
+                y,
+                w,
+                h,
+                alpha,
+            } => {
+                let Some(img) = stage.images.get(*image) else {
+                    return;
+                };
+                let [l, t, r, b] = *border;
+                // Source columns and rows, and where they land.
+                let sx = [src[0], src[0] + l, src[0] + src[2] - r, src[0] + src[2]];
+                let sy = [src[1], src[1] + t, src[1] + src[3] - b, src[1] + src[3]];
+                let (l, r) = (l.min(w / 2.0), r.min(w / 2.0));
+                let (t, b) = (t.min(h / 2.0), b.min(h / 2.0));
+                let dx = [*x, x + l, x + w - r, x + w];
+                let dy = [*y, y + t, y + h - b, y + h];
+                let white = Rgba::new(1.0, 1.0, 1.0, *alpha);
+                for row in 0..3 {
+                    for col in 0..3 {
+                        let cell = [
+                            sx[col],
+                            sy[row],
+                            sx[col + 1] - sx[col],
+                            sy[row + 1] - sy[row],
+                        ];
+                        if cell[2] <= 0.0 || cell[3] <= 0.0 {
+                            continue;
+                        }
+                        let [u0, v0, u1, v1] = self.uvs(img, cell);
+                        let corners = [
+                            self.at(dx[col], dy[row]),
+                            self.at(dx[col + 1], dy[row]),
+                            self.at(dx[col + 1], dy[row + 1]),
+                            self.at(dx[col], dy[row + 1]),
+                        ];
+                        let uv = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+                        self.cur()
+                            .image_quad(corners, Self::slot(*image), uv, white);
+                    }
+                }
+            }
+            Draw::View(view) => self.camera = *view,
+            Draw::Begin(g) => self.begin(*g),
+            Draw::End => self.end(),
+        }
+    }
+
+    fn sprite(&mut self, s: &crate::Sprite) {
+        let Some(img) = self.stage.images.get(s.image) else {
+            return;
+        };
+        let [mut u0, mut v0, mut u1, mut v1] = self.uvs(img, s.src);
+        if s.flip_x {
+            std::mem::swap(&mut u0, &mut u1);
+        }
+        if s.flip_y {
+            std::mem::swap(&mut v0, &mut v1);
+        }
+        let (sin, cos) = s.rotation.sin_cos();
+        let local = [
+            (0.0, 0.0),
+            (s.src[2], 0.0),
+            (s.src[2], s.src[3]),
+            (0.0, s.src[3]),
+        ];
+        let corners = local.map(|(lx, ly)| {
+            let px = (lx - s.origin[0]) * s.scale[0];
+            let py = (ly - s.origin[1]) * s.scale[1];
+            self.at(s.x + px * cos - py * sin, s.y + px * sin + py * cos)
+        });
+        let uv = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+        let styled = s.blend != crate::BlendMode::Normal || s.shade.is_some();
+        if styled {
+            self.style(s.blend, s.shade.as_ref());
+        }
+        self.cur()
+            .image_quad(corners, Self::slot(s.image), uv, tint(s.tint, s.alpha));
+        if styled {
+            self.cur().reset_style();
+        }
+    }
+
+    fn label(&mut self, ts: &mut TextSystem, l: &crate::Label) {
+        let face = self.frame.face;
+        let mut size = l.size;
+        let wrap = l.wrap.or(l.fit.map(|f| f[0]));
+        let mut lines = wrap_lines(ts, &l.text, face, size, wrap);
+        if let Some([fw, fh]) = l.fit {
+            let ruby = if l.ruby.is_empty() { 0.0 } else { 0.5 };
+            // Shrink a step at a time until it fits; ten percent steps reach
+            // a quarter size in about a dozen layouts.
+            while size > 4.0 {
+                let line_h = ts.line_height_sized(size) * (l.spacing + ruby);
+                let widest = lines
+                    .iter()
+                    .map(|&(a, b)| ts.measure_sized(&l.text[a..b], face, size).x)
+                    .fold(0.0, f32::max);
+                if widest <= fw && line_h * lines.len() as f32 <= fh {
+                    break;
+                }
+                size *= 0.9;
+                lines = wrap_lines(ts, &l.text, face, size, wrap);
+            }
+        }
+        let px = self.len(size);
+        let ruby_h = if l.ruby.is_empty() { 0.0 } else { px * 0.5 };
+        let line_h = ts.line_height_sized(px) * l.spacing + ruby_h;
+        let ascent = ts.ascent_sized(px);
+        let origin = self.at(l.x, l.y);
+        let color = tint(l.color, l.alpha);
+        // Characters shown so far, for the reveal.
+        let mut shown = 0usize;
+        let reveal = l.reveal.map(|r| r.max(0.0));
+        for (i, &(start, end)) in lines.iter().enumerate() {
+            let text = &l.text[start..end];
+            let width = ts.measure_sized(text, face, px).x;
+            let x = match l.align {
+                crate::Align::Left => origin.x,
+                crate::Align::Center => origin.x - width / 2.0,
+                crate::Align::Right => origin.x - width,
+            };
+            let baseline = Point::new(x, origin.y + i as f32 * line_h + ruby_h + ascent);
+            let chars = text.chars().count();
+            match reveal {
+                Some(r) if (shown + chars) as f32 > r => {
+                    let whole = (r as usize).saturating_sub(shown).min(chars);
+                    let cut = text
+                        .char_indices()
+                        .nth(whole)
+                        .map_or(text.len(), |(b, _)| b);
+                    ts.draw_baseline_sized(self.cur(), baseline, &text[..cut], color, face, px);
+                    let frac = r - (shown + whole) as f32;
+                    if let Some(ch) = text[cut..].chars().next().filter(|_| frac > 0.0) {
+                        let cx = ts.caret_x_sized(text, cut, face, px);
+                        let mut c = color;
+                        c.0[3] = (c.0[3] as f32 * frac.min(1.0)) as u8;
+                        let next = &text[cut..cut + ch.len_utf8()];
+                        let at = Point::new(baseline.x + cx, baseline.y);
+                        ts.draw_baseline_sized(self.cur(), at, next, c, face, px);
+                    }
+                    // Readings show with the text they read.
+                    self.ruby(ts, l, start, start + cut, text, baseline, px, color);
+                    break;
+                }
+                _ => {
+                    ts.draw_baseline_sized(self.cur(), baseline, text, color, face, px);
+                    shown += chars;
+                    self.ruby(ts, l, start, end, text, baseline, px, color);
+                }
             }
         }
     }
-    // Cover what spills into the letterbox: art wider than the screen, or
-    // drawn near its edge.
-    let [r, g, b, a] = frame.clear;
-    let clear = Rgba::new(r, g, b, a);
-    let window = frame.window;
-    list.solid(Rect::from_xywh(0.0, 0.0, view.x, window.y), clear);
-    list.solid(
-        Rect::from_xywh(window.x - view.x, 0.0, view.x, window.y),
-        clear,
-    );
-    list.solid(Rect::from_xywh(0.0, 0.0, window.x, view.y), clear);
-    list.solid(
-        Rect::from_xywh(0.0, window.y - view.y, window.x, view.y),
-        clear,
-    );
 
-    if let Some(status) = &stage.status {
-        let size = 14.0;
-        let width = ts.measure_sized(&status.text, Weight::Bold, size).x;
-        list.solid(
-            Rect::from_xywh(8.0, 8.0, width + 16.0, size + 12.0),
-            Rgba::new(0.0, 0.0, 0.0, 0.75),
-        );
-        let color = if status.error {
-            Rgba::new(1.0, 0.45, 0.4, 1.0)
-        } else {
-            Rgba::new(0.75, 1.0, 0.8, 1.0)
-        };
-        ts.draw_baseline_sized(
-            list,
-            Point::new(16.0, 14.0 + size * 0.8),
-            &status.text,
-            color,
-            Weight::Bold,
-            size,
-        );
+    /// The readings over the part of a line from byte `start` to `end` of
+    /// the label's text, centred over what they read.
+    #[allow(clippy::too_many_arguments)]
+    fn ruby(
+        &mut self,
+        ts: &mut TextSystem,
+        l: &crate::Label,
+        start: usize,
+        end: usize,
+        line: &str,
+        baseline: Point,
+        px: f32,
+        color: Rgba,
+    ) {
+        let face = self.frame.face;
+        let small = px * 0.5;
+        for r in &l.ruby {
+            if r.start < start || r.end > end || r.start >= r.end {
+                continue;
+            }
+            let (a, b) = (r.start - start, r.end - start);
+            if !line.is_char_boundary(a) || !line.is_char_boundary(b) {
+                continue;
+            }
+            let x0 = ts.caret_x_sized(line, a, face, px);
+            let x1 = if b >= line.len() {
+                ts.measure_sized(line, face, px).x
+            } else {
+                ts.caret_x_sized(line, b, face, px)
+            };
+            let w = ts.measure_sized(&r.text, face, small).x;
+            let at = Point::new(
+                baseline.x + (x0 + x1) / 2.0 - w / 2.0,
+                baseline.y - ts.ascent_sized(px) - small * 0.15,
+            );
+            ts.draw_baseline_sized(self.cur(), at, &r.text, color, face, small);
+        }
     }
+
+    /// Close any group left open, cover the letterbox, and add the status
+    /// line.
+    fn finish(mut self, ts: &mut TextSystem) -> (Vec<Seg>, Vec<LayerKey>) {
+        while !self.stack.is_empty() {
+            self.end();
+        }
+        self.camera = None;
+        let frame = self.frame;
+        let view = &frame.view;
+        let list = self.cur();
+        list.reset_style();
+        // Cover what spills into the letterbox: art wider than the screen,
+        // or drawn near its edge.
+        let [r, g, b, a] = frame.clear;
+        let clear = Rgba::new(r, g, b, a);
+        let window = frame.window;
+        list.solid(Rect::from_xywh(0.0, 0.0, view.x, window.y), clear);
+        list.solid(
+            Rect::from_xywh(window.x - view.x, 0.0, view.x, window.y),
+            clear,
+        );
+        list.solid(Rect::from_xywh(0.0, 0.0, window.x, view.y), clear);
+        list.solid(
+            Rect::from_xywh(0.0, window.y - view.y, window.x, view.y),
+            clear,
+        );
+
+        if let Some(status) = &self.stage.status {
+            let size = 14.0;
+            let width = ts.measure_sized(&status.text, Weight::Bold, size).x;
+            let list = self.cur();
+            list.solid(
+                Rect::from_xywh(8.0, 8.0, width + 16.0, size + 12.0),
+                Rgba::new(0.0, 0.0, 0.0, 0.75),
+            );
+            let color = if status.error {
+                Rgba::new(1.0, 0.45, 0.4, 1.0)
+            } else {
+                Rgba::new(0.75, 1.0, 0.8, 1.0)
+            };
+            ts.draw_baseline_sized(
+                list,
+                Point::new(16.0, 14.0 + size * 0.8),
+                &status.text,
+                color,
+                Weight::Bold,
+                size,
+            );
+        }
+        (self.segs, self.layers)
+    }
+}
+
+/// Byte ranges of `text`'s lines, wrapped at `wrap` logical pixels. Lines
+/// break at newlines, after spaces, and between CJK characters, which have
+/// no spaces to break at.
+fn wrap_lines(
+    ts: &mut TextSystem,
+    text: &str,
+    face: Weight,
+    size: f32,
+    wrap: Option<f32>,
+) -> Vec<(usize, usize)> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for para in text.split_inclusive('\n') {
+        let end_para = start + para.len();
+        let body_end = end_para - para.ends_with('\n') as usize;
+        let Some(max) = wrap else {
+            lines.push((start, body_end));
+            start = end_para;
+            continue;
+        };
+        let mut line = start;
+        // The last place the line could break, and where the next begins.
+        let mut fit_end = line;
+        for (i, ch) in text[start..body_end].char_indices() {
+            let at = start + i;
+            let next = at + ch.len_utf8();
+            let cjk = is_cjk(ch);
+            let breakable_after = ch == ' ' || cjk;
+            let breakable_before = cjk && at > line;
+            if breakable_before {
+                fit_end = at;
+            }
+            let width = ts.measure_sized(text[line..next].trim_end(), face, size).x;
+            if width > max && fit_end > line {
+                lines.push((line, text[line..fit_end].trim_end().len() + line));
+                line = fit_end;
+                while text[line..].starts_with(' ') {
+                    line += 1;
+                }
+            }
+            if breakable_after {
+                fit_end = next;
+            }
+        }
+        lines.push((line, body_end));
+        start = end_para;
+    }
+    if lines.is_empty() {
+        lines.push((0, 0));
+    }
+    lines
+}
+
+/// Scripts written without spaces between words, which break anywhere.
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x3000..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
+        | 0xFF00..=0xFFEF | 0xAC00..=0xD7AF | 0x20000..=0x2FFFF)
 }
 
 /// The app's font, or the engine's bold face if it has none or it can't be
@@ -293,6 +825,9 @@ pub struct Window {
     frames: u64,
     /// Gamepads, for a real window; a headless run's come from its script.
     pads: Option<crate::gamepad::Pads>,
+    /// System fonts for scripts the built-in faces lack (CJK, emoji), read
+    /// on a thread of their own because they're large.
+    fonts: Option<crate::text::FallbackLoad>,
     pad_events: Vec<crate::input::PadEvent>,
     /// Keep polling while the window is hidden, rather than waiting for it
     /// to show again: for a game that must keep time with a network.
@@ -339,7 +874,61 @@ impl Window {
             height: size.1.max(1),
         };
         let target = gfx.create_target(extent, gfx.format())?;
-        Window::finish(Backend::Headless { target }, gfx, config, stage, 1.0, size)
+        let mut window =
+            Window::finish(Backend::Headless { target }, gfx, config, stage, 1.0, size)?;
+        // A scripted run's pictures must not depend on how fast fonts load.
+        window.take_fonts(true);
+        Ok(window)
+    }
+
+    /// Fold in fallback fonts that have loaded, or with `wait`, all of
+    /// them.
+    fn take_fonts(&mut self, wait: bool) {
+        let Some(load) = &self.fonts else {
+            return;
+        };
+        let mut open = 2;
+        loop {
+            let font = if wait {
+                load.rx.recv().ok()
+            } else {
+                load.rx.try_recv().ok()
+            };
+            match font {
+                Some(f) => self.ts.add_fallback(f),
+                None => break,
+            }
+        }
+        if wait
+            || matches!(
+                load.rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            )
+        {
+            open -= 1;
+        }
+        loop {
+            let emoji = if wait {
+                load.emoji_rx.recv().ok()
+            } else {
+                load.emoji_rx.try_recv().ok()
+            };
+            match emoji {
+                Some(bytes) => self.ts.add_emoji(bytes),
+                None => break,
+            }
+        }
+        if wait
+            || matches!(
+                load.emoji_rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            )
+        {
+            open -= 1;
+        }
+        if open == 0 {
+            self.fonts = None;
+        }
     }
 
     fn wayland<A>(config: &Config<A>, stage: &Stage<A>) -> Result<Window, String> {
@@ -401,6 +990,7 @@ impl Window {
             shot: None,
             frames: 0,
             pads: None,
+            fonts: Some(crate::text::spawn_fallback_loader()),
             pad_events: Vec::new(),
             run_hidden: false,
         })
@@ -451,6 +1041,7 @@ impl Window {
             }
         }
 
+        self.take_fonts(false);
         stage.images.collect(false);
         if stage
             .status
@@ -590,11 +1181,16 @@ impl Window {
     /// Draw `stage`'s draws, letterboxed, and its status line, then show
     /// the frame. It waits for the display, which paces the app's loop.
     pub fn present<A>(&mut self, stage: &Stage<A>) -> Result<(), String> {
-        self.textures
+        let scale = self.platform().map_or(1.0, |p| p.scale() as f32);
+        let textures = &mut self.textures;
+        textures
             .upload(&stage.images, self.filter, &self.gfx, &mut self.renderer)
             .map_err(|e| format!("image upload failed: {e}"))?;
-        let scale = self.platform().map_or(1.0, |p| p.scale() as f32);
-        let mut list = DrawList::new(scale);
+        for spv in &stage.shaders[textures.materials..] {
+            self.renderer.register_material(spv.clone());
+        }
+        textures.materials = stage.shaders.len();
+
         self.ts.begin_frame();
         let frame = Frame {
             filter: self.filter,
@@ -602,41 +1198,155 @@ impl Window {
             face: self.face,
             view: self.view,
             window: self.size,
+            scale,
+            layer_base: stage.images.len() as u32,
         };
-        build_frame(&mut list, &mut self.ts, stage, &frame);
+        let mut composer = Composer::new(stage, &frame);
+        for draw in &stage.draws {
+            composer.draw(&mut self.ts, draw);
+        }
+        let (segs, layer_keys) = composer.finish(&mut self.ts);
+
+        let extent = match &self.backend {
+            Backend::Wayland { .. } => self.gfx.extent(),
+            Backend::Headless { target } => target.extent,
+        };
+        fit_layers(
+            &mut textures.layers,
+            &layer_keys,
+            extent,
+            &self.gfx,
+            &self.renderer,
+        )?;
+        let post_keys: &[LayerKey] = if stage.post.is_empty() {
+            &[]
+        } else {
+            &[
+                (usize::MAX, 1f32.to_bits()),
+                (usize::MAX - 1, 1f32.to_bits()),
+            ]
+        };
+        fit_layers(
+            &mut textures.post,
+            post_keys,
+            extent,
+            &self.gfx,
+            &self.renderer,
+        )?;
+
+        // Each post effect draws the last result over the whole frame.
+        let mut post_lists = Vec::new();
+        for (i, shade) in stage.post.iter().enumerate() {
+            let mut list = DrawList::new(scale);
+            let w = self.size;
+            let slot =
+                TexSlot::Tex(frame.layer_base + textures.layers.len() as u32 + (i % 2) as u32);
+            let tex2 = shade.texture.map(|im| TexSlot::Tex(im.0 as u32));
+            list.set_style(
+                crate::BlendMode::Normal,
+                shade.material.0,
+                Some(shade.params),
+                tex2,
+            );
+            let corners = [
+                Point::new(0.0, 0.0),
+                Point::new(w.x, 0.0),
+                Point::new(w.x, w.y),
+                Point::new(0.0, w.y),
+            ];
+            let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+            list.image_quad(corners, slot, uv, Rgba::new(1.0, 1.0, 1.0, 1.0));
+            post_lists.push(list);
+        }
+
         let uploads = std::mem::take(&mut self.ts.pending);
-        let sets = TexSets {
+        let mut sets = textures.sets.clone();
+        sets.extend(textures.layers.iter().map(|l| l.set));
+        sets.extend(textures.post.iter().map(|l| l.set));
+        let tex_sets = TexSets {
             atlas: self.atlas_set,
-            previews: &self.textures.sets,
+            previews: &sets,
             scene: None,
             blur: None,
             icons: None,
         };
         let renderer = &mut self.renderer;
         let clear = self.clear;
-        let record = |f: &mut crate::Frame<'_>, dst: crate::gpu::frame::Attachment<'_>| {
+        let layers = &textures.layers;
+        let post = &textures.post;
+        // Draws the frame's passes; the last goes to `last`, or the screen.
+        let mut record = |f: &mut crate::Frame<'_>, last: Option<&Target>| -> Result<(), String> {
+            let last_att = || match last {
+                Some(t) => crate::gpu::frame::Attachment::from(t),
+                None => Screen.into(),
+            };
             let frame_idx = f.frame_idx();
+            let lists: Vec<&DrawList> = segs
+                .iter()
+                .map(|s| &s.list)
+                .chain(post_lists.iter())
+                .collect();
             let offsets = f.upload(|device, cmd| {
-                renderer.record_pre(device, cmd, frame_idx, &[&list], &uploads)
+                renderer.record_pre(device, cmd, frame_idx, &lists, &uploads)
             })?;
-            f.pass(dst).clear(clear).record(|p| {
-                renderer.record_pass(
-                    p.device,
-                    p.cmd,
-                    p.extent,
-                    p.frame_idx,
-                    &list,
-                    offsets[0],
-                    &sets,
-                );
-                Ok(())
-            })
+            for (i, seg) in segs.iter().enumerate() {
+                let dst = match seg.dst {
+                    Dst::Root if post.is_empty() => last_att(),
+                    Dst::Root => (&post[0].target).into(),
+                    Dst::Layer(l) => (&layers[l].target).into(),
+                };
+                let reads: Vec<&Target> = seg.reads.iter().map(|&l| &layers[l].target).collect();
+                let color = if matches!(seg.dst, Dst::Root) {
+                    clear
+                } else {
+                    [0.0; 4]
+                };
+                let pass = f.pass(dst).reads(&reads);
+                let pass = if seg.clear {
+                    pass.clear(color)
+                } else {
+                    pass.keep()
+                };
+                pass.record(|p| {
+                    renderer.record_pass(
+                        p.device,
+                        p.cmd,
+                        p.extent,
+                        p.frame_idx,
+                        &seg.list,
+                        offsets[i],
+                        &tex_sets,
+                    );
+                    Ok(())
+                })?;
+            }
+            for (k, list) in post_lists.iter().enumerate() {
+                let src = &post[k % 2].target;
+                let dst = if k + 1 == post_lists.len() {
+                    last_att()
+                } else {
+                    (&post[(k + 1) % 2].target).into()
+                };
+                let base = offsets[segs.len() + k];
+                f.pass(dst).reads(&[src]).clear(clear).record(|p| {
+                    renderer.record_pass(
+                        p.device,
+                        p.cmd,
+                        p.extent,
+                        p.frame_idx,
+                        list,
+                        base,
+                        &tex_sets,
+                    );
+                    Ok(())
+                })?;
+            }
+            Ok(())
         };
         match &self.backend {
             Backend::Wayland { .. } => {
-                let mut record = record;
                 self.gfx
-                    .frame(|f| record(f, Screen.into()))
+                    .frame(|f| record(f, None))
                     .map_err(|e| format!("render failed: {e}"))?;
                 if let Some(path) = self.shot.take() {
                     // The swapchain can't be read back; draw the frame again
@@ -645,16 +1355,15 @@ impl Window {
                     let target = self
                         .gfx
                         .create_target(self.gfx.extent(), self.gfx.format())?;
-                    let drawn = self.gfx.frame_offscreen(|f| record(f, (&target).into()));
+                    let drawn = self.gfx.frame_offscreen(|f| record(f, Some(&target)));
                     let saved = drawn.and_then(|_| save_png(&self.gfx, &target, &path));
                     target.destroy(&self.gfx.device);
                     saved?;
                 }
             }
             Backend::Headless { target } => {
-                let mut record = record;
                 self.gfx
-                    .frame_offscreen(|f| record(f, target.into()))
+                    .frame_offscreen(|f| record(f, Some(target)))
                     .map_err(|e| format!("render failed: {e}"))?;
                 if let Some(path) = self.shot.take() {
                     save_png(&self.gfx, target, &path)?;
