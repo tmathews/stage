@@ -12,6 +12,12 @@ Scenes per frame could then show a model from several angles, or a
 preview beside the game's view."""
 author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 severity = 3
-state = "open"
+state = "closed"
+resolution = "fixed"
 created_at = "2026-12-13T21:06:42.819810959Z"
-updated_at = "2026-12-13T21:06:42.819839032Z"
+updated_at = "2026-12-13T21:44:40.191885982Z"
+
+[[notes]]
+timestamp = "2026-12-13T21:44:40.189760808Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = "Each scene an app starts now holds the 3D drawn after it, drawn into its own viewport with its own camera and light, depth cleared there first. Checked headless under the validation layer."
