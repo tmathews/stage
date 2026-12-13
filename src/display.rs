@@ -1284,7 +1284,7 @@ impl Window {
                 }
             }
             clock::add_hidden(hidden.elapsed());
-            if let Some(audio) = stage.audio.as_mut().filter(|_| !stage.sound_paused) {
+            if let Some(audio) = &mut stage.audio {
                 audio.resume();
             }
         }

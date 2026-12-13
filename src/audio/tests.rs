@@ -244,6 +244,45 @@ fn pause_freezes_a_fade() {
 }
 
 #[test]
+fn a_paused_bus_freezes_while_others_play() {
+    let a = level(0.25, 4800);
+    let (mut audio, mut mixer) = loaded(&[("a.wav", a.clone())]);
+    let looped = Play {
+        looped: true,
+        ..Play::default()
+    };
+    let effects = Play {
+        bus: Bus::Effects,
+        ..looped
+    };
+    let voice = Play {
+        bus: Bus::Voice,
+        ..looped
+    };
+    audio.play("a.wav", a.clone(), effects);
+    audio.play("a.wav", a, voice);
+    render(&mut mixer, 4800);
+    audio.pause_bus(Bus::Effects, true);
+    let out = render(&mut mixer, 4800);
+    assert!(max_step(&out) < 1e-3, "pause clicked");
+    // Only the voice is left.
+    assert!(close(*out.last().unwrap(), 0.25), "{}", out.last().unwrap());
+    // The window's pause and resume leave the bus paused.
+    audio.pause();
+    render(&mut mixer, 4800);
+    audio.resume();
+    let out = render(&mut mixer, 4800);
+    assert!(close(*out.last().unwrap(), 0.25));
+    audio.pause_bus(Bus::Effects, false);
+    let out = render(&mut mixer, 4800);
+    assert!(close(*out.last().unwrap(), 0.5), "{}", out.last().unwrap());
+    // Master pauses everything.
+    audio.pause_bus(Bus::Master, true);
+    let out = render(&mut mixer, 4800);
+    assert!(out[960..].iter().all(|&s| s == 0.0));
+}
+
+#[test]
 fn resamples_22050_to_48000() {
     let hz = 441.0;
     let sine = |rate: f32, i: usize| (std::f32::consts::TAU * hz * i as f32 / rate).sin() * 0.5;

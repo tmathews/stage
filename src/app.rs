@@ -167,9 +167,10 @@ pub trait Engine<A> {
     /// Show or hide the mouse cursor over the window: hidden while playing
     /// with a pad, shown again when the mouse moves.
     fn show_cursor(&mut self, show: bool);
-    /// Pause every sound and music where it is, fades included, for a pause
-    /// menu; false carries on. Sounds played while paused wait too.
-    fn pause_sound(&mut self, paused: bool);
+    /// Pause what plays on a bus where it is, fades included, for a pause
+    /// menu; false carries on. [`Bus::Master`] pauses everything. Sounds
+    /// played on a paused bus wait too.
+    fn pause_bus(&mut self, bus: Bus, paused: bool);
     /// Load a material: a SPIR-V fragment shader in the app's files (see
     /// `shaders/blur.frag` for what it's given). Once per name.
     fn material(&mut self, name: &str) -> Result<Material, String>;
@@ -234,8 +235,6 @@ pub struct Stage<A> {
     pub(crate) motion: [bool; crate::input::MAX_PADS],
     pub(crate) status: Option<Status>,
     pub(crate) quit: bool,
-    /// The app paused sound, so showing the window again mustn't resume it.
-    pub(crate) sound_paused: bool,
     /// Fullscreen as asked for and not yet passed on, and as it is.
     pub(crate) fullscreen_request: Option<bool>,
     pub(crate) fullscreen: bool,
@@ -295,7 +294,6 @@ impl<A: Copy + Eq + Hash> Stage<A> {
             motion: [false; crate::input::MAX_PADS],
             status: None,
             quit: false,
-            sound_paused: false,
             fullscreen_request: None,
             fullscreen: false,
             cursor_shown: true,
@@ -529,14 +527,9 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
         self.cursor_shown = show;
     }
 
-    fn pause_sound(&mut self, paused: bool) {
-        self.sound_paused = paused;
+    fn pause_bus(&mut self, bus: Bus, paused: bool) {
         if let Some(audio) = &mut self.audio {
-            if paused {
-                audio.pause();
-            } else {
-                audio.resume();
-            }
+            audio.pause_bus(bus, paused);
         }
     }
 

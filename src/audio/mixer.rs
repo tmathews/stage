@@ -51,6 +51,10 @@ pub(super) enum Cmd {
         fade: f32,
     },
     Pause(bool),
+    PauseBus {
+        bus: Bus,
+        paused: bool,
+    },
 }
 
 /// Memory the callback is done with, to be dropped outside it.
@@ -236,6 +240,10 @@ pub struct Mixer {
     scratch: Box<[f32]>,
     pause: Ramp,
     paused: bool,
+    /// Buses the app paused, apart from the whole-mixer pause, which is
+    /// the window's.
+    bus_pause: [Ramp; 4],
+    bus_paused: [bool; 4],
 }
 
 impl Mixer {
@@ -260,6 +268,8 @@ impl Mixer {
             scratch: vec![0.0; BLOCK * 2].into_boxed_slice(),
             pause: Ramp::new(1.0),
             paused: false,
+            bus_pause: [Ramp::new(1.0); 4],
+            bus_paused: [false; 4],
         }
     }
 
@@ -336,6 +346,12 @@ impl Mixer {
                     let frames = self.fade_frames(0.0);
                     self.pause.set(if paused { 0.0 } else { 1.0 }, frames);
                 }
+                Cmd::PauseBus { bus, paused } => {
+                    let b = bus as usize;
+                    self.bus_paused[b] = paused;
+                    let frames = self.fade_frames(0.0);
+                    self.bus_pause[b].set(if paused { 0.0 } else { 1.0 }, frames);
+                }
             }
         }
     }
@@ -382,8 +398,11 @@ impl Mixer {
 
     fn block(&mut self, out: &mut [f32]) {
         out.fill(0.0);
-        // Fully paused: frozen, so every fade resumes where it stopped.
-        if self.paused && self.pause.settled_at(0.0) {
+        // Fully paused: frozen, so every fade resumes where it stopped. A
+        // paused bus freezes the same way once it has faded out.
+        let frozen: [bool; 4] =
+            std::array::from_fn(|b| self.bus_paused[b] && self.bus_pause[b].settled_at(0.0));
+        if (self.paused && self.pause.settled_at(0.0)) || frozen[Bus::Master as usize] {
             return;
         }
         for buf in &mut self.mix {
@@ -393,6 +412,9 @@ impl Mixer {
 
         for i in 0..self.voices.len() {
             let v = &mut self.voices[i];
+            if frozen[v.bus as usize] {
+                continue;
+            }
             let target = match v.bus {
                 Bus::Master => &mut *out,
                 bus => &mut self.mix[bus as usize - 1][..out.len()],
@@ -405,7 +427,11 @@ impl Mixer {
         }
 
         let music = &mut self.mix[Bus::Music as usize - 1][..out.len()];
+        let music_frozen = frozen[Bus::Music as usize];
         for slot in [&mut self.music, &mut self.outgoing] {
+            if music_frozen {
+                break;
+            }
             if let Some(s) = slot {
                 if !s.render(music, &mut self.scratch) {
                     let s = slot.take().unwrap();
@@ -422,11 +448,13 @@ impl Mixer {
             let mut l = frame[0];
             let mut r = frame[1];
             for (bus, buf) in self.mix.iter().enumerate() {
-                let gain = self.buses[bus + 1].next();
+                let gain = self.buses[bus + 1].next() * self.bus_pause[bus + 1].next();
                 l += buf[i * 2] * gain;
                 r += buf[i * 2 + 1] * gain;
             }
-            let gain = self.buses[Bus::Master as usize].next() * self.pause.next();
+            let master = Bus::Master as usize;
+            let gain =
+                self.buses[master].next() * self.bus_pause[master].next() * self.pause.next();
             frame[0] = l * gain;
             frame[1] = r * gain;
         }

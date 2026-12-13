@@ -312,6 +312,13 @@ impl Audio {
         }
     }
 
+    /// Pause what plays on `bus` where it is, fades included; the master
+    /// bus pauses everything. Apart from [`Audio::pause`]: resuming one
+    /// leaves the other as it is.
+    pub fn pause_bus(&mut self, bus: Bus, paused: bool) {
+        self.send(Cmd::PauseBus { bus, paused });
+    }
+
     /// Whether [`Audio::pause`] is in effect.
     pub fn is_paused(&self) -> bool {
         self.paused
