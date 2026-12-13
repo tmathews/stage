@@ -45,6 +45,8 @@
 //! | [`clock`] | Frame time, fixed ticks and a pausable game clock |
 //! | [`vfs`] | Folders and packs, read by file name |
 //! | [`save`] | Per-user folders, safe writes, settings |
+//! | [`model`] | glTF models, skeletons, animation clips and morph targets |
+//! | [`camera`], [`camera2d`] | 3D orbit and fly cameras; a following 2D camera |
 //! | [`geom`], [`math`] | 2D points and rects; 3D math in Vulkan's conventions |
 //! | [`log`] | Leveled, categorised logging to stderr and a file |
 //!
@@ -64,12 +66,14 @@ mod app;
 mod audio;
 mod images;
 
+pub mod camera;
 pub mod camera2d;
 pub mod clock;
 pub mod geom;
 pub mod input;
 pub mod log;
 pub mod math;
+pub mod model;
 pub mod save;
 pub mod vfs;
 
