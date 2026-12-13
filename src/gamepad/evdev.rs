@@ -791,6 +791,15 @@ fn motion_node(node: &std::ffi::OsStr) -> Option<PathBuf> {
         })
 }
 
+/// The ids of a pad known by its name, for a Bluetooth Low Energy pad whose
+/// ids BlueZ couldn't read: it then reaches the kernel as 0000:0000.
+fn known_by_name(name: &str) -> Option<(u16, u16)> {
+    match name {
+        "8BitDo Ultimate 2 Wireless" => Some((VENDOR_8BITDO, PRODUCT_8BITDO_BT)),
+        _ => None,
+    }
+}
+
 /// The kernel driver that has a pad (`xpad`, `hid-generic`), if sysfs says.
 fn driver(node: &std::ffi::OsStr) -> Option<String> {
     let link = Path::new("/sys/class/input")
@@ -897,21 +906,25 @@ fn open_device(path: &Path) -> Opened {
     .then_some(-1);
     let node = path.file_name().unwrap_or_default();
     let guid = Guid::new(id.bustype, id.vendor, id.product, id.version, &name);
+    let (vendor, product) = match (id.vendor, id.product) {
+        (0, 0) => known_by_name(&name).unwrap_or((0, 0)),
+        ids => ids,
+    };
     // Stage's own mappings are for pads only the generic driver has; a
     // uinput device (a virtual pad) has no driver and copies a real one.
     let generic = driver(node).is_none_or(|d| d == "hid-generic");
     let mapping = mapping::find(&guid).filter(|m| m.added || generic);
-    let mut family = Family::from_usb(id.vendor, id.product);
+    let mut family = Family::from_usb(vendor, product);
     let mapper = match &mapping {
         Some(m) => {
             crate::log_i!("Input", "{name}: mapped as {} ({guid})", m.name);
             family = m.family.unwrap_or(family);
-            Mapper::mapped(id.vendor, id.product, m, &key_codes, &ranges)
+            Mapper::mapped(vendor, product, m, &key_codes, &ranges)
         }
         None => {
             let ranges: Vec<(u16, i32, i32)> =
                 ranges.iter().map(|r| (r.code, r.min, r.max)).collect();
-            Mapper::new(id.vendor, id.product, &key_codes, &ranges)
+            Mapper::new(vendor, product, &key_codes, &ranges)
         }
     };
     // The N64 pad's A and B sit where an Xbox pad's do, so its prompts
@@ -923,7 +936,7 @@ fn open_device(path: &Path) -> Opened {
         path,
         fd: None,
         res: [1.0; 6],
-        turned: id.vendor == VENDOR_NINTENDO,
+        turned: vendor == VENDOR_NINTENDO,
         raw: [0; 6],
         last: None,
     });

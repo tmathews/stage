@@ -151,6 +151,8 @@ mod tests {
     fn bad_values_say_what_was_wrong() {
         assert!(parse(&["--headless=big"]).unwrap_err().contains("960x540"));
         assert!(parse(&["--script"]).unwrap_err().contains("needs a value"));
-        assert!(parse(&["--pads", "both"]).unwrap_err().contains("auto or devices"));
+        assert!(parse(&["--pads", "both"])
+            .unwrap_err()
+            .contains("auto or devices"));
     }
 }
