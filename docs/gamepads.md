@@ -46,6 +46,16 @@ Through the compositor, a pad differs in three ways:
 | Input arrives only while the window holds the pads | Leaving lets go of everything held |
 | A pad's slot is its player number, less one | So every app agrees who player one is |
 
+On Windows, pads come through XInput: Xbox pads, and the many that present
+themselves as one (Steam Input does this for the rest). XInput's four
+players are Stage's four slots. It differs from Linux in three ways:
+
+| Difference | Why |
+| --- | --- |
+| No motion, Share button, paddles or touchpad | XInput doesn't report them |
+| Every pad is the Xbox family | XInput doesn't say who made it |
+| A new pad can take up to a second to appear | Empty slots are slow to ask, so they're asked once a second |
+
 ## Buttons
 
 The face buttons are named by position (south is the bottom one), because

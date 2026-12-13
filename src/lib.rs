@@ -53,13 +53,14 @@
 //! | [`log`] | Leveled, categorised logging to stderr and a file |
 //! | [`args`] | The flags every app can take: headless, script, mute, log |
 //!
-//! The Linux backend draws with Vulkan in a Wayland window. Its lower layers
-//! are public for apps that need more than [`Draw`]:
+//! The desktop backends draw with Vulkan: in a Wayland window on Linux, and
+//! in a Win32 window on Windows. Their lower layers are public for apps that
+//! need more than [`Draw`]:
 //!
-//! | Linux Module | What It Holds |
+//! | Desktop Module | What It Holds |
 //! | --- | --- |
-//! | [`window`] | The Wayland connection, window, keyboard, pointer and compositor pads |
-//! | [`gamepad`] | Gamepads read from the kernel's event devices |
+//! | [`window`] | The window, keyboard and pointer: Wayland (with its compositor pads) or Win32 |
+//! | [`gamepad`] | Gamepads: the kernel's event devices on Linux, XInput on Windows |
 //! | [`gpu`] | Vulkan device, swapchain, targets, uploads, pipelines, frames |
 //! | [`render2d`] | An immediate-mode quad batcher fed by a [`render2d::DrawList`] |
 //! | [`render3d`] | Skinned, morphed, lit models drawn from a frame's [`scene`] |
@@ -85,23 +86,23 @@ pub mod save;
 pub mod scene;
 pub mod vfs;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod display;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod gamepad;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod gpu;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod image_upload;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod render2d;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod render3d;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod text;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod vg;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod window;
 
 pub use app::{
@@ -117,9 +118,9 @@ pub use input::{Axis, Button, InputMap, Key, Source, Stick};
 pub use shape::{FontId, FontMetrics, TextLayout, TextLine};
 pub use vfs::Vfs;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub use display::Window;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub use gpu::{
     Blend, Depth, Effect, Features, Frame, Gfx, GpuState, Pass, PipelineBuilder, Screen, Settled,
     Target, VertexLayout,

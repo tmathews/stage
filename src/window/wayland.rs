@@ -552,6 +552,40 @@ impl Platform {
     }
 }
 
+impl crate::gpu::SurfaceState for Platform {
+    fn surface_ptr(&self) -> *mut std::ffi::c_void {
+        self.surface.id().as_ptr() as *mut std::ffi::c_void
+    }
+
+    fn physical_extent(&self) -> (u32, u32) {
+        Platform::physical_extent(self)
+    }
+
+    fn take_gpu_change(&mut self) -> Option<u64> {
+        if std::mem::take(&mut self.gpu_changed) {
+            self.main_device()
+        } else {
+            None
+        }
+    }
+
+    fn take_resized(&mut self) -> bool {
+        std::mem::take(&mut self.resized)
+    }
+
+    fn take_scale_changed(&mut self) -> bool {
+        std::mem::take(&mut self.scale_changed)
+    }
+
+    fn apply_scale(&mut self) {
+        Platform::apply_scale(self)
+    }
+
+    fn resizing(&self) -> bool {
+        self.resizing
+    }
+}
+
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Platform {
     fn event(
         state: &mut Self,

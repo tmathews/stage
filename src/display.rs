@@ -1,5 +1,5 @@
-//! The app's window: a Wayland window drawn with Vulkan, or an offscreen
-//! one for headless runs. The app's loop polls it for input, then presents
+//! The app's window: a Wayland window on Linux or a Win32 one on Windows,
+//! drawn with Vulkan, or an offscreen one for headless runs. The app's loop polls it for input, then presents
 //! the frame the app drew.
 //!
 //! A headless window steps time by a 60th of a second a frame, so a
@@ -7,11 +7,13 @@
 //! [`crate::args`] for the flags that ask for one.
 
 use std::hash::Hash;
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ash::vk;
+#[cfg(target_os = "linux")]
 use wayland_client::{Connection, EventQueue, Proxy};
 
 use crate::app::{Config, Draw, Fit, Stage};
@@ -26,7 +28,10 @@ use crate::render2d::{DrawList, Filter, Renderer2d, Rgba, TexSets, TexSlot};
 use crate::render3d::Renderer3d;
 use crate::shape::{Spacing, TextLayout, TextLine};
 use crate::text::{IconId, TextSystem, Weight};
+#[cfg(target_os = "linux")]
 use crate::window::wayland::{self, Platform};
+#[cfg(windows)]
+use crate::window::win32::{self, Platform};
 use crate::{Gfx, Screen};
 
 /// Maps the app's pixels into the window: scaled to fit and centred. A
@@ -86,8 +91,9 @@ fn app_icon(icon: crate::Icon) -> IconId {
 }
 
 /// Whether the window's compositor gives it gamepads itself.
+#[cfg(target_os = "linux")]
 fn platform_has_pads(backend: &Backend) -> bool {
-    matches!(backend, Backend::Wayland { platform, .. } if platform.has_compositor_pads())
+    matches!(backend, Backend::Window { platform, .. } if platform.has_compositor_pads())
 }
 
 fn rgb(color: u32) -> Rgba {
@@ -989,12 +995,15 @@ impl<'a, A> Composer<'a, A> {
 
 /// Where frames go.
 enum Backend {
-    Wayland {
+    #[cfg(target_os = "linux")]
+    Window {
         // Declared first so it drops before the connection it reads from.
         queue: EventQueue<Platform>,
         _conn: Connection,
         platform: Box<Platform>,
     },
+    #[cfg(windows)]
+    Window { platform: Box<Platform> },
     /// Offscreen, for tests and automation: no display needed.
     Headless { target: Target },
 }
@@ -1047,7 +1056,10 @@ pub struct Window {
 impl Window {
     /// Open the window and its renderer.
     pub fn open<A>(config: &Config<A>, stage: &Stage<A>) -> Result<Window, String> {
-        Window::wayland(config, stage)
+        #[cfg(target_os = "linux")]
+        return Window::wayland(config, stage);
+        #[cfg(windows)]
+        return Window::win32(config, stage);
     }
 
     /// Open the window the flags ask for: offscreen with `--headless`, and
@@ -1075,7 +1087,7 @@ impl Window {
     /// Read gamepads from the devices even where the compositor offers them,
     /// as other desktops do. Call it before the first poll.
     pub fn read_device_pads(&mut self) {
-        let Backend::Wayland { platform, .. } = &mut self.backend else {
+        let Backend::Window { platform, .. } = &mut self.backend else {
             return;
         };
         if platform.has_compositor_pads() {
@@ -1165,6 +1177,7 @@ impl Window {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn wayland<A>(config: &Config<A>, stage: &Stage<A>) -> Result<Window, String> {
         let wayland::Init {
             conn,
@@ -1182,7 +1195,7 @@ impl Window {
         )
         .map_err(|e| format!("Vulkan init failed: {e}"))?;
         let scale = platform.scale() as f32;
-        let backend = Backend::Wayland {
+        let backend = Backend::Window {
             queue,
             _conn: conn,
             platform: Box::new(platform),
@@ -1196,6 +1209,23 @@ impl Window {
         } else {
             window.pads = Some(crate::gamepad::Pads::open());
         }
+        Ok(window)
+    }
+
+    #[cfg(windows)]
+    fn win32<A>(config: &Config<A>, stage: &Stage<A>) -> Result<Window, String> {
+        let win32::Init { display, platform } = win32::init(config.title, config.window)?;
+        let gfx = Gfx::new(
+            config.app_id,
+            &display,
+            platform.hwnd(),
+            platform.physical_extent(),
+        )
+        .map_err(|e| format!("Vulkan init failed: {e}"))?;
+        let scale = platform.scale() as f32;
+        let backend = Backend::Window { platform };
+        let mut window = Window::finish(backend, gfx, config, stage, scale, config.window)?;
+        window.pads = Some(crate::gamepad::Pads::open());
         Ok(window)
     }
 
@@ -1283,7 +1313,7 @@ impl Window {
     /// While the window is hidden it waits for it to show again, unless
     /// [`run_hidden`](Self::run_hidden) is set.
     pub fn poll<A: Copy + Eq + Hash>(&mut self, stage: &mut Stage<A>) -> bool {
-        if matches!(self.backend, Backend::Wayland { .. }) && !self.poll_wayland(stage) {
+        if matches!(self.backend, Backend::Window { .. }) && !self.poll_window(stage) {
             return false;
         }
         let display = self.platform().map_or(1.0, |p| p.scale() as f32);
@@ -1324,7 +1354,7 @@ impl Window {
         if let Some(pads) = &mut self.pads {
             pads.poll(&mut self.pad_events);
         }
-        if let Backend::Wayland { platform, .. } = &mut self.backend {
+        if let Backend::Window { platform, .. } = &mut self.backend {
             platform.take_pad_events(&mut self.pad_events);
             if let Some(on) = stage.fullscreen_request.take() {
                 if on {
@@ -1357,7 +1387,7 @@ impl Window {
             if let Some(pads) = &mut self.pads {
                 pads.rumble(slot, strong, weak, seconds);
             }
-            if let Backend::Wayland { platform, .. } = &mut self.backend {
+            if let Backend::Window { platform, .. } = &mut self.backend {
                 platform.pad_rumble(slot, strong, weak, seconds);
             }
         }
@@ -1371,7 +1401,7 @@ impl Window {
             if let Some(pads) = &mut self.pads {
                 pads.set_motion(slot, want);
             }
-            if let Backend::Wayland { platform, .. } = &mut self.backend {
+            if let Backend::Window { platform, .. } = &mut self.backend {
                 platform.pad_motion(slot, want);
             }
         }
@@ -1399,7 +1429,7 @@ impl Window {
         !stage.quit
     }
 
-    fn poll_wayland<A: Copy + Eq + Hash>(&mut self, stage: &mut Stage<A>) -> bool {
+    fn poll_window<A: Copy + Eq + Hash>(&mut self, stage: &mut Stage<A>) -> bool {
         if !self.pump(Duration::ZERO) {
             return false;
         }
@@ -1419,7 +1449,7 @@ impl Window {
                 audio.resume();
             }
         }
-        let Backend::Wayland { platform, .. } = &mut self.backend else {
+        let Backend::Window { platform, .. } = &mut self.backend else {
             return true;
         };
 
@@ -1432,7 +1462,7 @@ impl Window {
             icon_set: &mut self.icon_set,
             textures: &mut self.textures,
         };
-        match self.gfx.settle(self.app_id, platform, &mut state) {
+        match self.gfx.settle(self.app_id, &mut **platform, &mut state) {
             Ok(settled) => {
                 if settled.scale_changed {
                     self.ts.set_scale(platform.scale() as f32);
@@ -1508,7 +1538,7 @@ impl Window {
 
     fn platform(&self) -> Option<&Platform> {
         match &self.backend {
-            Backend::Wayland { platform, .. } => Some(&**platform),
+            Backend::Window { platform, .. } => Some(&**platform),
             Backend::Headless { .. } => None,
         }
     }
@@ -1516,8 +1546,20 @@ impl Window {
     /// Dispatch the display's events, waiting up to `wait` for some: the
     /// frame's present paces the loop. False when the window closed or the
     /// display went away.
+    #[cfg(windows)]
     fn pump(&mut self, wait: Duration) -> bool {
-        let Backend::Wayland {
+        match &mut self.backend {
+            Backend::Window { platform } => platform.pump(wait),
+            Backend::Headless { .. } => true,
+        }
+    }
+
+    /// Dispatch the display's events, waiting up to `wait` for some: the
+    /// frame's present paces the loop. False when the window closed or the
+    /// display went away.
+    #[cfg(target_os = "linux")]
+    fn pump(&mut self, wait: Duration) -> bool {
+        let Backend::Window {
             queue, platform, ..
         } = &mut self.backend
         else {
@@ -1590,7 +1632,7 @@ impl Window {
         let (segs, layer_keys) = composer.finish(&mut self.ts);
 
         let extent = match &self.backend {
-            Backend::Wayland { .. } => self.gfx.extent(),
+            Backend::Window { .. } => self.gfx.extent(),
             Backend::Headless { target } => target.extent,
         };
         fit_layers(
@@ -1801,7 +1843,7 @@ impl Window {
             Ok(())
         };
         match &self.backend {
-            Backend::Wayland { .. } => {
+            Backend::Window { .. } => {
                 self.gfx
                     .frame(|f| record(f, None))
                     .map_err(|e| format!("render failed: {e}"))?;

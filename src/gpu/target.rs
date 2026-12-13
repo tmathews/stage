@@ -24,7 +24,8 @@ use super::upload::{self, Texture};
 static NEXT_TARGET_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A dmabuf to render into ([`Target::from_dmabuf`]): the first plane's fd,
-/// the DRM format modifier, and each plane's (offset, stride).
+/// the DRM format modifier, and each plane's (offset, stride). Linux only.
+#[cfg(target_os = "linux")]
 pub struct Dmabuf {
     pub fd: std::os::fd::RawFd,
     pub width: u32,
@@ -196,6 +197,7 @@ impl Target {
     /// duplicate, the caller keeps its own. Needs the device's dmabuf
     /// extensions (`VK_EXT_external_memory_dma_buf`,
     /// `VK_EXT_image_drm_format_modifier`), which a compositor's device has.
+    #[cfg(target_os = "linux")]
     pub fn from_dmabuf(
         instance: &ash::Instance,
         device: &ash::Device,
@@ -208,6 +210,7 @@ impl Target {
     /// attachment — e.g. `TRANSFER_SRC` for a scanout buffer that is also
     /// read back (screenshots of a KMS output). The caller vouches the
     /// buffer's modifier supports it (a LINEAR dumb buffer does).
+    #[cfg(target_os = "linux")]
     pub fn from_dmabuf_with(
         instance: &ash::Instance,
         device: &ash::Device,

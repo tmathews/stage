@@ -5,8 +5,8 @@ its main loop and calls Stage from it for a window, drawing, text, sound,
 input, files, saves and timing.
 
 It is experimental: its API may still change, and it isn't on crates.io
-yet. It runs on Linux today, with a Wayland compositor and a Vulkan 1.3
-driver.
+yet. It runs on Linux, with a Wayland compositor, and on Windows 10 and
+11; both need a Vulkan 1.3 driver.
 
 ```sh
 cargo run --example hello
@@ -45,8 +45,15 @@ clips or those in a second file named after it.
 
 Stage splits into a portable core and a platform backend. The core holds no
 platform types, so a port to another platform writes a backend and app code
-doesn't change. The core builds without any of the Linux backend's
-dependencies, and the only backend today is Linux.
+doesn't change. The core builds without any backend's dependencies.
+
+| Backend | Window | Input | Gamepads |
+| --- | --- | --- | --- |
+| Linux | Wayland | xkbcommon | The kernel's event devices, or the compositor's |
+| Windows | Win32, per-monitor DPI | Win32 messages, raw mouse for a held pointer | XInput |
+
+Both draw with the same Vulkan renderer; only the window's surface
+differs.
 
 The line between them sits at what an app describes, not at the GPU: input
 arrives as events, files come by name, and drawing is a list of 2D draws and

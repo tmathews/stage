@@ -12,6 +12,7 @@ use ash::vk;
 
 use super::frame::Frame;
 use super::present::{self, MailboxWhileResizing, Present};
+use super::surface::{self, Display};
 use super::swapchain::Swapchain;
 use super::target::Target;
 use super::upload;
@@ -51,7 +52,7 @@ struct FrameRes {
     fence: vk::Fence,
 }
 
-/// One presentable surface: a `VkSurfaceKHR` over a `wl_surface`, its
+/// One presentable surface: a `VkSurfaceKHR` over a window, its
 /// swapchain, and the per-frame command buffers and sync it cycles through.
 ///
 /// [`Gfx`] always owns one — the window it was created on — and derefs to it,
@@ -88,6 +89,7 @@ pub struct Window {
 const SUBMIT_TIMEOUT_NS: u64 = 2_000_000_000;
 
 /// What [`Target::from_dmabuf`] needs from the device.
+#[cfg(target_os = "linux")]
 const DMABUF_EXTS: [&CStr; 3] = [
     ash::khr::external_memory_fd::NAME,
     ash::ext::external_memory_dma_buf::NAME,
@@ -100,17 +102,17 @@ pub struct Gfx {
     pub instance: ash::Instance,
     debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     pub surface_loader: ash::khr::surface::Instance,
-    wayland_loader: ash::khr::wayland_surface::Instance,
-    /// The connection every window's surface is created against. Held as an
-    /// owning clone, not a raw `wl_display` pointer, deliberately: the
-    /// driver's WSI sends Wayland requests when the surface and swapchain are
-    /// destroyed, so this `Gfx` must keep the display alive until its own
-    /// `Drop` has run. An app that lets its connection die first segfaults
-    /// inside the driver on every clean quit.
+    platform_loader: surface::Loader,
+    /// The display every window's surface is created against. On Wayland it
+    /// is held as an owning clone of the connection, not a raw `wl_display`
+    /// pointer, deliberately: the driver's WSI sends Wayland requests when
+    /// the surface and swapchain are destroyed, so this `Gfx` must keep the
+    /// display alive until its own `Drop` has run. An app that lets its
+    /// connection die first segfaults inside the driver on every clean quit.
     ///
     /// `None` for a [`headless`](Gfx::headless) context, which has no display
     /// and no windows.
-    conn: Option<Conn>,
+    conn: Option<Display>,
     pub phys: vk::PhysicalDevice,
     pub device: ash::Device,
     pub queue: vk::Queue,
@@ -231,23 +233,17 @@ unsafe extern "system" fn debug_callback(
     vk::FALSE
 }
 
-/// The display a context's windows live on.
-type Conn = wayland_client::Connection;
-
-fn display_ptr(c: &Conn) -> *mut c_void {
-    c.backend().display_ptr() as *mut c_void
-}
-
 impl Gfx {
     /// `app_name` is reported to the driver and shows up in tooling (RenderDoc,
     /// validation output).
     ///
-    /// Takes the connection rather than its `wl_display` pointer so the
-    /// context can hold a clone — see the field for why the display must
+    /// `surface_ptr` is the window: a `wl_surface` on Linux, an `HWND` on
+    /// Windows. Takes the connection rather than its `wl_display` pointer so
+    /// the context can hold a clone — see the field for why the display must
     /// outlive the `Gfx`, not the other way round.
     pub fn new(
         app_name: &str,
-        conn: &wayland_client::Connection,
+        conn: &Display,
         surface_ptr: *mut c_void,
         extent: (u32, u32),
     ) -> Result<Gfx, String> {
@@ -260,7 +256,7 @@ impl Gfx {
     /// usual choice when no Vulkan device matches it.
     pub fn new_on(
         app_name: &str,
-        conn: &wayland_client::Connection,
+        conn: &Display,
         surface_ptr: *mut c_void,
         extent: (u32, u32),
         device: Option<u64>,
@@ -345,7 +341,7 @@ impl Gfx {
         }
         .map_err(|e| format!("upload pool: {e}"))?;
         let surface_loader = ash::khr::surface::Instance::new(&entry, &instance);
-        let wayland_loader = ash::khr::wayland_surface::Instance::new(&entry, &instance);
+        let platform_loader = surface::Loader::new(&entry, &instance);
         let swapchain_loader = ash::khr::swapchain::Device::new(&instance, &device);
         let mut primary = Window::husk();
         primary.swapchain.format = vk::Format::B8G8R8A8_UNORM;
@@ -355,7 +351,7 @@ impl Gfx {
             instance,
             debug: None,
             surface_loader,
-            wayland_loader,
+            platform_loader,
             conn: None,
             wanted: None,
             drm_device,
@@ -377,11 +373,11 @@ impl Gfx {
         })
     }
 
-    /// `on` is the window to create the context on: its connection, its
-    /// `wl_surface` and its size. `None` builds a headless context.
+    /// `on` is the window to create the context on: its display, its
+    /// `wl_surface` or `HWND`, and its size. `None` builds a headless context.
     unsafe fn new_inner(
         app_name: &str,
-        on: Option<(&Conn, *mut c_void, (u32, u32))>,
+        on: Option<(&Display, *mut c_void, (u32, u32))>,
         wanted: Option<u64>,
     ) -> Result<Gfx, String> {
         let entry = ash::Entry::load().map_err(|e| format!("load libvulkan: {e}"))?;
@@ -432,7 +428,7 @@ impl Gfx {
         let mut exts = match on {
             Some(_) => vec![
                 ash::khr::surface::NAME.as_ptr(),
-                ash::khr::wayland_surface::NAME.as_ptr(),
+                surface::EXTENSION.as_ptr(),
             ],
             None => Vec::new(),
         };
@@ -488,19 +484,13 @@ impl Gfx {
             None
         };
 
-        // Wayland surface, when there is a window. The loaders are built either
-        // way — they are only tables — but a headless context never calls them.
-        let wayland_loader = ash::khr::wayland_surface::Instance::new(&entry, &instance);
+        // The window's surface, when there is a window. The loaders are built
+        // either way — they are only tables — but a headless context never
+        // calls them.
+        let platform_loader = surface::Loader::new(&entry, &instance);
         let surface_loader = ash::khr::surface::Instance::new(&entry, &instance);
         let surface = match on {
-            Some((conn, surface_ptr, _)) => {
-                let surface_info = vk::WaylandSurfaceCreateInfoKHR::default()
-                    .display(display_ptr(conn))
-                    .surface(surface_ptr);
-                wayland_loader
-                    .create_wayland_surface(&surface_info, None)
-                    .map_err(|e| format!("create wayland surface: {e}"))?
-            }
+            Some((conn, surface_ptr, _)) => platform_loader.create(conn, surface_ptr)?,
             None => vk::SurfaceKHR::null(),
         };
 
@@ -594,6 +584,7 @@ impl Gfx {
         let queue_infos = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family)
             .queue_priorities(&queue_prios)];
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut dev_exts = match on {
             Some(_) => vec![ash::khr::swapchain::NAME.as_ptr()],
             None => Vec::new(),
@@ -601,17 +592,24 @@ impl Gfx {
         // Importing another process's dmabufs — a web engine's frames — is
         // enabled whenever the device offers the whole set, so
         // `import_dmabuf` works on any context, not only an adopted one.
-        let offered = instance
-            .enumerate_device_extension_properties(phys)
-            .unwrap_or_default();
-        let has = |n: &CStr| offered.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
-        let dmabuf = DMABUF_EXTS.iter().all(|n| has(n));
-        if dmabuf {
-            dev_exts.extend(DMABUF_EXTS.iter().map(|n| n.as_ptr()));
-            if has(ash::ext::queue_family_foreign::NAME) {
-                dev_exts.push(ash::ext::queue_family_foreign::NAME.as_ptr());
+        // Dmabufs are Linux's; elsewhere there is nothing to import.
+        #[cfg(target_os = "linux")]
+        let dmabuf = {
+            let offered = instance
+                .enumerate_device_extension_properties(phys)
+                .unwrap_or_default();
+            let has = |n: &CStr| offered.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
+            let dmabuf = DMABUF_EXTS.iter().all(|n| has(n));
+            if dmabuf {
+                dev_exts.extend(DMABUF_EXTS.iter().map(|n| n.as_ptr()));
+                if has(ash::ext::queue_family_foreign::NAME) {
+                    dev_exts.push(ash::ext::queue_family_foreign::NAME.as_ptr());
+                }
             }
-        }
+            dmabuf
+        };
+        #[cfg(not(target_os = "linux"))]
+        let dmabuf = false;
         let device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
             .enabled_extension_names(&dev_exts)
@@ -658,7 +656,7 @@ impl Gfx {
             instance,
             debug,
             surface_loader,
-            wayland_loader,
+            platform_loader,
             conn: on.map(|(conn, _, _)| conn.clone()),
             wanted,
             drm_device,
@@ -747,7 +745,7 @@ impl Gfx {
     }
 
     /// Open a second presentable window on this device, over another
-    /// `wl_surface` of the same display. Close it with
+    /// window of the same display (a `wl_surface`, or an `HWND`). Close it with
     /// [`close_window`](Self::close_window) before the context goes.
     pub fn open_window(
         &self,
@@ -759,13 +757,7 @@ impl Gfx {
             .as_ref()
             .ok_or("a headless context cannot open a window")?;
         unsafe {
-            let info = vk::WaylandSurfaceCreateInfoKHR::default()
-                .display(display_ptr(conn))
-                .surface(surface_ptr);
-            let surface = self
-                .wayland_loader
-                .create_wayland_surface(&info, None)
-                .map_err(|e| format!("create wayland surface: {e}"))?;
+            let surface = self.platform_loader.create(conn, surface_ptr)?;
             let made = Self::make_window(
                 &self.device,
                 &self.swapchain_loader,
@@ -834,6 +826,7 @@ impl Gfx {
     }
 
     /// Whether this device can import dmabufs ([`import_dmabuf`](Self::import_dmabuf)).
+    /// Always false off Linux.
     /// An app that offers its device to a producer — a web engine — checks
     /// this before asking it for dmabufs rather than shared memory.
     pub fn can_import_dmabuf(&self) -> bool {
@@ -1079,11 +1072,13 @@ impl Gfx {
     }
 
     /// [`Target::from_dmabuf`] on this context's device.
+    #[cfg(target_os = "linux")]
     pub fn import_dmabuf(&self, d: &super::target::Dmabuf) -> Result<Target, String> {
         Target::from_dmabuf(&self.instance, &self.device, d)
     }
 
     /// [`Target::from_dmabuf_with`] on this context's device.
+    #[cfg(target_os = "linux")]
     pub fn import_dmabuf_with(
         &self,
         d: &super::target::Dmabuf,
@@ -2013,6 +2008,7 @@ unsafe fn barrier(
 /// `/sys/bus/pci/devices`, not by DRM card nodes: a GPU that has fallen off
 /// the bus loses its card node but stays known to its driver, and loading that
 /// driver then blocks in it (stuck in `nvkms_open_common` after a bad unplug).
+#[cfg(target_os = "linux")]
 fn external_only_icds(wanted: Option<u64>) -> Option<String> {
     if std::env::var_os("VK_LOADER_DRIVERS_SELECT").is_some()
         || std::env::var_os("VK_LOADER_DRIVERS_DISABLE").is_some()
@@ -2033,16 +2029,27 @@ fn external_only_icds(wanted: Option<u64>) -> Option<String> {
     icds_without_internal_gpu(std::path::Path::new("/sys/bus/pci/devices"))
 }
 
+/// Off Linux there is no sysfs to tell external GPUs by, and every driver
+/// loads.
+#[cfg(not(target_os = "linux"))]
+fn external_only_icds(_wanted: Option<u64>) -> Option<String> {
+    None
+}
+
 /// The Vulkan loader globs (`VK_LOADER_DRIVERS_DISABLE`) for every GPU vendor
 /// with no internal display device — what a [`Gfx`] skips by default. For a
 /// process that creates its Vulkan instance some other way (a compositor's
 /// renderer). `None` when there's nothing to
-/// skip.
+/// skip, and always off Linux.
 pub fn drivers_without_internal_gpu() -> Option<String> {
-    icds_without_internal_gpu(std::path::Path::new("/sys/bus/pci/devices"))
+    #[cfg(target_os = "linux")]
+    return icds_without_internal_gpu(std::path::Path::new("/sys/bus/pci/devices"));
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 /// [`external_only_icds`]' sysfs half, over `pci` (a `/sys/bus/pci/devices`).
+#[cfg(target_os = "linux")]
 fn icds_without_internal_gpu(pci: &std::path::Path) -> Option<String> {
     // PCI vendor -> globs over the ICD manifest names (radeon_icd…,
     // intel_icd…, nouveau_icd…, nvidia_icd.json).
@@ -2078,7 +2085,7 @@ fn icds_without_internal_gpu(pci: &std::path::Path) -> Option<String> {
     (!globs.is_empty()).then(|| globs.join(","))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod icd_tests {
     use super::icds_without_internal_gpu;
 
@@ -2129,6 +2136,16 @@ mod icd_tests {
 
 /// A physical device's DRM render and primary nodes as `dev_t`s, when the
 /// driver offers `VK_EXT_physical_device_drm` (Mesa and NVIDIA both do).
+/// Always `None` off Linux, which has no DRM nodes.
+#[cfg(not(target_os = "linux"))]
+unsafe fn drm_nodes(
+    _instance: &ash::Instance,
+    _phys: vk::PhysicalDevice,
+) -> (Option<u64>, Option<u64>) {
+    (None, None)
+}
+
+#[cfg(target_os = "linux")]
 unsafe fn drm_nodes(
     instance: &ash::Instance,
     phys: vk::PhysicalDevice,

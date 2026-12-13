@@ -4,7 +4,8 @@
 //! emoji font — and its glyphs are rasterized with swash at 18 logical px
 //! times the current output scale into a shelf-packed R8 atlas (text), or the
 //! icon atlas for colour glyphs. Fallback and emoji fonts are found with
-//! fontdb (fontconfig's config, read in pure Rust). Icons are
+//! fontdb (fontconfig's config on Linux, read in pure Rust; the Fonts
+//! folder on Windows). Icons are
 //! rasterized from SVG with resvg into a separate RGBA atlas (colour-capable,
 //! sampled via MODE_ICON) and re-rendered when the scale changes; the
 //! procedural busy spinner shares it. Monochrome icons are whitened so the
@@ -29,6 +30,7 @@
 //! ```
 
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::os::fd::RawFd;
 use std::rc::Rc;
 use std::sync::{mpsc, Arc};
@@ -1071,20 +1073,24 @@ impl TextSystem {
 }
 
 /// Handle for the background fallback-font loader: fonts arrive on `rx`, and
-/// `wake_read` (in the main poll set) becomes readable when one is ready.
+/// on Unix `wake_read` (in the main poll set) becomes readable when one is
+/// ready. Elsewhere, poll the channels.
 pub struct FallbackLoad {
     pub rx: mpsc::Receiver<Font>,
     /// Colour-emoji font bytes (for [`TextSystem::add_emoji`]), delivered by
     /// the same loader thread and signalled on the same wake pipe.
     pub emoji_rx: mpsc::Receiver<Vec<u8>>,
+    #[cfg(unix)]
     pub wake_read: RawFd,
     /// The write end, held open for the life of the handle. It must outlive the
     /// loader thread: a pipe whose only writer has closed reports readable
     /// forever, which turns a blocking `poll` in the caller's event loop into a
     /// spin as soon as the last font lands.
+    #[cfg(unix)]
     _wake_write: RawFd,
 }
 
+#[cfg(unix)]
 impl FallbackLoad {
     /// Drain the wake pipe after poll() saw it readable.
     pub fn drain_wake(&self) {
@@ -1103,16 +1109,30 @@ impl FallbackLoad {
 /// poking a self-pipe so the GUI loop notices and folds it in. Returns
 /// immediately.
 pub fn spawn_fallback_loader() -> FallbackLoad {
-    let mut fds = [0i32; 2];
-    let ok = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } == 0;
-    let (wake_read, wake_write) = if ok { (fds[0], fds[1]) } else { (-1, -1) };
+    #[cfg(unix)]
+    let (wake_read, wake_write) = {
+        let mut fds = [0i32; 2];
+        let ok = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } == 0;
+        if ok {
+            (fds[0], fds[1])
+        } else {
+            (-1, -1)
+        }
+    };
+    // Pokes the wake pipe, where there is one.
+    let wake = move || {
+        #[cfg(unix)]
+        if wake_write >= 0 {
+            unsafe { libc::write(wake_write, [1u8].as_ptr().cast(), 1) };
+        }
+    };
     let (tx, rx) = mpsc::channel();
     let (emoji_tx, emoji_rx) = mpsc::channel();
     std::thread::spawn(move || {
         let db = system_fonts();
         load_fallback_fonts(&db, |font| {
-            if tx.send(font).is_ok() && wake_write >= 0 {
-                unsafe { libc::write(wake_write, [1u8].as_ptr().cast(), 1) };
+            if tx.send(font).is_ok() {
+                wake();
             }
         });
         let emoji = load_emoji_font(&db);
@@ -1121,8 +1141,8 @@ pub fn spawn_fallback_loader() -> FallbackLoad {
             "no colour emoji font installed"
         );
         if let Some(bytes) = emoji {
-            if emoji_tx.send(bytes).is_ok() && wake_write >= 0 {
-                unsafe { libc::write(wake_write, [1u8].as_ptr().cast(), 1) };
+            if emoji_tx.send(bytes).is_ok() {
+                wake();
             }
         }
         // Deliberately not closed here — see `FallbackLoad::_wake_write`. Both
@@ -1131,13 +1151,16 @@ pub fn spawn_fallback_loader() -> FallbackLoad {
     FallbackLoad {
         rx,
         emoji_rx,
+        #[cfg(unix)]
         wake_read,
+        #[cfg(unix)]
         _wake_write: wake_write,
     }
 }
 
-/// The installed fonts, found the way fontconfig would (its config files,
-/// read in pure Rust) — no `fc-match` subprocess.
+/// The installed fonts: on Linux found the way fontconfig would (its config
+/// files, read in pure Rust) — no `fc-match` subprocess; on Windows, the
+/// system's and the user's Fonts folders.
 fn system_fonts() -> fontdb::Database {
     let mut db = fontdb::Database::new();
     db.load_system_fonts();
@@ -1173,7 +1196,7 @@ fn ranked<'a>(db: &'a fontdb::Database, prefer: &[&str]) -> Vec<&'a fontdb::Face
 /// The colour-emoji font's bytes: the first face that maps U+1F600 and
 /// carries colour glyphs (a monochrome emoji face does not count).
 fn load_emoji_font(db: &fontdb::Database) -> Option<Vec<u8>> {
-    for f in ranked(db, &["Noto Color Emoji", "Emoji"]) {
+    for f in ranked(db, &["Noto Color Emoji", "Segoe UI Emoji", "Emoji"]) {
         let Some((bytes, index)) = face_bytes(db, f.id) else {
             continue;
         };
@@ -1214,6 +1237,10 @@ const SCRIPTS: &[(char, &[&str])] = &[
             "CJK",
             "WenQuanYi",
             "Droid Sans Fallback",
+            // Windows' own.
+            "Microsoft YaHei",
+            "Yu Gothic",
+            "Malgun Gothic",
         ],
     ),
     ('א', &["Noto Sans Hebrew"]),
@@ -1234,8 +1261,8 @@ const SCRIPTS: &[(char, &[&str])] = &[
     ('ა', &["Noto Sans Georgian"]),
     ('Ա', &["Noto Sans Armenian"]),
     ('አ', &["Noto Sans Ethiopic"]),
-    ('⌘', &["Noto Sans Symbols"]),
-    ('⮕', &["Noto Sans Symbols 2"]),
+    ('⌘', &["Noto Sans Symbols", "Segoe UI Symbol"]),
+    ('⮕', &["Noto Sans Symbols 2", "Segoe UI Symbol"]),
 ];
 
 /// Fallback fonts for scripts the embedded face lacks, best first (CJK
@@ -1544,8 +1571,17 @@ mod tests {
         if let Some(bytes) = emoji {
             t.add_emoji(bytes);
             let family = t.layout("a👨\u{200d}👩\u{200d}👧b", Weight::Regular, FONT_SIZE);
-            assert_eq!(family.glyphs.len(), 3, "a, one fused family, b");
-            assert_eq!(family.glyphs[1].font, EMOJI_SLOT);
+            // Every part of the sequence comes from the colour font, even
+            // where a symbol fallback has its own copies. Noto Color Emoji
+            // draws one family; Segoe UI Emoji its members side by side.
+            let inner = &family.glyphs[1..family.glyphs.len() - 1];
+            let fonts: Vec<u16> = family.glyphs.iter().map(|g| g.font).collect();
+            assert!(!inner.is_empty(), "{fonts:?}");
+            assert!(inner.iter().all(|g| g.font == EMOJI_SLOT), "{fonts:?}");
+            assert_ne!(family.glyphs[0].font, EMOJI_SLOT, "a stays text");
+            if !cfg!(windows) {
+                assert_eq!(family.glyphs.len(), 3, "a, one fused family, b");
+            }
             let gi = t
                 .glyph(EMOJI_SLOT, family.glyphs[1].gid, FONT_SIZE, 0)
                 .expect("emoji rasterizes");

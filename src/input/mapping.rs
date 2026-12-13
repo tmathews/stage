@@ -385,10 +385,10 @@ mod tests {
 
     #[test]
     fn a_line_reads_into_binds() {
-        let m = Mapping::parse(
+        let m = Mapping::parse(&format!(
             "03000000c82d00000660000011010000,8BitDo Pro 2,a:b1,b:b0,dpup:h0.1,\
-             -leftx:-a0,lefttrigger:a5~,misc1:b17,face:bayx,misc5:b9,platform:Linux,",
-        )
+             -leftx:-a0,lefttrigger:a5~,misc1:b17,face:bayx,misc5:b9,platform:{PLATFORM},"
+        ))
         .unwrap()
         .unwrap();
         assert_eq!(m.name, "8BitDo Pro 2");
@@ -431,8 +431,13 @@ mod tests {
 
     #[test]
     fn other_platforms_and_comments_are_skipped() {
-        let other = "03000000c82d00000660000011010000,x,a:b0,platform:Windows,";
-        assert_eq!(Mapping::parse(other), Ok(None));
+        let elsewhere = if PLATFORM == "Linux" {
+            "Windows"
+        } else {
+            "Linux"
+        };
+        let other = format!("03000000c82d00000660000011010000,x,a:b0,platform:{elsewhere},");
+        assert_eq!(Mapping::parse(&other), Ok(None));
         assert_eq!(Mapping::parse("# note"), Ok(None));
         assert!(Mapping::parse("nope,x,a:b0").is_err());
     }

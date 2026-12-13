@@ -15,19 +15,25 @@ glam = "0.33"
 harfrust = "0.15"
 gltf = { version = "1.4.1", default-features = false, features = ["utils", "names", "extras"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
-libc = "0.2"
 rtrb = "0.3.6"
 serde_json = "1"
 swash = "0.2.10"
 symphonia = { version = "0.6.1", default-features = false, features = ["wav", "pcm", "ogg", "vorbis", "flac", "mp3"] }
 unicode-bidi = "0.3"
 
-# The Linux backend: Wayland, Vulkan, and text through system fonts.
-[target.'cfg(target_os = "linux")'.dependencies]
+# Unix's system calls: log times, and the Linux backend's file descriptors.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# The desktop backends: Vulkan, and text through system fonts.
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
 ash = "0.38"
-fontdb = { version = "0.24", default-features = false, features = ["std", "fs", "memmap", "fontconfig"] }
 lyon_tessellation = "1.0.20"
 resvg = { version = "0.47.0", default-features = false }
+
+# The Linux backend: Wayland, and fonts found the way fontconfig finds them.
+[target.'cfg(target_os = "linux")'.dependencies]
+fontdb = { version = "0.24", default-features = false, features = ["std", "fs", "memmap", "fontconfig"] }
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
 wayland-cursor = "0.31"
@@ -37,6 +43,23 @@ wayland-protocols = { version = "0.32", features = ["client", "unstable", "stagi
 wayland-scanner = "0.31"
 bitflags = "2"
 xkbcommon = "0.8"
+
+# The Windows backend: a Win32 window, XInput pads, and the Fonts folder.
+[target.'cfg(windows)'.dependencies]
+fontdb = { version = "0.24", default-features = false, features = ["std", "fs", "memmap"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_XboxController",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 # Crates built on Stage that a game adds beside it.
 [workspace]

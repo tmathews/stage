@@ -147,6 +147,17 @@ fn joins_previous(ch: char) -> bool {
         | 0xFE20..=0xFE2F)
 }
 
+/// Characters drawn as emoji by default: the blocks of pictographs,
+/// emoticons, transport, the further pictographs, coloured shapes, and the
+/// regional indicators that pair into flags. A symbol font may carry
+/// monochrome copies of them (Windows' Segoe UI Symbol does), which must not
+/// win over the colour font.
+fn emoji_presentation(ch: char) -> bool {
+    matches!(ch as u32,
+        0x1F1E6..=0x1F1FF | 0x1F300..=0x1F64F | 0x1F680..=0x1F6FF | 0x1F7E0..=0x1F7EB
+        | 0x1F900..=0x1F9FF | 0x1FA70..=0x1FAFF)
+}
+
 /// A face added with [`Shaper::add_face`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct FaceId(u16);
@@ -420,12 +431,13 @@ impl Shaper {
     /// The font slot for `ch` in a run whose face is `base`: the face if it
     /// has the character, else the first fallback that does, else the emoji
     /// font — which comes first for an emoji presentation sequence (`next`
-    /// is U+FE0F). Fallbacks are regular-only: CJK drawn bold renders in the
+    /// is U+FE0F) and for a character drawn as emoji by default. Fallbacks
+    /// are regular-only: CJK drawn bold renders in the
     /// regular fallback rather than as tofu. Nothing covers it: the face's
     /// tofu box.
     fn pick(&self, ch: char, next: Option<char>, base: u16) -> u16 {
         let emoji = self.emoji.as_ref().is_some_and(|e| e.covers(ch));
-        if emoji && next == Some('\u{FE0F}') {
+        if emoji && (next == Some('\u{FE0F}') || emoji_presentation(ch)) {
             return EMOJI_SLOT;
         }
         if self.font(base).is_some_and(|f| f.covers(ch)) {

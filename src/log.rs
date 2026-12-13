@@ -227,8 +227,21 @@ fn local_clock() -> (i32, i32, i32, u32) {
     )
 }
 
-/// UTC where the platform's local time zone isn't reachable through libc.
-#[cfg(not(unix))]
+/// Local wall clock, from Windows itself.
+#[cfg(windows)]
+fn local_clock() -> (i32, i32, i32, u32) {
+    let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+    (
+        t.wHour as i32,
+        t.wMinute as i32,
+        t.wSecond as i32,
+        t.wMilliseconds as u32,
+    )
+}
+
+/// UTC where the platform's local time zone isn't reachable.
+#[cfg(not(any(unix, windows)))]
 fn local_clock() -> (i32, i32, i32, u32) {
     let d = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
