@@ -7,9 +7,14 @@ severity = 3
 state = "closed"
 resolution = "done"
 created_at = "2026-12-13T17:37:09.278423614Z"
-updated_at = "2026-12-13T17:48:19.034901966Z"
+updated_at = "2026-12-13T17:57:12.971289761Z"
 
 [[notes]]
 timestamp = "2026-12-13T17:48:19.018521183Z"
 author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 body = "Engine::pause_sound pauses the whole mixer; showing a hidden window no longer resumes sound the app paused."
+
+[[notes]]
+timestamp = "2026-12-13T17:57:12.971288459Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = "Now per bus: Engine::pause_bus(bus, paused), Master pausing everything, kept apart from the window's pause so a game can pause music and still play its pause sound."
