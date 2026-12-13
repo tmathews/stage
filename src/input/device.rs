@@ -115,6 +115,10 @@ pub struct DeviceState {
     keys_released: u128,
     /// Keys pressed this tick in order, mapped or not.
     pub presses: Vec<Key>,
+    /// [`presses`](Self::presses) with the repeats of held keys among
+    /// them, in order: for editing text, where a held Backspace or arrow
+    /// key acts again at the desktop's repeat rate.
+    pub repeats: Vec<Key>,
     pub mouse: Mouse,
     pub pads: [Pad; MAX_PADS],
     /// Each pad's axes at the previous tick, to tell when an axis used as a
@@ -158,6 +162,7 @@ impl DeviceState {
                         self.keys_pressed |= bit;
                         self.presses.push(*key);
                     }
+                    self.repeats.push(*key);
                     self.keys_held |= bit;
                 } else if self.keys_held & bit != 0 {
                     self.keys_held &= !bit;
@@ -287,6 +292,7 @@ impl DeviceState {
         self.keys_pressed = 0;
         self.keys_released = 0;
         self.presses.clear();
+        self.repeats.clear();
         self.mouse.pressed = 0;
         self.mouse.released = 0;
         self.mouse.scroll = (0.0, 0.0);
@@ -320,6 +326,21 @@ mod tests {
 
     fn key(key: Key, down: bool) -> InputEvent {
         InputEvent::Key { key, down }
+    }
+
+    #[test]
+    fn a_held_key_repeats_without_pressing_again() {
+        let mut d = DeviceState::default();
+        d.apply(&key(Key::Backspace, true));
+        d.end_tick();
+        // The desktop's repeats: downs of a key already held.
+        d.apply(&key(Key::Backspace, true));
+        d.apply(&key(Key::Backspace, true));
+        assert!(d.presses.is_empty());
+        assert!(!d.key_pressed(Key::Backspace));
+        assert_eq!(d.repeats, vec![Key::Backspace, Key::Backspace]);
+        d.end_tick();
+        assert!(d.repeats.is_empty());
     }
 
     #[test]
