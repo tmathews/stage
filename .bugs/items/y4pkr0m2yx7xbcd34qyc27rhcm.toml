@@ -14,7 +14,7 @@ author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 severity = 3
 state = "open"
 created_at = "2026-12-13T18:48:19.406167994Z"
-updated_at = "2026-12-13T20:19:46.375733310Z"
+updated_at = "2026-12-13T21:06:42.817400611Z"
 
 [[notes]]
 timestamp = "2026-12-13T19:32:14.401451131Z"
@@ -25,3 +25,8 @@ body = "Key repeat was missing: DeviceState folded repeats into the first press.
 timestamp = "2026-12-13T20:19:46.375731888Z"
 author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 body = "Cursor shapes, pointer hold and the clipboard are in. Each passed tests and builds, but none has been tried in a real window yet; the desktop offers all their protocols."
+
+[[notes]]
+timestamp = "2026-12-13T21:06:42.817399639Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = "Checked in a real window: the clipboard and cursor shapes work. Holding the pointer during a drag hasn't been confirmed yet."

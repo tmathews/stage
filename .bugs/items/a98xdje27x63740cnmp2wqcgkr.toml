@@ -1,0 +1,17 @@
+id = "a98xdje27x63740cnmp2wqcgkr"
+kind = "todo"
+title = "Draw more than one 3D scene a frame"
+description = """
+Stage draws one 3D scene a frame, with one camera, light and viewport. An
+editor split into several viewports can show 3D in only one of them; the
+editor example says so in the others.
+
+Each scene would need its own camera, light, viewport and instances, drawn
+in turn into the same depth target with each viewport cleared first.
+Scenes per frame could then show a model from several angles, or a
+preview beside the game's view."""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 3
+state = "open"
+created_at = "2026-12-13T21:06:42.819810959Z"
+updated_at = "2026-12-13T21:06:42.819839032Z"
