@@ -1,6 +1,6 @@
 [package]
 name = "stage"
-description = "A small Vulkan toolset for Linux apps and games: window, 2D renderer, text, images, sound, input and frame timing"
+description = "A small toolset for games and apps, 2D and 3D: window, rendering, text, sound, input, files, saves and timing"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
