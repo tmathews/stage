@@ -90,7 +90,8 @@ That tiles the screen and draws each area with its header and editor.
 An area can show Stage's 3D too. `Frame::editor_area_open` leaves its body
 unpainted, the game gives that box to its scene as the viewport, and
 `Frame::hold` reports drags and the wheel over it, for a camera to orbit
-and zoom by.
+and zoom by. Each viewport can start a scene of its own, with its own
+camera, so a split viewport shows the same things from two sides.
 Properties scroll by the wheel or a scrollbar once they're taller than the
 area. Widgets scrolled out of view don't respond, and menus and pickers
 open over every area.

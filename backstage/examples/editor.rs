@@ -285,6 +285,8 @@ fn viewport(
     let hold = f.hold("viewport", body);
     if hold.held {
         orbit.rotate(-hold.motion.0 * 0.01, hold.motion.1 * 0.01);
+        // Above the floor, which is seen from one side only.
+        orbit.pitch = orbit.pitch.max(0.05);
     }
     if hold.scroll != 0.0 {
         orbit.zoom(1.1f32.powf(hold.scroll));
@@ -380,20 +382,6 @@ fn viewport(
     }
 }
 
-/// A second viewport: Stage draws one 3D view a frame.
-fn viewport_elsewhere(f: &mut Frame<Action>, body: Rect) {
-    let p = f.painter();
-    let t = p.theme;
-    p.fill(body, t.region, 0.0, stage::Corners::NONE);
-    let note = Rect::new(body.x, body.y, body.w, body.h);
-    p.text(
-        note,
-        "The 3D shows in the first viewport.",
-        t.text_dim,
-        stage::Align::Center,
-    );
-}
-
 fn main() -> ExitCode {
     stage::log::init();
     let opts = match stage::args::Options::parse() {
@@ -421,7 +409,9 @@ fn main() -> ExitCode {
     };
     let mut thing = Thing::new(ui.icons);
     let models = Models::new(&mut stage);
-    let mut orbit = OrbitCamera {
+    // Each viewport turns its own camera, by its area's number.
+    let mut orbits: Vec<OrbitCamera> = Vec::new();
+    let first_orbit = OrbitCamera {
         target: Vec3::new(0.0, 0.5, 0.0),
         distance: 7.0,
         pitch: 0.45,
@@ -472,11 +462,9 @@ fn main() -> ExitCode {
         let gap = ui.theme.metrics.area_gap;
         let screen = Rect::new(gap, gap, w - 2.0 * gap, h - 2.0 * gap);
         let mut f = ui.frame(&mut stage);
-        let mut drew3d = false;
         for placed in f.areas(&mut areas, screen) {
-            // The first viewport's body is left open for the 3D beneath.
-            let open = placed.kind == 0 && !drew3d;
-            let body = if open {
+            // A viewport's body is left open for its 3D beneath.
+            let body = if placed.kind == 0 {
                 f.editor_area_open(&mut areas, &placed, &KINDS)
             } else {
                 f.editor_area(&mut areas, &placed, &KINDS)
@@ -484,11 +472,12 @@ fn main() -> ExitCode {
             // Two areas may show one editor; each keeps its own scroll.
             f.push_id(placed.index);
             match placed.kind {
-                0 if open => {
-                    viewport(&mut f, body, &thing, &models, &mut orbit);
-                    drew3d = true;
+                0 => {
+                    if orbits.len() <= placed.index {
+                        orbits.resize(placed.index + 1, first_orbit);
+                    }
+                    viewport(&mut f, body, &thing, &models, &mut orbits[placed.index]);
                 }
-                0 => viewport_elsewhere(&mut f, body),
                 1 => log_area(&mut f, body, &log),
                 _ => properties(&mut f, body, &mut thing, &mut tab, &mut log),
             }
