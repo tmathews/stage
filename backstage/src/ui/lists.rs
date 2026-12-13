@@ -55,6 +55,8 @@ pub enum ListEvent {
 #[derive(Clone, Copy, Debug)]
 pub struct TreeRow<'a> {
     pub text: &'a str,
+    /// Dimmed after the text, such as a count: not renamed with it.
+    pub detail: &'a str,
     pub icon: Option<Icon>,
     /// How many levels in: 0 at the top.
     pub depth: usize,
@@ -73,6 +75,7 @@ impl<'a> TreeRow<'a> {
     pub fn new(text: &'a str, depth: usize) -> TreeRow<'a> {
         TreeRow {
             text,
+            detail: "",
             icon: None,
             depth,
             parent: false,
@@ -509,6 +512,12 @@ impl<'a, A> Frame<'a, A> {
             self.p.theme.text
         };
         self.p.text(text_r, row.text, color, Align::Left);
+        if !row.detail.is_empty() {
+            let w = self.p.text_width(row.text) + m.pad;
+            let d = Rect::new(text_r.x + w, r.y, (text_r.w - w).max(0.0), h);
+            let dim = self.p.theme.text_dim;
+            self.p.text(d, row.detail, dim, Align::Left);
+        }
         out
     }
 
