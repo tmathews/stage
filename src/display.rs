@@ -1590,8 +1590,8 @@ impl Window {
         }
 
         // 3D: models uploaded and the depth target sized before the frame.
-        let scene3d = stage.scene.filter(|_| !stage.draws3d.is_empty());
-        if scene3d.is_some() {
+        let scenes3d = stage.scenes3d();
+        if !scenes3d.is_empty() {
             if self.r3d.is_none() {
                 self.r3d = Some(Renderer3d::new(&self.gfx)?);
             }
@@ -1607,36 +1607,38 @@ impl Window {
             }
         }
         let mem_props = self.gfx.mem_props;
-        // The 3D's box: the scene's own, or the app's whole space, in
-        // screen pixels and kept inside the frame.
-        let [vx, vy, vw, vh] = scene3d.and_then(|s| s.viewport).unwrap_or([
-            0.0,
-            0.0,
-            self.game_size.0,
-            self.game_size.1,
-        ]);
-        let at = self.view.to_window(vx, vy);
-        let (x0, y0) = (
-            (at.x * scale).round().max(0.0),
-            (at.y * scale).round().max(0.0),
-        );
-        let x1 = ((at.x + vw * self.view.scale) * scale)
-            .round()
-            .min(extent.width as f32);
-        let y1 = ((at.y + vh * self.view.scale) * scale)
-            .round()
-            .min(extent.height as f32);
-        let app_rect = vk::Rect2D {
-            offset: vk::Offset2D {
-                x: x0 as i32,
-                y: y0 as i32,
-            },
-            extent: vk::Extent2D {
-                width: ((x1 - x0) as u32).max(1),
-                height: ((y1 - y0) as u32).max(1),
-            },
-        };
-        let aspect = vw.max(1.0) / vh.max(1.0);
+        // Each scene's box: its own, or the app's whole space, in screen
+        // pixels and kept inside the frame; and its shape.
+        let mut viewports = Vec::with_capacity(scenes3d.len());
+        let mut prepared = Vec::with_capacity(scenes3d.len());
+        for &(scene, draws) in &scenes3d {
+            let [vx, vy, vw, vh] =
+                scene
+                    .viewport
+                    .unwrap_or([0.0, 0.0, self.game_size.0, self.game_size.1]);
+            let at = self.view.to_window(vx, vy);
+            let (x0, y0) = (
+                (at.x * scale).round().max(0.0),
+                (at.y * scale).round().max(0.0),
+            );
+            let x1 = ((at.x + vw * self.view.scale) * scale)
+                .round()
+                .min(extent.width as f32);
+            let y1 = ((at.y + vh * self.view.scale) * scale)
+                .round()
+                .min(extent.height as f32);
+            viewports.push(vk::Rect2D {
+                offset: vk::Offset2D {
+                    x: x0 as i32,
+                    y: y0 as i32,
+                },
+                extent: vk::Extent2D {
+                    width: ((x1 - x0).max(1.0)) as u32,
+                    height: ((y1 - y0).max(1.0)) as u32,
+                },
+            });
+            prepared.push((scene, draws, vw.max(1.0) / vh.max(1.0)));
+        }
         let r3d = &mut self.r3d;
         let depth = &self.depth;
 
@@ -1676,25 +1678,17 @@ impl Window {
             };
             // 3D first, into the root behind the 2D, which then keeps it.
             let mut drew3d = false;
-            if let (Some(scene), Some(r), Some(depth)) =
-                (scene3d.as_ref(), r3d.as_mut(), depth.as_ref())
+            if let (false, Some(r), Some(depth)) =
+                (prepared.is_empty(), r3d.as_mut(), depth.as_ref())
             {
-                r.prepare(
-                    f.device(),
-                    &mem_props,
-                    frame_idx,
-                    &stage.models,
-                    scene,
-                    &stage.draws3d,
-                    aspect,
-                )?;
+                r.prepare(f.device(), &mem_props, frame_idx, &stage.models, &prepared)?;
                 if !r.is_empty() {
                     let r = &*r;
                     f.pass(root_att())
                         .clear(clear)
                         .depth_clear(depth, 0.0)
                         .record(|p| {
-                            r.record(p.device, p.cmd, p.frame_idx, app_rect);
+                            r.record(p.device, p.cmd, p.frame_idx, &viewports);
                             Ok(())
                         })?;
                     drew3d = true;

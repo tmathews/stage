@@ -228,7 +228,10 @@ pub trait Engine<A> {
     /// A model's data: its skeletons and clips, for an
     /// [`Animator`](crate::model::Animator).
     fn model_data(&self, id: ModelId) -> Option<Arc<Model>>;
-    /// The camera and light for this frame's 3D draws.
+    /// Start a 3D scene: the camera, light and viewport for the 3D drawn
+    /// after it, until the next. Several a frame draw in turn, each in its
+    /// own viewport, such as an editor's views from different sides. With
+    /// none this frame, the last one set is used again.
     fn scene(&mut self, scene: Scene3d);
     /// Add a model to this frame's 3D drawing.
     fn draw3d(&mut self, instance: Instance);
@@ -269,7 +272,10 @@ pub struct Stage<A> {
     /// Models by the order they were added, and loaded ones by name.
     pub(crate) models: Vec<Arc<Model>>,
     model_names: HashMap<String, ModelId>,
-    pub(crate) scene: Option<Scene3d>,
+    /// This frame's scenes, each with the first of [`Stage::draws3d`] it
+    /// holds, and the last scene set, for a frame that sets none.
+    pub(crate) scenes: Vec<(Scene3d, usize)>,
+    last_scene: Option<Scene3d>,
     /// This frame's 3D draws; cleared with the 2D ones.
     pub draws3d: Vec<Instance>,
     /// Rumble asked for this frame: pad slot, strong, weak, seconds.
@@ -348,7 +354,8 @@ impl<A: Copy + Eq + Hash> Stage<A> {
             post: Vec::new(),
             models: Vec::new(),
             model_names: HashMap::new(),
-            scene: None,
+            scenes: Vec::new(),
+            last_scene: None,
             draws3d: Vec::new(),
             rumbles: Vec::new(),
             motion: [false; crate::input::MAX_PADS],
@@ -405,6 +412,10 @@ impl<A: Copy + Eq + Hash> Stage<A> {
     pub fn clear_draws(&mut self) {
         self.draws.clear();
         self.draws3d.clear();
+        if let Some(&(last, _)) = self.scenes.last() {
+            self.last_scene = Some(last);
+        }
+        self.scenes.clear();
     }
 
     /// Forget this tick's presses and releases: each reaches one tick. The
@@ -436,6 +447,30 @@ impl<A: Copy + Eq + Hash> Stage<A> {
         } else {
             format!("{}/{name}", self.audio_dir)
         }
+    }
+}
+
+impl<A> Stage<A> {
+    /// This frame's scenes and the draws each holds. Draws made before the
+    /// first scene belong to it.
+    pub(crate) fn scenes3d(&self) -> Vec<(Scene3d, &[Instance])> {
+        if self.draws3d.is_empty() {
+            return Vec::new();
+        }
+        if self.scenes.is_empty() {
+            return self
+                .last_scene
+                .map(|s| vec![(s, &self.draws3d[..])])
+                .unwrap_or_default();
+        }
+        let n = self.draws3d.len();
+        (0..self.scenes.len())
+            .map(|i| {
+                let start = if i == 0 { 0 } else { self.scenes[i].1 };
+                let end = self.scenes.get(i + 1).map_or(n, |s| s.1);
+                (self.scenes[i].0, &self.draws3d[start.min(end)..end])
+            })
+            .collect()
     }
 }
 
@@ -702,7 +737,7 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
     }
 
     fn scene(&mut self, scene: Scene3d) {
-        self.scene = Some(scene);
+        self.scenes.push((scene, self.draws3d.len()));
     }
 
     fn draw3d(&mut self, instance: Instance) {
@@ -1256,4 +1291,80 @@ pub enum Draw {
     Begin(Group),
     /// End the innermost group.
     End,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::Mat4;
+    use crate::scene::{Light, ModelId};
+
+    fn stage() -> Stage<u8> {
+        let config = Config {
+            title: "test",
+            app_id: "stage.test",
+            window: (64, 64),
+            fit: Fit::Window,
+            width: 64.0,
+            height: 64.0,
+            clear: [0.0; 4],
+            filter: Filter::Linear,
+            images: "images",
+            audio: "audio",
+            font: None,
+            fallback_fonts: &[],
+            volume: 1.0,
+            bindings: |_| {},
+            quit: &[],
+        };
+        Stage::new(&config, Vfs::new(), false)
+    }
+
+    fn scene(x: f32) -> Scene3d {
+        Scene3d {
+            camera: crate::camera::Camera::default(),
+            light: Light::default(),
+            viewport: Some([x, 0.0, 10.0, 10.0]),
+        }
+    }
+
+    fn draw(s: &mut Stage<u8>, n: usize) {
+        s.draw3d(Instance::new(ModelId(n), Mat4::IDENTITY));
+    }
+
+    #[test]
+    fn each_scene_holds_the_draws_after_it() {
+        let mut s = stage();
+        draw(&mut s, 0);
+        s.scene(scene(0.0));
+        draw(&mut s, 1);
+        s.scene(scene(20.0));
+        draw(&mut s, 2);
+        draw(&mut s, 3);
+        let got: Vec<_> = s
+            .scenes3d()
+            .iter()
+            .map(|(sc, d)| {
+                (
+                    sc.viewport.unwrap()[0],
+                    d.iter().map(|i| i.model.0).collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        // Draws before the first scene are the first scene's.
+        assert_eq!(got, vec![(0.0, vec![0, 1]), (20.0, vec![2, 3])]);
+    }
+
+    #[test]
+    fn a_frame_without_a_scene_uses_the_last() {
+        let mut s = stage();
+        s.scene(scene(5.0));
+        draw(&mut s, 0);
+        s.clear_draws();
+        assert!(s.scenes3d().is_empty(), "nothing drawn, nothing to show");
+        draw(&mut s, 1);
+        let got = s.scenes3d();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0.viewport.unwrap()[0], 5.0);
+    }
 }

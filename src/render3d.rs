@@ -45,6 +45,10 @@ struct DrawBlock {
     pad: f32,
 }
 
+/// Bytes between scene blocks in a frame's scene buffer: the largest
+/// uniform offset alignment Vulkan allows, so it suits every GPU.
+const SCENE_STRIDE: u64 = 256;
+
 /// Bytes of morphed position and normal a vertex.
 const MORPH_STRIDE: u64 = 24;
 
@@ -90,6 +94,8 @@ struct Variant {
 
 /// One primitive to draw this frame.
 struct Item {
+    /// Which of the frame's scenes it's in.
+    scene: usize,
     model: usize,
     mesh: usize,
     prim: usize,
@@ -130,7 +136,8 @@ impl Renderer3d {
         };
         let both = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
         let scene_bindings = [
-            binding(0, vk::DescriptorType::UNIFORM_BUFFER, both),
+            // One block per scene, picked by offset as each is drawn.
+            binding(0, vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, both),
             binding(
                 1,
                 vk::DescriptorType::STORAGE_BUFFER,
@@ -183,10 +190,7 @@ impl Renderer3d {
         for _ in 0..FRAMES_IN_FLIGHT {
             let host =
                 |size, usage| upload::create_host_buffer(device, &gfx.mem_props, size, usage);
-            let scene = host(
-                std::mem::size_of::<SceneBlock>() as u64,
-                vk::BufferUsageFlags::UNIFORM_BUFFER,
-            )?;
+            let scene = host(SCENE_STRIDE * 4, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
             let joints = host(64 * 256, vk::BufferUsageFlags::STORAGE_BUFFER)?;
             let morphs = host(1 << 20, vk::BufferUsageFlags::VERTEX_BUFFER)?;
             let set = r.alloc(device, r.scene_layout)?;
@@ -226,7 +230,7 @@ impl Renderer3d {
                 descriptor_count: 256,
             },
             vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::UNIFORM_BUFFER,
+                ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
                 descriptor_count: 8,
             },
             vk::DescriptorPoolSize {
@@ -271,7 +275,7 @@ impl Renderer3d {
     fn write_scene_set(&self, device: &ash::Device, f: &FrameData) {
         let ubo = [vk::DescriptorBufferInfo::default()
             .buffer(f.scene.buf)
-            .range(vk::WHOLE_SIZE)];
+            .range(std::mem::size_of::<SceneBlock>() as u64)];
         let joints = [vk::DescriptorBufferInfo::default()
             .buffer(f.joints.buf)
             .range(vk::WHOLE_SIZE)];
@@ -279,7 +283,7 @@ impl Renderer3d {
             vk::WriteDescriptorSet::default()
                 .dst_set(f.set)
                 .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
                 .buffer_info(&ubo),
             vk::WriteDescriptorSet::default()
                 .dst_set(f.set)
@@ -452,116 +456,42 @@ impl Renderer3d {
         }
     }
 
-    /// Fill this frame's buffers and choose its draws. Runs inside the
-    /// frame, after its fence, so nothing in flight reads them.
-    #[allow(clippy::too_many_arguments)]
+    /// Fill this frame's buffers and choose its draws: each scene's
+    /// instances, seen by its camera at its viewport's `aspect`. Runs
+    /// inside the frame, after its fence, so nothing in flight reads them.
     pub fn prepare(
         &mut self,
         device: &ash::Device,
         mem: &vk::PhysicalDeviceMemoryProperties,
         frame_idx: usize,
         models: &[Arc<Model>],
-        scene: &Scene3d,
-        instances: &[Instance],
-        aspect: f32,
+        scenes: &[(Scene3d, &[Instance], f32)],
     ) -> Result<(), String> {
-        let view_proj = scene.camera.projection(aspect) * scene.camera.view();
-        let light = &scene.light;
-        let block = SceneBlock {
-            view_proj: view_proj.to_cols_array(),
-            light_dir: light.direction.normalize_or_zero().extend(0.0).to_array(),
-            light_color: [light.color[0], light.color[1], light.color[2], 1.0],
-            ambient: [light.ambient[0], light.ambient[1], light.ambient[2], 1.0],
-        };
-
+        let mut blocks = Vec::with_capacity(scenes.len());
         let mut joints: Vec<[f32; 16]> = Vec::new();
         let mut morphs: Vec<u8> = Vec::new();
         let mut items = std::mem::take(&mut self.items);
         items.clear();
-        let eye = scene.camera.position;
-        for inst in instances {
-            let (Some(Some(gm)), Some(m)) =
-                (self.models.get(inst.model.0), models.get(inst.model.0))
-            else {
-                continue;
-            };
-            // Each skeleton's matrices go in once per instance.
-            let skin_base: Vec<u32> = inst
-                .joints
-                .iter()
-                .map(|js| {
-                    let base = joints.len() as u32;
-                    joints.extend(js.iter().map(Mat4::to_cols_array));
-                    base
-                })
-                .collect();
-            let centre = inst
-                .transform
-                .transform_point3(m.bounds().map_or(Vec3::ZERO, |b| b.center()));
-            let depth = (centre - eye).length();
-            for (mi, mesh) in gm.meshes.iter().enumerate() {
-                let morph = match (&inst.morphs, mesh.morphed) {
-                    (Some(w), true) if has_weight(w) => {
-                        let src = &m.meshes[mi];
-                        let n = src.vertices.len();
-                        let mut pos = vec![[0.0f32; 3]; n];
-                        let mut nrm = vec![[0.0f32; 3]; n];
-                        model::apply_morphs(&src.vertices, &src.morphs, w, &mut pos, &mut nrm);
-                        let at = morphs.len() as u64;
-                        for (p, q) in pos.iter().zip(&nrm) {
-                            morphs.extend_from_slice(bytemuck::cast_slice(p));
-                            morphs.extend_from_slice(bytemuck::cast_slice(q));
-                        }
-                        Some(at)
-                    }
-                    _ => None,
-                };
-                let skin = mesh.skin.and_then(|s| skin_base.get(s).copied());
-                for (pi, prim) in mesh.primitives.iter().enumerate() {
-                    let mat = prim.material.and_then(|i| gm.materials.get(i));
-                    let (set, base, alpha, double_sided) = match mat {
-                        Some(m) => (m.set, m.base_color, m.alpha, m.double_sided),
-                        None => (self.white_set, [1.0; 4], AlphaMode::Opaque, false),
-                    };
-                    let tint = [
-                        base[0] * inst.tint[0],
-                        base[1] * inst.tint[1],
-                        base[2] * inst.tint[2],
-                        base[3] * inst.tint[3],
-                    ];
-                    let blended = matches!(alpha, AlphaMode::Blend) || inst.tint[3] < 1.0;
-                    items.push(Item {
-                        model: inst.model.0,
-                        mesh: mi,
-                        prim: pi,
-                        draw: DrawBlock {
-                            model: inst.transform.to_cols_array(),
-                            tint,
-                            joint_base: skin.unwrap_or(0),
-                            skinned: skin.is_some() as u32,
-                            cutoff: match alpha {
-                                AlphaMode::Mask(c) => c.max(1e-3),
-                                _ => 0.0,
-                            },
-                            pad: 0.0,
-                        },
-                        morph,
-                        variant: Variant {
-                            morphed: morph.is_some(),
-                            blended,
-                            double_sided,
-                        },
-                        material: set,
-                        depth,
-                    });
-                }
+        for (si, (scene, instances, aspect)) in scenes.iter().enumerate() {
+            let view_proj = scene.camera.projection(*aspect) * scene.camera.view();
+            let light = &scene.light;
+            blocks.push(SceneBlock {
+                view_proj: view_proj.to_cols_array(),
+                light_dir: light.direction.normalize_or_zero().extend(0.0).to_array(),
+                light_color: [light.color[0], light.color[1], light.color[2], 1.0],
+                ambient: [light.ambient[0], light.ambient[1], light.ambient[2], 1.0],
+            });
+            let eye = scene.camera.position;
+            for inst in instances.iter() {
+                self.gather(si, inst, eye, models, &mut joints, &mut morphs, &mut items);
             }
         }
-        // Opaque first in any order; blended after, farthest first.
+        // By scene; in each, opaque first in any order, then blended,
+        // farthest first.
         items.sort_by(|a, b| {
-            a.variant
-                .blended
-                .cmp(&b.variant.blended)
+            a.scene
+                .cmp(&b.scene)
+                .then(a.variant.blended.cmp(&b.variant.blended))
                 .then(if a.variant.blended {
                     b.depth.total_cmp(&a.depth)
                 } else {
@@ -580,7 +510,12 @@ impl Renderer3d {
         };
         let f = &mut self.frames[frame_idx];
         let joint_bytes: &[u8] = bytemuck::cast_slice(&joints);
-        let regrew = grow(
+        let mut regrew = grow(
+            &mut f.scene,
+            SCENE_STRIDE * blocks.len().max(1) as u64,
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+        )?;
+        regrew |= grow(
             &mut f.joints,
             joint_bytes.len().max(64) as u64,
             vk::BufferUsageFlags::STORAGE_BUFFER,
@@ -590,7 +525,10 @@ impl Renderer3d {
             morphs.len().max(1) as u64,
             vk::BufferUsageFlags::VERTEX_BUFFER,
         )?;
-        f.scene.write_at(0, bytemuck::bytes_of(&block))?;
+        for (i, block) in blocks.iter().enumerate() {
+            f.scene
+                .write_at(SCENE_STRIDE * i as u64, bytemuck::bytes_of(block))?;
+        }
         if !joint_bytes.is_empty() {
             f.joints.write_at(0, joint_bytes)?;
         }
@@ -607,43 +545,130 @@ impl Renderer3d {
         Ok(())
     }
 
+    /// Add an instance's primitives to `items`, in scene `scene` seen from
+    /// `eye`, its joints and morphs to the frame's.
+    #[allow(clippy::too_many_arguments)]
+    fn gather(
+        &self,
+        scene: usize,
+        inst: &Instance,
+        eye: Vec3,
+        models: &[Arc<Model>],
+        joints: &mut Vec<[f32; 16]>,
+        morphs: &mut Vec<u8>,
+        items: &mut Vec<Item>,
+    ) {
+        let (Some(Some(gm)), Some(m)) = (self.models.get(inst.model.0), models.get(inst.model.0))
+        else {
+            return;
+        };
+        // Each skeleton's matrices go in once per instance.
+        let skin_base: Vec<u32> = inst
+            .joints
+            .iter()
+            .map(|js| {
+                let base = joints.len() as u32;
+                joints.extend(js.iter().map(Mat4::to_cols_array));
+                base
+            })
+            .collect();
+        let centre = inst
+            .transform
+            .transform_point3(m.bounds().map_or(Vec3::ZERO, |b| b.center()));
+        let depth = (centre - eye).length();
+        for (mi, mesh) in gm.meshes.iter().enumerate() {
+            let morph = match (&inst.morphs, mesh.morphed) {
+                (Some(w), true) if has_weight(w) => {
+                    let src = &m.meshes[mi];
+                    let n = src.vertices.len();
+                    let mut pos = vec![[0.0f32; 3]; n];
+                    let mut nrm = vec![[0.0f32; 3]; n];
+                    model::apply_morphs(&src.vertices, &src.morphs, w, &mut pos, &mut nrm);
+                    let at = morphs.len() as u64;
+                    for (p, q) in pos.iter().zip(&nrm) {
+                        morphs.extend_from_slice(bytemuck::cast_slice(p));
+                        morphs.extend_from_slice(bytemuck::cast_slice(q));
+                    }
+                    Some(at)
+                }
+                _ => None,
+            };
+            let skin = mesh.skin.and_then(|s| skin_base.get(s).copied());
+            for (pi, prim) in mesh.primitives.iter().enumerate() {
+                let mat = prim.material.and_then(|i| gm.materials.get(i));
+                let (set, base, alpha, double_sided) = match mat {
+                    Some(m) => (m.set, m.base_color, m.alpha, m.double_sided),
+                    None => (self.white_set, [1.0; 4], AlphaMode::Opaque, false),
+                };
+                let tint = [
+                    base[0] * inst.tint[0],
+                    base[1] * inst.tint[1],
+                    base[2] * inst.tint[2],
+                    base[3] * inst.tint[3],
+                ];
+                let blended = matches!(alpha, AlphaMode::Blend) || inst.tint[3] < 1.0;
+                items.push(Item {
+                    scene,
+                    model: inst.model.0,
+                    mesh: mi,
+                    prim: pi,
+                    draw: DrawBlock {
+                        model: inst.transform.to_cols_array(),
+                        tint,
+                        joint_base: skin.unwrap_or(0),
+                        skinned: skin.is_some() as u32,
+                        cutoff: match alpha {
+                            AlphaMode::Mask(c) => c.max(1e-3),
+                            _ => 0.0,
+                        },
+                        pad: 0.0,
+                    },
+                    morph,
+                    variant: Variant {
+                        morphed: morph.is_some(),
+                        blended,
+                        double_sided,
+                    },
+                    material: set,
+                    depth,
+                });
+            }
+        }
+    }
+
     /// Draw what [`prepare`](Self::prepare) gathered, inside a pass with a
-    /// depth attachment, into `viewport` (physical pixels).
+    /// depth attachment: each scene into its viewport (physical pixels),
+    /// its depth cleared there first so scenes that overlap don't hide
+    /// each other.
     pub fn record(
         &self,
         device: &ash::Device,
         cmd: vk::CommandBuffer,
         frame_idx: usize,
-        viewport: vk::Rect2D,
+        viewports: &[vk::Rect2D],
     ) {
         if self.items.is_empty() {
             return;
         }
         let f = &self.frames[frame_idx];
         unsafe {
-            device.cmd_set_viewport(
-                cmd,
-                0,
-                &[vk::Viewport {
-                    x: viewport.offset.x as f32,
-                    y: viewport.offset.y as f32,
-                    width: viewport.extent.width as f32,
-                    height: viewport.extent.height as f32,
-                    min_depth: 0.0,
-                    max_depth: 1.0,
-                }],
-            );
-            device.cmd_set_scissor(cmd, 0, &[viewport]);
-            device.cmd_bind_descriptor_sets(
-                cmd,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.layout,
-                0,
-                &[f.set],
-                &[],
-            );
             let mut bound = vk::Pipeline::null();
+            let mut scene = usize::MAX;
+            let mut shown = false;
             for item in &self.items {
+                if item.scene != scene {
+                    scene = item.scene;
+                    shown = match viewports.get(scene) {
+                        Some(&viewport) => {
+                            self.begin_scene(device, cmd, f, scene, viewport);
+                            true
+                        }
+                        None => false,
+                    };
+                }
+                if !shown {
+                    continue;
+                }
                 let Some(gm) = self.models[item.model].as_ref() else {
                     continue;
                 };
@@ -696,6 +721,56 @@ impl Renderer3d {
                 );
             }
         }
+    }
+
+    /// Point drawing at scene `scene`: its viewport, its block in the
+    /// frame's scene buffer, and its depth cleared.
+    unsafe fn begin_scene(
+        &self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        f: &FrameData,
+        scene: usize,
+        viewport: vk::Rect2D,
+    ) {
+        device.cmd_set_viewport(
+            cmd,
+            0,
+            &[vk::Viewport {
+                x: viewport.offset.x as f32,
+                y: viewport.offset.y as f32,
+                width: viewport.extent.width as f32,
+                height: viewport.extent.height as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            }],
+        );
+        device.cmd_set_scissor(cmd, 0, &[viewport]);
+        device.cmd_bind_descriptor_sets(
+            cmd,
+            vk::PipelineBindPoint::GRAPHICS,
+            self.layout,
+            0,
+            &[f.set],
+            &[(SCENE_STRIDE * scene as u64) as u32],
+        );
+        // Reverse-Z: far is 0.
+        let clear = vk::ClearAttachment {
+            aspect_mask: vk::ImageAspectFlags::DEPTH,
+            color_attachment: 0,
+            clear_value: vk::ClearValue {
+                depth_stencil: vk::ClearDepthStencilValue {
+                    depth: 0.0,
+                    stencil: 0,
+                },
+            },
+        };
+        let rect = vk::ClearRect {
+            rect: viewport,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        device.cmd_clear_attachments(cmd, &[clear], &[rect]);
     }
 
     /// Whether this frame has anything to draw.
