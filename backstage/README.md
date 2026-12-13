@@ -55,7 +55,7 @@ game's own values in place.
 | Tabs | Icons down an area's side, choosing what the area shows |
 | Icon toggle | An icon that's on or off, such as whether a thing shows |
 | List | `list` and `wide_row` lay the next widgets across the whole width, with no label: files to pick, buttons under them |
-| Toolbar | A column of tool icons down an editor's side, one chosen, each with a tip |
+| Toolbar | A column of tool icons floating over an editor's content, one chosen, groups joined, each with a tip |
 | List box | Items in a sunken box, one chosen, with buttons to add, remove and reorder; a double click renames, and its grip makes it taller |
 | Tree | Rows that open and close, indented, with a row's toggles at its right end |
 
@@ -68,6 +68,9 @@ game's kinds of editor by its number. The user drags the gaps between
 areas to move the splits. The three dots at a header's right, or a right
 click anywhere on it, open a menu that changes what an area shows, splits
 it in two or closes it into its neighbour.
+
+`Frame::editor_area_buttons` adds short buttons to an area's header,
+beside its dots, such as a zoom that a click resets.
 
 An area also moves by dragging its header. Dropped on another area's
 middle, the two change places. Dropped near one of another area's sides,

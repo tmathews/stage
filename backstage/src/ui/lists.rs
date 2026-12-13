@@ -113,29 +113,67 @@ pub(super) struct ListView {
 }
 
 impl<'a, A> Frame<'a, A> {
-    /// The width a [`Frame::toolbar`] wants.
-    pub fn toolbar_width(&self) -> f32 {
+    /// The boxes of a toolbar's buttons with its top-left corner at `at`,
+    /// and the box round them all.
+    fn toolbar_layout(&self, at: (f32, f32), tools: &[ToolButton]) -> (Vec<Rect>, Rect) {
         let m = self.p.theme.metrics;
-        (m.row * 1.35).round() + m.gap * 2.0
+        let side = (m.row * 1.35).round();
+        let mut y = at.1;
+        let mut out = Vec::with_capacity(tools.len());
+        for (i, tool) in tools.iter().enumerate() {
+            if tool.group && i > 0 {
+                y += (m.gap * 1.5).round();
+            }
+            out.push(Rect::new(at.0, y, side, side));
+            y += side;
+        }
+        let all = Rect::new(at.0, at.1, side, y - at.1);
+        (out, all)
     }
 
-    /// A column of tools down `r`, as a painting program has: one is
-    /// chosen, and a press chooses another. True when it changes. The
-    /// pointer resting on a tool shows its tip.
-    pub fn toolbar(&mut self, r: Rect, chosen: &mut usize, tools: &[ToolButton]) -> bool {
+    /// Where a [`Frame::toolbar`] with its top-left corner at `at` lies,
+    /// so what's beneath can keep the pointer out of it.
+    pub fn toolbar_rect(&self, at: (f32, f32), tools: &[ToolButton]) -> Rect {
+        self.toolbar_layout(at, tools).1
+    }
+
+    /// A column of tools with its top-left corner at `at`, over whatever is
+    /// drawn there, as a painting program has: one is chosen, and a press
+    /// chooses another. True when it changes. Tools in a group are joined,
+    /// only the group's outer corners round. The pointer resting on a tool
+    /// shows its tip.
+    pub fn toolbar(&mut self, at: (f32, f32), chosen: &mut usize, tools: &[ToolButton]) -> bool {
         let m = self.p.theme.metrics;
-        let gutter = self.p.theme.tab_gutter;
-        self.p.fill(r, gutter, 0.0, Corners::NONE);
-        let side = r.w - m.gap * 2.0;
-        let mut y = r.y + m.gap * 2.0;
+        let (boxes, _) = self.toolbar_layout(at, tools);
+        // Each group's extent, for its shadow and its corners.
+        let starts: Vec<usize> = (0..tools.len())
+            .filter(|&i| i == 0 || tools[i].group)
+            .collect();
+        for (g, &first) in starts.iter().enumerate() {
+            let last = starts.get(g + 1).map_or(tools.len(), |&n| n) - 1;
+            let (a, b) = (boxes[first], boxes[last]);
+            self.p.draw(stage::Draw::Shadow {
+                x: a.x,
+                y: a.y + 1.0,
+                w: a.w,
+                h: b.bottom() - a.y,
+                blur: 6.0,
+                color: 0x000000,
+                alpha: 0.45,
+            });
+        }
         let mut changed = false;
         let mut resting = None;
         for (i, tool) in tools.iter().enumerate() {
-            if tool.group && i > 0 {
-                y += m.gap * 3.0;
-            }
-            let b = Rect::new(r.x + m.gap, y, side, side);
-            y += side + m.gap / 2.0;
+            let b = boxes[i];
+            let first = i == 0 || tool.group;
+            let last = i + 1 == tools.len() || tools[i + 1].group;
+            let corners = match (first, last) {
+                (true, true) => Corners::ALL,
+                (true, false) => Corners::TOP,
+                (false, true) => Corners::BOTTOM,
+                (false, false) => Corners::NONE,
+            };
             let id = self.id_of(("tool", i));
             let resp = self.interact(id, b);
             if resp.pressed && *chosen != i {
@@ -152,17 +190,17 @@ impl<'a, A> Frame<'a, A> {
             } else if resp.hover {
                 t.fill_hover
             } else {
-                t.fill.with_alpha(0.55)
+                t.fill
             };
             self.p.shaded(
                 b,
                 fill.shade(3),
                 fill.shade(-3),
-                None,
+                Some(t.outline),
                 m.radius,
-                Corners::ALL,
+                corners,
             );
-            let icon_side = (side * 0.62).round();
+            let icon_side = (b.w * 0.62).round();
             let ir = Rect::new(
                 b.x + (b.w - icon_side) * 0.5,
                 b.y + (b.h - icon_side) * 0.5,

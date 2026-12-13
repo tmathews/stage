@@ -1280,7 +1280,20 @@ impl<'a, A> Frame<'a, A> {
         placed: &crate::areas::Placed,
         kinds: &[&str],
     ) -> Rect {
-        self.editor_area_with(areas, placed, kinds, true)
+        self.editor_area_with(areas, placed, kinds, true, &[]).0
+    }
+
+    /// [`Frame::editor_area`] with `buttons` in its header, beside its dots:
+    /// short text such as a zoom, which a click acts on. Gives the body and
+    /// the button clicked this frame.
+    pub fn editor_area_buttons(
+        &mut self,
+        areas: &mut crate::Areas,
+        placed: &crate::areas::Placed,
+        kinds: &[&str],
+        buttons: &[&str],
+    ) -> (Rect, Option<usize>) {
+        self.editor_area_with(areas, placed, kinds, true, buttons)
     }
 
     /// [`Frame::editor_area`] with its body left unpainted, so what's drawn
@@ -1292,7 +1305,7 @@ impl<'a, A> Frame<'a, A> {
         placed: &crate::areas::Placed,
         kinds: &[&str],
     ) -> Rect {
-        self.editor_area_with(areas, placed, kinds, false)
+        self.editor_area_with(areas, placed, kinds, false, &[]).0
     }
 
     fn editor_area_with(
@@ -1301,7 +1314,8 @@ impl<'a, A> Frame<'a, A> {
         placed: &crate::areas::Placed,
         kinds: &[&str],
         fill: bool,
-    ) -> Rect {
+        buttons: &[&str],
+    ) -> (Rect, Option<usize>) {
         let title = kinds.get(placed.kind).copied().unwrap_or("");
         let body = self.area_with(title, placed.r, fill);
         let header = Rect::new(placed.r.x, placed.r.y, placed.r.w, body.y - placed.r.y);
@@ -1319,8 +1333,37 @@ impl<'a, A> Frame<'a, A> {
         let open = self.ui.menu.as_ref().is_some_and(|m| m.id == id);
         let hover = dots.contains(self.input.x, self.input.y) && !self.covered();
         widgets::dots(&mut self.p, dots, hover || open);
-        // The header, but for its dots, is where the area is grabbed.
-        let grab = Rect::new(header.x, header.y, dots.x - header.x, header.h);
+        // Its buttons, right to left from the dots.
+        let m = self.p.theme.metrics;
+        let mut left = dots.x - m.gap;
+        let mut clicked = None;
+        for (k, text) in buttons.iter().enumerate().rev() {
+            let w = self.p.text_width(text) + m.pad * 2.0;
+            let b = Rect::new(left - w, dots.y, w, dots.h);
+            left = b.x - m.gap;
+            let resp = self.interact(Id::ROOT.child(("area button", placed.index, k)), b);
+            if resp.hover || resp.held {
+                let lit = Color::WHITE.with_alpha(if resp.held { 0.14 } else { 0.08 });
+                self.p.fill(b, lit, m.radius, Corners::ALL);
+            }
+            let color = if resp.hover {
+                self.p.theme.text
+            } else {
+                self.p.theme.text_dim
+            };
+            self.p.text(b, text, color, Align::Center);
+            if resp.clicked {
+                clicked = Some(k);
+            }
+        }
+        // The header, but for its dots and buttons, is where the area is
+        // grabbed.
+        let grab = Rect::new(
+            header.x,
+            header.y,
+            (left + m.gap - header.x).max(0.0),
+            header.h,
+        );
         let drag_id = Id::ROOT.child(("area drag", placed.index));
         let resp = self.interact(drag_id, grab);
         if resp.pressed && self.ui.area_drag.is_none() {
@@ -1338,7 +1381,7 @@ impl<'a, A> Frame<'a, A> {
             Some(_) if closable => areas.close_area(placed.index),
             _ => {}
         }
-        body
+        (body, clicked)
     }
 
     /// A list of `options` over everything, `chosen` marked, that a right
