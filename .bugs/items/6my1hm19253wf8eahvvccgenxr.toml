@@ -19,4 +19,9 @@ author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 severity = 2
 state = "open"
 created_at = "2026-12-13T18:48:19.402401959Z"
-updated_at = "2026-12-13T18:48:19.402424321Z"
+updated_at = "2026-12-13T18:55:22.009915123Z"
+
+[[notes]]
+timestamp = "2026-12-13T18:55:22.009914171Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = "The toolkit snaps its own edges and hairlines to screen pixels using Engine's pixel scale. Stage's 2D drawing stays unsnapped, since snapping there would make moving sprites step."

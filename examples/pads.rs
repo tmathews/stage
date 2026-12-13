@@ -198,8 +198,9 @@ fn main() -> ExitCode {
         // Along the bottom of the window, whatever its size.
         let (w, h) = stage.size();
         let help = format!(
-            "{w:.0}x{h:.0} at UI scale {:.1}: - and = to change it",
-            stage.ui_scale()
+            "{w:.0}x{h:.0} at UI scale {:.1} ({:.3} screen pixels each): - and = to change it",
+            stage.ui_scale(),
+            stage.pixel_scale()
         );
         stage.draw(Draw::Label(Label::new(
             help,

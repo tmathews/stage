@@ -59,11 +59,13 @@ impl View {
 }
 
 /// Fit the app's space to the window's logical size and the UI scale, tell
-/// the app its size, and map it into the window.
+/// the app its size and pixel scale, and map it into the window. `display`
+/// is screen pixels per logical pixel.
 fn refit<A: Copy + Eq + Hash>(
     fit: Fit,
     game_size: &mut (f32, f32),
     window: Point,
+    display: f32,
     stage: &mut Stage<A>,
 ) -> View {
     use crate::Engine;
@@ -71,8 +73,10 @@ fn refit<A: Copy + Eq + Hash>(
         let s = stage.ui_scale();
         *game_size = (window.x / s, window.y / s);
     }
+    let view = View::new(*game_size, window.x, window.y);
     stage.size = *game_size;
-    View::new(*game_size, window.x, window.y)
+    stage.pixel_scale = view.scale * display;
+    view
 }
 
 /// Whether the window's compositor gives it gamepads itself.
@@ -1197,7 +1201,8 @@ impl Window {
         if matches!(self.backend, Backend::Wayland { .. }) && !self.poll_wayland(stage) {
             return false;
         }
-        self.view = refit(self.fit, &mut self.game_size, self.size, stage);
+        let display = self.platform().map_or(1.0, |p| p.scale() as f32);
+        self.view = refit(self.fit, &mut self.game_size, self.size, display, stage);
 
         let headless = matches!(self.backend, Backend::Headless { .. });
         if let Some(script) = &mut self.script {
@@ -1344,7 +1349,8 @@ impl Window {
         let (lw, lh) = platform.logical_size;
         self.size = Point::new(lw.max(1) as f32, lh.max(1) as f32);
         // Before the pointer maps into the app's pixels.
-        self.view = refit(self.fit, &mut self.game_size, self.size, stage);
+        let display = platform.scale() as f32;
+        self.view = refit(self.fit, &mut self.game_size, self.size, display, stage);
 
         for ev in platform.take_key_events() {
             let key = Key::from_evdev(ev.code);
@@ -1830,12 +1836,12 @@ mod tests {
         let mut stage = Stage::new(&config(Fit::Window), crate::Vfs::new(), false);
         let window = Point::new(1280.0, 720.0);
         let mut size = (0.0, 0.0);
-        let view = refit(Fit::Window, &mut size, window, &mut stage);
+        let view = refit(Fit::Window, &mut size, window, 1.0, &mut stage);
         assert_eq!(stage.size(), (1280.0, 720.0));
         assert_eq!((view.scale, view.x, view.y), (1.0, 0.0, 0.0));
 
         stage.set_ui_scale(Some(1.25));
-        let view = refit(Fit::Window, &mut size, window, &mut stage);
+        let view = refit(Fit::Window, &mut size, window, 1.0, &mut stage);
         assert_eq!(stage.size(), (1024.0, 576.0));
         assert_eq!((view.scale, view.x, view.y), (1.25, 0.0, 0.0));
         // The pointer at the window's far corner is the app's far corner.
@@ -1844,8 +1850,26 @@ mod tests {
         // The desktop's scale is used until the app sets its own.
         stage.set_ui_scale(None);
         stage.desktop_ui_scale = 2.0;
-        refit(Fit::Window, &mut size, window, &mut stage);
+        refit(Fit::Window, &mut size, window, 1.0, &mut stage);
         assert_eq!(stage.size(), (640.0, 360.0));
+    }
+
+    #[test]
+    fn the_pixel_scale_is_the_display_scale_times_the_fit() {
+        use crate::Engine;
+        let window = Point::new(1280.0, 720.0);
+        let mut stage = Stage::new(&config(Fit::Window), crate::Vfs::new(), false);
+        stage.set_ui_scale(Some(1.25));
+        let mut size = (0.0, 0.0);
+        refit(Fit::Window, &mut size, window, 1.5, &mut stage);
+        assert_eq!(stage.pixel_scale(), 1.875);
+        // A display scale alone leaves the app's size alone.
+        assert_eq!(stage.size(), (1024.0, 576.0));
+
+        let mut stage = Stage::new(&config(Fit::Letterbox), crate::Vfs::new(), false);
+        let mut size = (640.0, 480.0);
+        refit(Fit::Letterbox, &mut size, window, 2.0, &mut stage);
+        assert_eq!(stage.pixel_scale(), 3.0);
     }
 
     #[test]
@@ -1858,6 +1882,7 @@ mod tests {
             Fit::Letterbox,
             &mut size,
             Point::new(1280.0, 720.0),
+            1.0,
             &mut stage,
         );
         assert_eq!(stage.size(), (640.0, 480.0));

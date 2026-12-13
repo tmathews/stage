@@ -178,6 +178,11 @@ pub trait Engine<A> {
     /// Set the UI scale, from the next frame on, such as from a settings
     /// screen: `None` follows the desktop's again.
     fn set_ui_scale(&mut self, scale: Option<f32>);
+    /// Screen pixels per app pixel this frame: the display's scale times
+    /// the fit's. For drawing crisp edges, such as a UI's outlines: an
+    /// edge at a multiple of its inverse lands on a pixel boundary, and a
+    /// line that wide is one screen pixel. A [`View2d`]'s zoom isn't in it.
+    fn pixel_scale(&self) -> f32;
     /// Show or hide the mouse cursor over the window: hidden while playing
     /// with a pad, shown again when the mouse moves.
     fn show_cursor(&mut self, show: bool);
@@ -258,6 +263,8 @@ pub struct Stage<A> {
     /// The UI scale the app asked for, and the one the desktop reports.
     ui_scale: Option<f32>,
     pub(crate) desktop_ui_scale: f32,
+    /// Screen pixels per app pixel, as the window last fit it.
+    pub(crate) pixel_scale: f32,
     /// Fonts and shaping, shared with the window's text system.
     pub(crate) shaper: Rc<RefCell<Shaper>>,
     /// The app's font: the config's, or the embedded bold face.
@@ -322,6 +329,7 @@ impl<A: Copy + Eq + Hash> Stage<A> {
             },
             ui_scale: None,
             desktop_ui_scale: 1.0,
+            pixel_scale: 1.0,
             shaper: Rc::new(RefCell::new(shaper)),
             face,
             fonts: HashMap::new(),
@@ -558,6 +566,10 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
 
     fn set_ui_scale(&mut self, scale: Option<f32>) {
         self.ui_scale = scale.map(|s| s.clamp(MIN_UI_SCALE, MAX_UI_SCALE));
+    }
+
+    fn pixel_scale(&self) -> f32 {
+        self.pixel_scale
     }
 
     fn show_cursor(&mut self, show: bool) {
