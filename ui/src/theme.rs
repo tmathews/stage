@@ -89,10 +89,10 @@ impl Theme {
         let outline = Color::rgb(0x1C1C1E);
         Theme {
             metrics: Metrics {
-                row: 21.0,
+                row: 22.0,
                 gap: 4.0,
                 pad: 7.0,
-                text_size: 13.0,
+                text_size: 14.0,
                 radius: 4.0,
                 panel_radius: 5.0,
                 panel_header: 24.0,
