@@ -11,6 +11,7 @@ Fire-and-forget sounds over rodio don't stretch to a game's needs.
 - More formats through a broader decoder."""
 author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 severity = 2
-state = "open"
+state = "closed"
+resolution = "done"
 created_at = "2026-12-13T02:14:38.665149883Z"
-updated_at = "2026-12-13T02:14:38.665165953Z"
+updated_at = "2026-12-13T02:29:10.060416420Z"
