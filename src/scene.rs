@@ -37,11 +37,15 @@ impl Default for Light {
     }
 }
 
-/// The frame's camera and light.
+/// The frame's camera and light, and where on screen the 3D goes.
 #[derive(Clone, Copy, Debug)]
 pub struct Scene3d {
     pub camera: Camera,
     pub light: Light,
+    /// The box the 3D is drawn into, as x, y, width and height in app
+    /// pixels, at that box's shape: such as an editor's viewport among its
+    /// panels. `None` is the app's whole space.
+    pub viewport: Option<[f32; 4]>,
 }
 
 /// A model placed in the world for one frame.

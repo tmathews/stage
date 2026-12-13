@@ -159,6 +159,7 @@ impl Scene {
         engine.scene(Scene3d {
             camera: self.orbit.camera(),
             light: Light::default(),
+            viewport: None,
         });
         engine.draw3d(Instance::new(self.ground, Mat4::IDENTITY));
         let spin = Quat::from_rotation_y(self.time * 0.8);

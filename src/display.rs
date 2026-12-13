@@ -1592,17 +1592,36 @@ impl Window {
             }
         }
         let mem_props = self.gfx.mem_props;
+        // The 3D's box: the scene's own, or the app's whole space, in
+        // screen pixels and kept inside the frame.
+        let [vx, vy, vw, vh] = scene3d.and_then(|s| s.viewport).unwrap_or([
+            0.0,
+            0.0,
+            self.game_size.0,
+            self.game_size.1,
+        ]);
+        let at = self.view.to_window(vx, vy);
+        let (x0, y0) = (
+            (at.x * scale).round().max(0.0),
+            (at.y * scale).round().max(0.0),
+        );
+        let x1 = ((at.x + vw * self.view.scale) * scale)
+            .round()
+            .min(extent.width as f32);
+        let y1 = ((at.y + vh * self.view.scale) * scale)
+            .round()
+            .min(extent.height as f32);
         let app_rect = vk::Rect2D {
             offset: vk::Offset2D {
-                x: (self.view.x * scale) as i32,
-                y: (self.view.y * scale) as i32,
+                x: x0 as i32,
+                y: y0 as i32,
             },
             extent: vk::Extent2D {
-                width: ((self.game_size.0 * self.view.scale * scale) as u32).max(1),
-                height: ((self.game_size.1 * self.view.scale * scale) as u32).max(1),
+                width: ((x1 - x0) as u32).max(1),
+                height: ((y1 - y0) as u32).max(1),
             },
         };
-        let aspect = self.game_size.0 / self.game_size.1;
+        let aspect = vw.max(1.0) / vh.max(1.0);
         let r3d = &mut self.r3d;
         let depth = &self.depth;
 
