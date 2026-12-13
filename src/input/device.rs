@@ -213,6 +213,7 @@ impl DeviceState {
                     family: *family,
                     name: name.clone(),
                     motion: *motion,
+                    correct_gyro: true,
                     ..Pad::default()
                 };
                 self.prev_axes[*slot] = [0.0; 6];
@@ -255,6 +256,7 @@ impl DeviceState {
             PadEvent::Accel { slot, value } => {
                 if let Some(pad) = self.pads.get_mut(*slot) {
                     pad.accel = *value;
+                    pad.calibration.accel(*value);
                 }
             }
             PadEvent::Gyro {
@@ -263,9 +265,16 @@ impl DeviceState {
                 seconds,
             } => {
                 if let Some(pad) = self.pads.get_mut(*slot) {
-                    pad.gyro = *value;
-                    for (t, v) in pad.turned.iter_mut().zip(value) {
-                        *t += v * seconds;
+                    pad.gyro_raw = *value;
+                    pad.calibration.gyro(*value, *seconds);
+                    let error = if pad.correct_gyro {
+                        pad.calibration.error()
+                    } else {
+                        [0.0; 3]
+                    };
+                    for i in 0..3 {
+                        pad.gyro[i] = value[i] - error[i];
+                        pad.turned[i] += pad.gyro[i] * seconds;
                     }
                 }
             }
@@ -342,6 +351,42 @@ mod tests {
         for &k in super::super::ALL_KEYS {
             assert!((k as u32) < 128);
         }
+    }
+
+    #[test]
+    fn a_resting_pads_gyro_error_is_taken_out() {
+        let mut d = DeviceState::default();
+        d.apply(&InputEvent::Pad(PadEvent::Connected {
+            slot: 0,
+            name: "pad".into(),
+            family: Default::default(),
+            motion: true,
+        }));
+        let error = 0.02;
+        let rest = |d: &mut DeviceState, seconds: f32| {
+            for _ in 0..(seconds * 200.0) as usize {
+                d.apply(&InputEvent::Pad(PadEvent::Accel {
+                    slot: 0,
+                    value: [0.0, 9.8, 0.0],
+                }));
+                d.apply(&InputEvent::Pad(PadEvent::Gyro {
+                    slot: 0,
+                    value: [0.0, error, 0.0],
+                    seconds: 1.0 / 200.0,
+                }));
+            }
+        };
+        rest(&mut d, 1.1);
+        assert!(d.pads[0].calibration.measured());
+        d.end_tick();
+        rest(&mut d, 0.5);
+        assert!(d.pads[0].turned[1].abs() < 1e-4, "{:?}", d.pads[0].turned);
+        assert_eq!(d.pads[0].gyro_raw[1], error);
+        // Uncorrected, the error adds up.
+        d.end_tick();
+        d.pads[0].correct_gyro = false;
+        rest(&mut d, 0.5);
+        assert!((d.pads[0].turned[1] - error * 0.5).abs() < 1e-4);
     }
 
     #[test]

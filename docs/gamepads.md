@@ -105,6 +105,33 @@ through the face, z towards the player. These are SDL's axes too.
 > For aiming, read how far the pad turned. A pad reports 200 or more times
 > a second, so the last reading alone misses most of the turn.
 
+### Drift Correction
+
+Every gyroscope reads a little off zero at rest, and the error shifts as
+the pad warms. Summed into an aim, it becomes a slow creep, so Stage
+measures it and takes it out of the readings.
+
+A measurement is a second of the pad at rest: the gyroscope steady and
+slower than any real error (5°/s), and gravity not moving across the
+accelerometer. The first measurement is used at once. Later ones blend in
+over a few seconds, so the correction follows the error without jumping.
+
+| Control | Effect |
+| --- | --- |
+| `Engine::calibrate` | The next measurement replaces the error, for a calibrate option |
+| `Engine::correct_gyro` | Turns the correction off or on, for apps that want raw readings |
+
+A pad shows whether it's at rest and measuring, for a "set the pad down"
+prompt, and keeps its uncorrected reading beside the corrected one.
+
+> [!NOTE]
+> Pads a script connects start with correction off. Scripted readings
+> repeat exactly, so a scripted steady turn would be measured as error.
+
+A steady turn slower than 5°/s on a flat table can't be told from rest, and
+is measured as error. Recentring an aim stays the app's own work, since
+only the app knows where its centre is.
+
 Through the devices, the kernel gives motion only for pads its driver
 knows, such as Sony's and Nintendo's, as a second device beside the pad.
 Nintendo's driver keeps the pad's own axis directions, which Stage turns to

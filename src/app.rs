@@ -93,6 +93,13 @@ pub trait Engine<A> {
     /// [`accel`](crate::input::Pad::accel), [`gyro`](crate::input::Pad::gyro)
     /// and [`turned`](crate::input::Pad::turned).
     fn motion(&mut self, player: usize, on: bool);
+    /// Measure a player's pads' gyroscope error afresh: the next second the
+    /// pad lies still replaces it, rather than being blended in. For a
+    /// calibrate option; the error is measured whenever a pad rests anyway.
+    fn calibrate(&mut self, player: usize);
+    /// Take the measured error out of a player's pads' gyroscopes, or leave
+    /// their readings as sent. On for every pad but a scripted one.
+    fn correct_gyro(&mut self, player: usize, on: bool);
 
     /// Load an image from the images folder now, once per name.
     fn image(&mut self, name: &str) -> Result<Image, String>;
@@ -257,6 +264,15 @@ impl<A: Copy + Eq + Hash> Stage<A> {
         })
     }
 
+    /// The pad slots a player reads.
+    fn slots(&self, player: usize) -> std::ops::Range<usize> {
+        match self.player(player).pad {
+            PadChoice::None => 0..0,
+            PadChoice::Any => 0..crate::input::MAX_PADS,
+            PadChoice::Slot(s) => s..s + 1,
+        }
+    }
+
     fn audio_path(&self, name: &str) -> String {
         if self.audio_dir.is_empty() {
             name.to_string()
@@ -282,12 +298,7 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
     }
 
     fn rumble(&mut self, player: usize, strong: f32, weak: f32, seconds: f32) {
-        let slots = match self.player(player).pad {
-            PadChoice::None => 0..0,
-            PadChoice::Any => 0..crate::input::MAX_PADS,
-            PadChoice::Slot(s) => s..s + 1,
-        };
-        for slot in slots {
+        for slot in self.slots(player) {
             if self.devices.pads.get(slot).is_some_and(|p| p.connected) {
                 self.rumbles.push((slot, strong, weak, seconds));
             }
@@ -295,14 +306,25 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
     }
 
     fn motion(&mut self, player: usize, on: bool) {
-        let slots = match self.player(player).pad {
-            PadChoice::None => 0..0,
-            PadChoice::Any => 0..crate::input::MAX_PADS,
-            PadChoice::Slot(s) => s..s + 1,
-        };
-        for slot in slots {
+        for slot in self.slots(player) {
             if let Some(m) = self.motion.get_mut(slot) {
                 *m = on;
+            }
+        }
+    }
+
+    fn calibrate(&mut self, player: usize) {
+        for slot in self.slots(player) {
+            if let Some(pad) = self.devices.pads.get_mut(slot) {
+                pad.calibration.restart();
+            }
+        }
+    }
+
+    fn correct_gyro(&mut self, player: usize, on: bool) {
+        for slot in self.slots(player) {
+            if let Some(pad) = self.devices.pads.get_mut(slot) {
+                pad.correct_gyro = on;
             }
         }
     }

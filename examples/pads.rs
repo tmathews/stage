@@ -1,6 +1,8 @@
 //! Shows every connected pad: the buttons held, the sticks and triggers,
 //! and the motion sensors, with a dot the pad's turning steers. The bottom
-//! face button rumbles the pad. Escape quits.
+//! face button rumbles the pad, the top one recentres the dot, and the left
+//! one measures the gyroscope's error afresh: set the pad down for a second.
+//! Escape quits.
 //!
 //! Pads come from the compositor when it hands them out, and from the
 //! devices otherwise; this shows the same either way.
@@ -99,9 +101,25 @@ fn draw_pad(engine: &mut impl Engine<Action>, slot: usize, pad: &Pad, aim: &Aim)
     let v = |v: [f32; 3]| format!("{:+.2} {:+.2} {:+.2}", v[0], v[1], v[2]);
     line(&mut draw, 6.0, format!("accel {}", v(pad.accel)), 0x88DD88);
     line(&mut draw, 7.0, format!("gyro {}", v(pad.gyro)), 0x88DD88);
+    line(&mut draw, 8.0, format!("raw {}", v(pad.gyro_raw)), 0x669966);
+    let c = &pad.calibration;
+    let (state, color) = match (c.still(), c.measured()) {
+        (true, _) => ("at rest, measuring", 0xFFCC44),
+        (false, true) => ("error measured", 0x88DD88),
+        (false, false) => ("set the pad down to measure", 0x999999),
+    };
+    line(&mut draw, 9.0, state.into(), color);
+    // In millidegrees a second, which is the scale pads' errors come in.
+    let e = c.error().map(|r| r.to_degrees() * 1000.0);
+    line(
+        &mut draw,
+        10.0,
+        format!("error {:+.0} {:+.0} {:+.0} m°/s", e[0], e[1], e[2]),
+        0x999999,
+    );
     // The dot moves as the pad turns: about y (yaw) across, about x
     // (pitch) up and down. A full quarter turn reaches the box's edge.
-    let (cx, cy, r) = (x + 100.0, 300.0, 90.0);
+    let (cx, cy, r) = (x + 100.0, 340.0, 90.0);
     draw(Draw::Outline {
         x: cx - r,
         y: cy - r,
@@ -156,6 +174,9 @@ fn main() -> ExitCode {
             // Recentre the dot.
             if pad.pressed(Button::North) {
                 *aim = Aim::default();
+            }
+            if pad.pressed(Button::West) {
+                stage.calibrate(0);
             }
         }
         stage.end_tick();

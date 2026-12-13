@@ -1061,7 +1061,16 @@ impl Window {
         if let Some(script) = &mut self.script {
             for (_, step) in script.due(self.frames - self.script_start) {
                 match step {
-                    Step::Input(ev) => stage.devices.apply(ev),
+                    Step::Input(ev) => {
+                        stage.devices.apply(ev);
+                        // Scripted readings repeat exactly: a steady turn
+                        // would look like a pad at rest with an error.
+                        if let InputEvent::Pad(PadEvent::Connected { slot, .. }) = ev {
+                            if let Some(pad) = stage.devices.pads.get_mut(*slot) {
+                                pad.correct_gyro = false;
+                            }
+                        }
+                    }
                     Step::Shot(path) => self.shot = Some(path.clone()),
                     Step::Quit => stage.quit = true,
                 }

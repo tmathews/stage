@@ -256,8 +256,16 @@ pub struct Pad {
     /// the player.
     pub accel: [f32; 3],
     /// The last gyroscope reading in radians a second, about the same
-    /// axes.
+    /// axes, less its measured error while [`correct_gyro`](Self::correct_gyro).
     pub gyro: [f32; 3],
+    /// The last gyroscope reading as the pad sent it.
+    pub gyro_raw: [f32; 3],
+    /// Take the gyroscope's measured error out of [`gyro`](Self::gyro) and
+    /// [`turned`](Self::turned). On for a pad that connects, off for one a
+    /// script connects, so a scripted steady turn isn't taken for error.
+    pub correct_gyro: bool,
+    /// The gyroscope's error, measured while the pad lies still.
+    pub calibration: crate::input::Calibration,
     /// How far the pad turned since the previous tick, in radians about
     /// each axis: every reading in between, each over its own interval.
     /// For aiming, where the last reading alone would miss most of them.
