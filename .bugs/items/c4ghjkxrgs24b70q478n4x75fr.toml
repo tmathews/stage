@@ -1,0 +1,25 @@
+id = "c4ghjkxrgs24b70q478n4x75fr"
+kind = "todo"
+title = "Portability seams for other platforms"
+description = """
+Stage is Linux-only and its platform code leaks into the engine. Seal it off
+now, while little depends on it, so later backends (Windows, macOS, consoles)
+replace a module rather than rework the engine.
+
+- Replace xkb keysyms in the app-facing API with a neutral key enum.
+- Name gamepad buttons by position (south, east, west, north).
+- Read assets through a virtual file system of folders and packs, where
+  loose files override packs.
+- Gather window, input, audio, files and save paths into a platform layer
+  chosen at compile time.
+- Give the 2D and 3D renderers a narrow GPU interface (passes, pipelines,
+  buffers, textures) so a second GPU backend is possible.
+
+> [!NOTE]
+> Consoles other than Switch lack Vulkan. The goal is containment, not a
+> second backend yet."""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 0
+state = "open"
+created_at = "2026-12-13T02:14:38.658495261Z"
+updated_at = "2026-12-13T02:14:38.658690267Z"

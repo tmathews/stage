@@ -1,0 +1,19 @@
+id = "81spybfrs15n12jvwjsb5n37hc"
+kind = "todo"
+title = "Optional modules: UI, clipboard, netplay"
+description = """
+Opt-in pieces behind Cargo features or sibling crates, once the core is in.
+
+| Module | Holds |
+| --- | --- |
+| UI behaviour | Hit testing, focus navigation, scroll physics, text field |
+| Desktop | Clipboard, drag and drop, drawing tablets |
+| Simulation | Deterministic fixed step, synctest, rollback session |
+| Network | Reliable UDP streams, encrypted link, LAN discovery, net sim |
+| Assets | Patch-friendly pack layout, asset rules, BC7 textures |
+| Motion | Spring bones, critically damped smoothing |"""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 4
+state = "open"
+created_at = "2026-12-13T02:14:38.666155150Z"
+updated_at = "2026-12-13T02:14:38.666170259Z"

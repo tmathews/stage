@@ -1,0 +1,26 @@
+id = "tzy3stkv7s75ka6x9p3agxf5wc"
+kind = "todo"
+title = "Foundations: input, clock, headless runs, saves"
+description = """
+Services nearly every game needs that Stage lacks.
+
+- Input snapshot per frame with press latches, so a tap shorter than a
+  frame is not lost.
+- Gamepads in four stable slots with hot-plug and family detection; an
+  evdev reader on Linux, with rumble.
+- An action map: actions bound to many sources, 2D axes with deadzones,
+  and new, held and released states.
+- Rebindable profiles saved per user; button-prompt glyphs per family.
+- A game clock that skips time spent paused or suspended, and skipping
+  updates while the window is hidden.
+- Headless mode, frame capture to PNG, and scripted input fed through the
+  real input path, for automated checks.
+- Per-user save directory, an atomic save writer off the main thread, and
+  versioned settings.
+- Log file output and a backtrace on crash.
+- Async asset decode on worker threads with a memory budget."""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 1
+state = "open"
+created_at = "2026-12-13T02:14:38.661907817Z"
+updated_at = "2026-12-13T02:14:38.661926392Z"

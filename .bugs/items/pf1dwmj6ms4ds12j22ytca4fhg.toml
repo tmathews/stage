@@ -1,0 +1,22 @@
+id = "pf1dwmj6ms4ds12j22ytca4fhg"
+kind = "todo"
+title = "3D: models, animation, lit materials, cameras"
+description = """
+Give Stage enough 3D to build a game on.
+
+- glTF loading: meshes, materials, alpha modes, skins, named morph
+  targets and animations; texture downscale, mips and sRGB.
+- Skeleton pose evaluation and a clip sampler with crossfade and layers;
+  retargeting by bone name.
+- Morph weight blending and GPU skinning.
+- A basic lit material: one directional light, alpha cutout or blend,
+  opaque first. PBR and shadows later.
+- Orbit and fly cameras with unproject; picking by depth readback.
+- Procedural primitives for debugging (icosphere, capsule).
+- A shader build step that compiles offline to SPIR-V, and later to other
+  backends' formats."""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 1
+state = "open"
+created_at = "2026-12-13T02:14:38.663973394Z"
+updated_at = "2026-12-13T02:14:38.663991699Z"
