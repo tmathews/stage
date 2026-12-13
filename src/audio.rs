@@ -2,9 +2,7 @@
 //! thread of its own: opening the output device is a server round trip that
 //! has no place on the frame path.
 
-use std::collections::HashMap;
 use std::io::Cursor;
-use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::Arc;
 
@@ -17,10 +15,7 @@ enum Msg {
 }
 
 pub struct Audio {
-    dir: PathBuf,
     tx: mpsc::Sender<Msg>,
-    /// File contents by name, so each sound is read from disk once.
-    cache: HashMap<String, Arc<[u8]>>,
     /// The music playing, so asking for it again doesn't restart it (an app
     /// that restarts asks again).
     playing: Option<String>,
@@ -28,7 +23,7 @@ pub struct Audio {
 
 impl Audio {
     /// `volume` scales everything played: 1.0 as mastered.
-    pub fn new(dir: PathBuf, volume: f32) -> Audio {
+    pub fn new(volume: f32) -> Audio {
         let (tx, rx) = mpsc::channel::<Msg>();
         std::thread::spawn(move || {
             let mut sink: Option<rodio::MixerDeviceSink> = None;
@@ -72,40 +67,19 @@ impl Audio {
                 }
             }
         });
-        Audio {
-            dir,
-            tx,
-            cache: HashMap::new(),
-            playing: None,
-        }
+        Audio { tx, playing: None }
     }
 
-    fn bytes(&mut self, name: &str) -> Result<Arc<[u8]>, String> {
-        if let Some(bytes) = self.cache.get(name) {
-            return Ok(bytes.clone());
-        }
-        let path = self.dir.join(name);
-        let bytes: Arc<[u8]> = std::fs::read(&path)
-            .map_err(|e| format!("can't read {}: {e}", path.display()))?
-            .into();
-        self.cache.insert(name.to_string(), bytes.clone());
-        Ok(bytes)
-    }
-
-    pub fn sound(&mut self, name: &str) -> Result<(), String> {
-        let bytes = self.bytes(name)?;
+    pub fn sound(&mut self, _name: &str, bytes: Arc<[u8]>) {
         let _ = self.tx.send(Msg::Sound(bytes));
-        Ok(())
     }
 
-    pub fn music(&mut self, name: &str) -> Result<(), String> {
+    pub fn music(&mut self, name: &str, bytes: Arc<[u8]>) {
         if self.playing.as_deref() == Some(name) {
-            return Ok(());
+            return;
         }
-        let bytes = self.bytes(name)?;
         self.playing = Some(name.to_string());
         let _ = self.tx.send(Msg::Music(bytes));
-        Ok(())
     }
 
     pub fn stop_music(&mut self) {

@@ -1,4 +1,4 @@
-//! Leveled, categorised logging to stderr.
+//! Leveled, categorised logging to stderr, and optionally a file.
 //!
 //! ```text
 //! stage::log::init();
@@ -13,10 +13,15 @@
 //! raises or lowers that, globally or per category, case-insensitively:
 //! `debug`, `Render=debug`, `warn,Audio=debug`. A call below its threshold
 //! returns before formatting, so a `log_d!` in a hot path is cheap.
+//!
+//! [`to_file`] copies every line to a file as well, because players can
+//! send a log file but rarely a terminal's output. [`init`] also logs a
+//! panic with its backtrace, so a crash in the field leaves its cause in
+//! that file.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -117,6 +122,29 @@ pub fn init() {
     if let Ok(s) = std::env::var("STAGE_LOG") {
         set_spec(&s);
     }
+    // Replaces the default hook, whose report would repeat this one.
+    std::panic::set_hook(Box::new(move |info| {
+        let trace = std::backtrace::Backtrace::force_capture();
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("unnamed");
+        write_line(
+            Level::Error,
+            "Panic",
+            &format!("thread '{name}': {info}\n{trace}"),
+        );
+    }));
+}
+
+static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+/// Copy every line to a file as well as stderr, replacing what it held.
+pub fn to_file(path: &std::path::Path) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let f = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    *FILE.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+    Ok(())
 }
 
 /// Replace the thresholds at runtime (see the module doc for the syntax).
@@ -178,10 +206,14 @@ fn write_line(level: Level, category: &str, msg: &str) {
         level.name()
     );
     let _ = std::io::stderr().write_all(out.as_bytes());
+    if let Some(f) = FILE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        let _ = f.write_all(out.as_bytes());
+    }
 }
 
 /// Local wall clock as (hour, minute, second, millisecond) — local, not UTC,
 /// so a line matches the clock on the wall.
+#[cfg(unix)]
 fn local_clock() -> (i32, i32, i32, u32) {
     let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
     unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) };
@@ -192,6 +224,21 @@ fn local_clock() -> (i32, i32, i32, u32) {
         tm.tm_min,
         tm.tm_sec,
         (ts.tv_nsec / 1_000_000) as u32,
+    )
+}
+
+/// UTC where the platform's local time zone isn't reachable through libc.
+#[cfg(not(unix))]
+fn local_clock() -> (i32, i32, i32, u32) {
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let s = d.as_secs() % 86_400;
+    (
+        (s / 3600) as i32,
+        (s / 60 % 60) as i32,
+        (s % 60) as i32,
+        d.subsec_millis(),
     )
 }
 

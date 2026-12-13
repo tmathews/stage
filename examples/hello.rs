@@ -1,5 +1,5 @@
-//! The smallest game: a box that the arrow keys move, and a click that
-//! moves it to the pointer. Escape quits.
+//! The smallest game: a box that the arrow keys, WASD or a gamepad move,
+//! and a click that moves it to the pointer. Escape quits.
 //!
 //! The game owns its loop: it polls the window, steps by the frame's
 //! elapsed time, draws, and presents.
@@ -7,27 +7,31 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use stage::{keysyms as ks, Clock, Config, Draw, Engine, Filter, Stage, Window};
+use stage::input::{Button, InputMap, Key, Stick};
+use stage::{Clock, Config, Draw, Engine, Filter, Stage, Vfs, Window};
 
+/// What the player can do.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Key {
-    Left,
-    Right,
-    Up,
-    Down,
+enum Action {
+    Move,
+    Jump,
 }
 
-fn key_for(sym: u32) -> Option<Key> {
-    match sym {
-        ks::KEY_Left => Some(Key::Left),
-        ks::KEY_Right => Some(Key::Right),
-        ks::KEY_Up => Some(Key::Up),
-        ks::KEY_Down => Some(Key::Down),
-        _ => None,
-    }
+/// Arrows, WASD, either stick or the d-pad move; space or the bottom face
+/// button jumps.
+fn bindings(map: &mut InputMap<Action>) {
+    map.bind_stick(
+        Action::Move,
+        Stick::Keys([Key::Left, Key::Right, Key::Up, Key::Down]),
+    )
+    .bind_stick(Action::Move, Stick::Keys([Key::A, Key::D, Key::W, Key::S]))
+    .bind_stick(Action::Move, Stick::Left)
+    .bind_stick(Action::Move, Stick::Dpad)
+    .bind_key(Action::Jump, Key::Space)
+    .bind_button(Action::Jump, Button::South);
 }
 
-const CONFIG: Config<Key> = Config {
+const CONFIG: Config<Action> = Config {
     title: "Hello",
     app_id: "stage.hello",
     window: (640, 360),
@@ -40,8 +44,8 @@ const CONFIG: Config<Key> = Config {
     font: None,
     volume: 1.0,
     mute_env: "HELLO_MUTE",
-    key_for,
-    quit: &[ks::KEY_Escape],
+    bindings,
+    quit: &[Key::Escape],
 };
 
 struct Hello {
@@ -51,20 +55,15 @@ struct Hello {
 
 impl Hello {
     /// Step by `dt` seconds.
-    fn tick(&mut self, engine: &mut impl Engine<Key>, dt: f32) {
+    fn tick(&mut self, engine: &mut impl Engine<Action>, dt: f32) {
         // Pixels per second.
         let speed = 120.0 * dt;
-        if engine.key_down(Key::Left) {
-            self.x -= speed;
-        }
-        if engine.key_down(Key::Right) {
-            self.x += speed;
-        }
-        if engine.key_down(Key::Up) {
-            self.y -= speed;
-        }
-        if engine.key_down(Key::Down) {
-            self.y += speed;
+        let [dx, dy] = engine.stick(0, Action::Move);
+        self.x += dx * speed;
+        self.y += dy * speed;
+        if engine.pressed(Action::Jump) {
+            self.y -= 16.0;
+            engine.rumble(0, 0.4, 0.2, 0.1);
         }
         let pointer = engine.pointer();
         if pointer.released {
@@ -73,7 +72,7 @@ impl Hello {
         }
     }
 
-    fn draw(&self, engine: &mut impl Engine<Key>) {
+    fn draw(&self, engine: &mut impl Engine<Action>) {
         engine.draw(Draw::Outline {
             x: self.x - 8.0,
             y: self.y - 8.0,
@@ -95,8 +94,8 @@ fn main() -> ExitCode {
     stage::log::init();
     let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/assets");
     let mute = std::env::var_os(CONFIG.mute_env).is_some();
-    let mut stage = Stage::new(&CONFIG, &assets, !mute);
-    let mut window = match Window::open(&CONFIG, &assets) {
+    let mut stage = Stage::new(&CONFIG, Vfs::dir(assets), !mute);
+    let mut window = match Window::open(&CONFIG, &stage) {
         Ok(window) => window,
         Err(e) => {
             eprintln!("{e}");

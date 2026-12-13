@@ -1,4 +1,4 @@
-//! Stage: a small Vulkan toolset for Linux apps and games.
+//! Stage: a small toolset for apps and games, 2D and 3D.
 //!
 //! An app owns its loop and calls Stage as a toolset. It describes
 //! itself with a [`Config`], keeps a [`Stage`] (images, sound, input and the
@@ -12,9 +12,9 @@
 //! # fn draw(_: &mut impl stage::Engine<u8>) {}
 //! # fn main() -> Result<(), String> {
 //! # let config: stage::Config<u8> = todo!();
-//! # let assets = std::path::Path::new("assets");
-//! let mut stage = stage::Stage::new(&config, assets, true);
-//! let mut window = stage::Window::open(&config, assets)?;
+//! let files = stage::Vfs::dir("assets");
+//! let mut stage = stage::Stage::new(&config, files, true);
+//! let mut window = stage::Window::open(&config, &stage)?;
 //! let mut clock = stage::Clock::new();
 //! while window.poll(&mut stage) {
 //!     tick(&mut stage, clock.dt());
@@ -31,46 +31,76 @@
 //! run on another implementation of it. Draws are in the app's own
 //! resolution, which the window letterboxes.
 //!
-//! The lower layers are public for apps that need more than [`Draw`]:
+//! # Platforms
 //!
-//! | Module | What It Holds |
+//! Stage splits into a portable core and a platform backend. The core holds
+//! no platform types: input arrives as [`input::InputEvent`]s, files come
+//! through a [`vfs::Vfs`], and drawing is described by [`Draw`]. A port to
+//! another platform writes a new backend behind those, and app code doesn't
+//! change.
+//!
+//! | Portable Module | What It Holds |
+//! | --- | --- |
+//! | [`input`] | Keys, pads and mouse; actions and bindings; input scripts |
+//! | [`clock`] | Frame time, fixed ticks and a pausable game clock |
+//! | [`vfs`] | Folders and packs, read by file name |
+//! | [`save`] | Per-user folders, safe writes, settings |
+//! | [`geom`], [`math`] | 2D points and rects; 3D math in Vulkan's conventions |
+//! | [`log`] | Leveled, categorised logging to stderr and a file |
+//!
+//! The Linux backend draws with Vulkan in a Wayland window. Its lower layers
+//! are public for apps that need more than [`Draw`]:
+//!
+//! | Linux Module | What It Holds |
 //! | --- | --- |
 //! | [`window`] | The Wayland connection, window, keyboard and pointer |
+//! | [`gamepad`] | Gamepads read from the kernel's event devices |
 //! | [`gpu`] | Vulkan device, swapchain, targets, uploads, pipelines, frames |
 //! | [`render2d`] | An immediate-mode quad batcher fed by a [`render2d::DrawList`] |
 //! | [`text`] | Shaped text through glyph atlases, into a draw list |
 //! | [`vg`] | Vector paths over `render2d` |
-//! | [`geom`], [`math`] | 2D points and rects; 3D math in Vulkan's conventions |
-//! | [`log`] | Leveled, categorised logging to stderr |
 
 mod app;
 mod audio;
-mod display;
 mod images;
 
-#[cfg(target_os = "linux")]
-pub mod gamepad;
+pub mod clock;
 pub mod geom;
-pub mod gpu;
 pub mod input;
 pub mod log;
 pub mod math;
+pub mod save;
+pub mod vfs;
+
+#[cfg(target_os = "linux")]
+mod display;
+#[cfg(target_os = "linux")]
+pub mod gamepad;
+#[cfg(target_os = "linux")]
+pub mod gpu;
+#[cfg(target_os = "linux")]
 pub mod render2d;
+#[cfg(target_os = "linux")]
 pub mod text;
+#[cfg(target_os = "linux")]
 pub mod vg;
+#[cfg(target_os = "linux")]
 pub mod window;
 
-pub use app::{Clock, Config, Draw, Engine, FixedStep, Keys, Pointer, Stage, Status};
+pub use app::{Config, Draw, Engine, Filter, Pointer, Stage, Status};
 pub use audio::Audio;
+pub use clock::{Clock, FixedStep, GameClock};
+pub use images::{Bitmap, Image, Images};
+pub use input::{Axis, Button, InputMap, Key, Source, Stick};
+pub use vfs::Vfs;
+
+#[cfg(target_os = "linux")]
 pub use display::Window;
+#[cfg(target_os = "linux")]
 pub use gpu::{
     Blend, Depth, Effect, Features, Frame, Gfx, GpuState, Pass, PipelineBuilder, Screen, Settled,
     Target, VertexLayout,
 };
-pub use images::{Bitmap, Image, Images};
-pub use render2d::Filter;
-/// The keyboard's key names, for [`Config::key_for`].
-pub use xkbcommon::xkb::keysyms;
 
 /// Number of frames the renderer keeps in flight. Per-frame resources
 /// (command buffers, vertex buffers, descriptor pools) are allocated this many

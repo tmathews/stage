@@ -7,4 +7,5 @@
 
 pub mod wayland;
 
-pub use crate::input::{KeyEvent, PointerState};
+pub use crate::input::PointerState;
+pub use wayland::KeyEvent;

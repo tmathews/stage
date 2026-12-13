@@ -43,7 +43,19 @@ pub const BTN_TASK: u32 = 279;
 // The event types this backend produces live in `crate::input` so game code
 // can consume them without depending on Wayland. Re-exported so
 // `window::wayland::PointerState` paths resolve too.
-pub use crate::input::{KeyEvent, PointerState};
+pub use crate::input::PointerState;
+
+/// A resolved key press (or repeat), or a release.
+#[derive(Clone, Debug)]
+pub struct KeyEvent {
+    /// The Linux input event code: the key's position, whatever the layout.
+    pub code: u32,
+    pub keysym: xkb::Keysym,
+    /// Committed text for this key (empty for e.g. arrows).
+    pub utf8: String,
+    pub ctrl: bool,
+    pub shift: bool,
+}
 
 struct RepeatState {
     /// evdev keycode currently held (xkb keycode - 8)
@@ -129,6 +141,9 @@ pub struct Platform {
     entered: Vec<wl_output::WlOutput>,
 
     pub running: bool,
+    /// The compositor says nothing of the window can be seen (minimised,
+    /// on another workspace, or the screen locked), so drawing is wasted.
+    pub suspended: bool,
     pub configured: bool,
     pub logical_size: (u32, u32),
     pending_size: Option<(u32, u32)>,
@@ -296,6 +311,7 @@ pub fn init(title: &str, app_id: &str, logical: (u32, u32)) -> Result<Init, Stri
         outputs,
         entered: Vec::new(),
         running: true,
+        suspended: false,
         configured: false,
         logical_size: logical,
         pending_size: None,
@@ -578,10 +594,13 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Platform {
                 if width > 0 && height > 0 {
                     state.pending_size = Some((width as u32, height as u32));
                 }
-                let resizing = xdg_toplevel::State::Resizing as u32;
-                state.pending_resizing = states
-                    .chunks_exact(4)
-                    .any(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) == resizing);
+                let has = |want: xdg_toplevel::State| {
+                    states
+                        .chunks_exact(4)
+                        .any(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) == want as u32)
+                };
+                state.pending_resizing = has(xdg_toplevel::State::Resizing);
+                state.suspended = has(xdg_toplevel::State::Suspended);
             }
             xdg_toplevel::Event::Close => state.running = false,
             _ => {}
@@ -758,6 +777,7 @@ fn resolve_key(state: &xkb::State, key: u32) -> KeyEvent {
     // Strip control characters (Return, Escape, ^C...) from committed text.
     utf8.retain(|c| !c.is_control());
     KeyEvent {
+        code: key,
         keysym,
         utf8,
         ctrl: state.mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE),

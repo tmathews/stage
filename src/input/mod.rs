@@ -1,19 +1,22 @@
-//! Input events, decoupled from the windowing backend.
+//! Input, decoupled from the platform that produces it.
 //!
-//! These types are plain data — no Wayland objects, no Vulkan handles — so
-//! game code can consume them without depending on [`crate::window`]. That
-//! keeps input handling testable without a compositor, and leaves room for a
-//! second event source (headless, replayed) later.
-//!
-//! [`crate::window`] produces these; game code consumes them.
+//! Everything here is plain data with no platform types, so app code and
+//! tests consume it the same way on any platform, and a script can stand in
+//! for a player. Platforms turn their events into [`InputEvent`]s;
+//! [`DeviceState`] holds a tick's worth; an [`InputMap`] turns devices into
+//! the app's actions.
 
+mod device;
 mod keys;
+mod map;
 mod pad;
+mod script;
 
+pub use device::{Device, DeviceState, InputEvent, Mouse, MouseButton, ALL_MOUSE_BUTTONS};
 pub use keys::{Key, ALL_KEYS};
+pub use map::{InputMap, PadChoice, Player, Source, State, Stick};
 pub use pad::{Axis, Button, Family, Pad, PadEvent, ALL_AXES, ALL_BUTTONS, MAX_PADS};
-
-use xkbcommon::xkb;
+pub use script::{Script, Step};
 
 /// Pointer state accumulated over one event-loop iteration.
 ///
@@ -53,17 +56,4 @@ pub struct PointerState {
     pub shift: bool,
     /// Whether Alt is held, mirrored the same way.
     pub alt: bool,
-}
-
-/// A resolved key press (or repeat) ready for game code to consume.
-///
-/// Carries an xkb keysym — a keysym table, not a display connection, so this
-/// stays backend-neutral.
-#[derive(Clone, Debug)]
-pub struct KeyEvent {
-    pub keysym: xkb::Keysym,
-    /// Committed text for this key (empty for e.g. arrows).
-    pub utf8: String,
-    pub ctrl: bool,
-    pub shift: bool,
 }

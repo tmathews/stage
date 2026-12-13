@@ -79,16 +79,7 @@ pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
     }))
 }
 
-/// How a registered texture is sampled when drawn at another size than its
-/// pixels. Linear suits photos, previews and anything scaled smoothly;
-/// nearest keeps pixel art's edges hard at any magnification (a game's
-/// sprites drawn at 3x).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum Filter {
-    #[default]
-    Linear,
-    Nearest,
-}
+pub use crate::app::Filter;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TexSlot {
