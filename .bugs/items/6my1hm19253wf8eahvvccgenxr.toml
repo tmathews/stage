@@ -19,9 +19,14 @@ author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 severity = 2
 state = "open"
 created_at = "2026-12-13T18:48:19.402401959Z"
-updated_at = "2026-12-13T18:55:22.009915123Z"
+updated_at = "2026-12-13T20:07:28.156313265Z"
 
 [[notes]]
 timestamp = "2026-12-13T18:55:22.009914171Z"
 author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 body = "The toolkit snaps its own edges and hairlines to screen pixels using Engine's pixel scale. Stage's 2D drawing stays unsnapped, since snapping there would make moving sprites step."
+
+[[notes]]
+timestamp = "2026-12-13T20:07:28.156311942Z"
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+body = "Mock, core, widgets and areas are in on the ui-toolkit branch. Still missing: text that scrolls inside a field, selecting part of a text, an alpha slider in the colour picker, areas that split or join by the user, and saving the layout. Cursor shapes, pointer lock and clipboard are on #y4pk."
