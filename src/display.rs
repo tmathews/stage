@@ -1470,7 +1470,8 @@ impl Window {
             .upload_now(&stage.images, self.filter, &self.gfx, &self.renderer)
             .map_err(|e| format!("image upload failed: {e}"))?;
         for (i, &(svg, mono)) in stage.icons.iter().enumerate().skip(self.icons) {
-            self.ts.register_icon(app_icon(crate::Icon(i as u32)), svg, mono);
+            self.ts
+                .register_icon(app_icon(crate::Icon(i as u32)), svg, mono);
         }
         self.icons = stage.icons.len();
         for spv in &stage.shaders[textures.materials..] {
