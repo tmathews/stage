@@ -50,6 +50,7 @@ const SURFACES: [&str; 4] = ["Brushed steel", "Painted wood", "Rubber", "Glass"]
 const COLOURS: [u32; 4] = [0x9AA3AD, 0xB5653A, 0x2E2E30, 0x8FC6E0];
 
 /// What the panels edit.
+#[derive(Clone, PartialEq)]
 struct Thing {
     location: [f32; 3],
     rotation: [f32; 3],
@@ -278,6 +279,7 @@ fn viewport(
     f: &mut Frame<Action>,
     body: Rect,
     t: &Thing,
+    view: &ViewOptions,
     models: &Models,
     orbit: &mut OrbitCamera,
 ) {
@@ -311,7 +313,7 @@ fn viewport(
         )
     };
     let faint = linear(t.background.shade(18), 1.0);
-    for i in -10..=10 {
+    for i in (-10..=10).filter(|_| view.grid) {
         let at = i as f32;
         let (along_x, along_z) = match i {
             0 => (
@@ -381,6 +383,131 @@ fn viewport(
     }
 }
 
+/// How the viewports draw: the editor's own settings, not the box's.
+struct ViewOptions {
+    grid: bool,
+    /// The camera every viewport starts from, and returns to on Reset view.
+    camera: usize,
+}
+
+/// The cameras View > Camera offers: name, yaw and pitch.
+const CAMERAS: [(&str, f32, f32); 3] = [
+    ("Front", 0.0, 0.05),
+    ("Top", 0.0, 1.5),
+    ("Angled", 0.6, 0.45),
+];
+
+/// Presets File > Open offers: a name and a surface.
+const OPEN: [(&str, usize); 3] = [("Crate", 0), ("Barrel", 1), ("Tyre", 2)];
+
+/// The areas the editor starts with: the viewport over the log, beside
+/// the properties.
+fn default_layout() -> Areas {
+    Areas::split(
+        Split::Across,
+        0.72,
+        Areas::split(Split::Down, 0.75, Areas::area(0), Areas::area(1)),
+        Areas::area(2),
+    )
+}
+
+/// What the menu bar asks of the rest of the editor.
+enum Ask {
+    Quit,
+    ResetView,
+    ResetLayout,
+}
+
+/// The bar of menus across the top. Picks that only change the box or
+/// the view happen here; the rest come back as an [`Ask`].
+fn menu_bar(
+    f: &mut Frame<Action>,
+    r: Rect,
+    t: &mut Thing,
+    kept: &mut Thing,
+    view: &mut ViewOptions,
+    log: &mut Log,
+) -> Option<Ask> {
+    let mut ask = None;
+    let dirty = t != kept;
+    f.begin_menu_bar(r);
+    if f.begin_menu("File") {
+        if f.menu_item("New box", "Ctrl+N", true) {
+            *t = Thing::new(t.icons);
+            log.note("New box".to_string());
+        }
+        if f.begin_submenu("Open") {
+            for (name, surface) in OPEN {
+                if f.menu_item(name, "", true) {
+                    *t = Thing::new(t.icons);
+                    t.name = name.to_string();
+                    t.surface = surface;
+                    t.base = Color::rgb(COLOURS[surface]);
+                    *kept = t.clone();
+                    log.note(format!("Opened {name}"));
+                }
+            }
+            f.end_menu();
+        }
+        f.menu_separator();
+        if f.menu_item("Save", "Ctrl+S", dirty) {
+            *kept = t.clone();
+            log.note(format!("Saved {}", t.name));
+        }
+        if f.menu_item("Revert", "", dirty) {
+            *t = kept.clone();
+            log.note("Reverted".to_string());
+        }
+        f.menu_separator();
+        if f.menu_item("Quit", "Ctrl+Q", true) {
+            ask = Some(Ask::Quit);
+        }
+        f.end_menu();
+    }
+    if f.begin_menu("Edit") {
+        // Greyed: the demo keeps no history.
+        f.menu_item("Undo", "Ctrl+Z", false);
+        f.menu_item("Redo", "Ctrl+Y", false);
+        f.menu_separator();
+        if f.menu_item("Reset transform", "", true) {
+            let fresh = Thing::new(t.icons);
+            (t.location, t.rotation, t.scale) = (fresh.location, fresh.rotation, fresh.scale);
+            log.note("Reset transform".to_string());
+        }
+        f.end_menu();
+    }
+    if f.begin_menu("View") {
+        f.menu_check("Grid", &mut view.grid);
+        f.menu_check("Shadows", &mut t.shadow);
+        f.menu_separator();
+        if f.begin_submenu("Camera") {
+            for (i, (name, _, _)) in CAMERAS.iter().enumerate() {
+                let mut on = view.camera == i;
+                if f.menu_check(name, &mut on) {
+                    view.camera = i;
+                    ask = Some(Ask::ResetView);
+                }
+            }
+            f.end_menu();
+        }
+        if f.menu_item("Reset view", "", true) {
+            ask = Some(Ask::ResetView);
+        }
+        if f.menu_item("Reset layout", "", true) {
+            ask = Some(Ask::ResetLayout);
+        }
+        f.end_menu();
+    }
+    if f.begin_menu("Help") {
+        if f.menu_item("About Backstage", "", true) {
+            log.note("Backstage: an editor toolkit for Stage games".to_string());
+        }
+        f.end_menu();
+    }
+    f.end_menu_bar();
+    ask
+}
+
 fn main() -> ExitCode {
     stage::log::init();
     let opts = match stage::args::Options::parse() {
@@ -407,6 +534,12 @@ fn main() -> ExitCode {
         }
     };
     let mut thing = Thing::new(ui.icons);
+    // The box as last saved, to tell when it has changed.
+    let mut kept = thing.clone();
+    let mut view = ViewOptions {
+        grid: true,
+        camera: 2,
+    };
     let models = Models::new(&mut stage);
     // Each viewport turns its own camera, by its area's number.
     let mut orbits: Vec<OrbitCamera> = Vec::new();
@@ -434,14 +567,7 @@ fn main() -> ExitCode {
     let mut areas = settings
         .get("layout")
         .and_then(|t| Areas::parse(t).ok())
-        .unwrap_or_else(|| {
-            Areas::split(
-                Split::Across,
-                0.72,
-                Areas::split(Split::Down, 0.75, Areas::area(0), Areas::area(1)),
-                Areas::area(2),
-            )
-        });
+        .unwrap_or_else(default_layout);
     let mut saved = areas.to_text();
     let writer = stage::save::SaveWriter::new();
     while window.poll(&mut stage) {
@@ -456,11 +582,53 @@ fn main() -> ExitCode {
                 stage.set_ui_scale(Some(scale));
             }
         }
+        // The menus' shortcuts, but not while typing.
+        if !ui.typing() && stage.devices().key_down(Key::LeftCtrl) {
+            let presses = stage.presses().to_vec();
+            if presses.contains(&Key::S) && thing != kept {
+                kept = thing.clone();
+                log.note(format!("Saved {}", thing.name));
+            }
+            if presses.contains(&Key::N) {
+                thing = Thing::new(ui.icons);
+                log.note("New box".to_string());
+            }
+            if presses.contains(&Key::Q) {
+                stage.quit();
+            }
+        }
         stage.clear_draws();
         let (w, h) = stage.size();
-        let gap = ui.theme.metrics.area_gap;
-        let screen = Rect::new(gap, gap, w - 2.0 * gap, h - 2.0 * gap);
+        let m = ui.theme.metrics;
+        let gap = m.area_gap;
+        let bar = Rect::new(0.0, 0.0, w, m.row + 6.0);
+        let screen = Rect::new(
+            gap,
+            bar.bottom() + gap,
+            w - 2.0 * gap,
+            h - bar.h - 2.0 * gap,
+        );
         let mut f = ui.frame(&mut stage);
+        match menu_bar(&mut f, bar, &mut thing, &mut kept, &mut view, &mut log) {
+            Some(Ask::Quit) => f.painter().engine().quit(),
+            Some(Ask::ResetView) => {
+                let (_, yaw, pitch) = CAMERAS[view.camera];
+                orbits = vec![
+                    OrbitCamera {
+                        yaw,
+                        pitch,
+                        ..first_orbit
+                    };
+                    orbits.len()
+                ];
+                log.note(format!("{} view", CAMERAS[view.camera].0));
+            }
+            Some(Ask::ResetLayout) => {
+                areas = default_layout();
+                log.note("Reset layout".to_string());
+            }
+            None => {}
+        }
         for placed in f.areas(&mut areas, screen) {
             // A viewport's body is left open for its 3D beneath.
             let body = if placed.kind == 0 {
@@ -475,7 +643,8 @@ fn main() -> ExitCode {
                     if orbits.len() <= placed.index {
                         orbits.resize(placed.index + 1, first_orbit);
                     }
-                    viewport(&mut f, body, &thing, &models, &mut orbits[placed.index]);
+                    let orbit = &mut orbits[placed.index];
+                    viewport(&mut f, body, &thing, &view, &models, orbit);
                 }
                 1 => log_area(&mut f, body, &log),
                 _ => properties(&mut f, body, &mut thing, &mut tab, &mut log),

@@ -5,7 +5,7 @@
 use stage::{Engine, Icon};
 
 /// Every icon the toolkit ships.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Icons {
     pub object: Icon,
     pub material: Icon,

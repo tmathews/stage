@@ -212,6 +212,14 @@ pub struct Ui {
     folded: HashSet<Id>,
     /// An area being dragged by its header.
     area_drag: Option<AreaDrag>,
+    /// The menu bar's open menus, outermost first; whether the bar was
+    /// drawn this frame; each menu's width as last drawn, as its entries
+    /// are only known once listed; and the open menus' boxes last frame,
+    /// which what's beneath them can't take the pointer through.
+    bar_open: Vec<Id>,
+    bar_seen: bool,
+    menu_widths: HashMap<Id, f32>,
+    menu_boxes: Vec<Rect>,
     scrolls: HashMap<Id, Scroll>,
 }
 
@@ -231,6 +239,10 @@ impl Ui {
             menu_seen: false,
             folded: HashSet::new(),
             area_drag: None,
+            bar_open: Vec::new(),
+            bar_seen: false,
+            menu_widths: HashMap::new(),
+            menu_boxes: Vec::new(),
             scrolls: HashMap::new(),
         })
     }
@@ -243,6 +255,7 @@ impl Ui {
         self.active_seen = false;
         self.edit_seen = false;
         self.menu_seen = false;
+        self.bar_seen = false;
         Frame {
             ui: self,
             p,
@@ -255,6 +268,10 @@ impl Ui {
             in_popup: false,
             scrolling: Vec::new(),
             outlines: Vec::new(),
+            bar: None,
+            menus: Vec::new(),
+            menu_boxes: Vec::new(),
+            on_menus: false,
             cursor: Cursor::Default,
             want_lock: false,
         }
@@ -275,6 +292,19 @@ struct AreaDrag {
     title: String,
     press: (f32, f32),
     moving: bool,
+}
+
+/// A menu being listed: where its box is, how far down its entries have
+/// reached, the widest entry so far, and where its box goes in beneath
+/// them.
+struct OpenMenu {
+    id: Id,
+    x: f32,
+    top: f32,
+    y: f32,
+    w: f32,
+    widest: f32,
+    mark: usize,
 }
 
 /// A box widgets are laid out down, and how far down they've reached.
@@ -333,6 +363,13 @@ pub struct Frame<'a, A> {
     scrolling: Vec<ScrollFrame>,
     /// Areas' boxes, outlined once everything in them is drawn.
     outlines: Vec<Rect>,
+    /// The menu bar being drawn: its box and where its next title goes.
+    bar: Option<(Rect, f32)>,
+    /// Menus being listed, outermost first; their boxes this frame; and
+    /// whether the pointer is on the bar or a menu.
+    menus: Vec<OpenMenu>,
+    menu_boxes: Vec<Rect>,
+    on_menus: bool,
     /// The cursor the pointer's over asks for, and whether a drag wants
     /// the pointer held still.
     cursor: Cursor,
@@ -363,6 +400,10 @@ impl<'a, A> Frame<'a, A> {
         }
         if !ui.menu_seen {
             ui.menu = None;
+        }
+        if !ui.bar_seen {
+            ui.bar_open.clear();
+            ui.menu_boxes.clear();
         }
         let mut p = self.p;
         // Over the areas' contents, so nothing in them covers an edge.
@@ -471,12 +512,10 @@ impl<'a, A> Frame<'a, A> {
     /// Whether an open menu's list covers the pointer, so what's beneath
     /// it can't take it.
     fn covered(&self) -> bool {
+        let (x, y) = (self.input.x, self.input.y);
         !self.in_popup
-            && self
-                .ui
-                .menu
-                .as_ref()
-                .is_some_and(|m| m.list.contains(self.input.x, self.input.y))
+            && (self.ui.menu.as_ref().is_some_and(|m| m.list.contains(x, y))
+                || self.ui.menu_boxes.iter().any(|b| b.contains(x, y)))
     }
 
     /// Whether the pointer is within the current clip, so a widget it's
@@ -1344,6 +1383,222 @@ impl<'a, A> Frame<'a, A> {
         self.ui.scrolls.insert(sf.id, st);
     }
 
+    // The menu bar.
+
+    /// A bar of menus along `r`, such as across the window's top, until
+    /// [`Frame::end_menu_bar`]. Its menus open on a click, switch as the
+    /// pointer moves along the bar while one is open, and close on a
+    /// pick, a click elsewhere or Escape.
+    pub fn begin_menu_bar(&mut self, r: Rect) {
+        self.ui.bar_seen = true;
+        let color = self.p.theme.area_header.shade(-5);
+        self.p.fill(r, color, 0.0, Corners::NONE);
+        if r.contains(self.input.x, self.input.y) {
+            self.over = true;
+        }
+        self.bar = Some((r, r.x + self.p.theme.metrics.gap));
+    }
+
+    pub fn end_menu_bar(&mut self) {
+        self.bar = None;
+        if (self.input.pressed && !self.on_menus) || self.input.key(Key::Escape) {
+            self.ui.bar_open.clear();
+        }
+        self.ui.menu_boxes = std::mem::take(&mut self.menu_boxes);
+    }
+
+    /// A menu on the bar titled `title`: true while it's open, when its
+    /// entries follow and [`Frame::end_menu`] closes the list.
+    pub fn begin_menu(&mut self, title: &str) -> bool {
+        let m = self.p.theme.metrics;
+        let w = self.p.text_width(title) + m.pad * 2.0;
+        let Some((bar, x)) = self.bar.as_mut() else {
+            return false;
+        };
+        let r = Rect::new(*x, bar.y + 2.0, w, bar.h - 4.0);
+        *x += w;
+        let id = self.id_of(("menu", title));
+        let over = r.contains(self.input.x, self.input.y);
+        let open = self.ui.bar_open.first() == Some(&id);
+        if over {
+            self.on_menus = true;
+            if self.input.pressed {
+                self.ui.bar_open = if open { Vec::new() } else { vec![id] };
+            } else if !self.ui.bar_open.is_empty() && !open {
+                // One open already: the menu follows the pointer along.
+                self.ui.bar_open = vec![id];
+            }
+        }
+        let open = self.ui.bar_open.first() == Some(&id);
+        widgets::menu_title(&mut self.p, r, title, open, over);
+        if open {
+            self.open_menu(id, r.x, r.bottom() + 2.0);
+        }
+        open
+    }
+
+    /// A menu within the open one, its entry `label` opening it on hover
+    /// to the side: true while open, closed by [`Frame::end_menu`].
+    pub fn begin_submenu(&mut self, label: &str) -> bool {
+        let Some(parent) = self.menus.last() else {
+            return false;
+        };
+        let (pid, px, pw) = (parent.id, parent.x, parent.w);
+        let depth = self.menus.len();
+        let id = pid.child(("submenu", label));
+        let (row, hover, _) = self.menu_entry(label, "", true, false, Some(id));
+        if hover && self.ui.bar_open.get(depth) != Some(&id) {
+            self.ui.bar_open.truncate(depth);
+            self.ui.bar_open.push(id);
+        }
+        if self.ui.bar_open.get(depth) != Some(&id) {
+            return false;
+        }
+        // Beside its parent, or on its other side where there's no room.
+        let gap = self.p.theme.metrics.gap;
+        let w = self.menu_width(id);
+        let (sw, _) = self.p.engine().size();
+        let right = px + pw + 2.0;
+        let x = if right + w > sw - gap {
+            px - w - 2.0
+        } else {
+            right
+        };
+        self.open_menu(id, x, row.y - gap);
+        true
+    }
+
+    /// Close the menu or submenu begun last, drawing its box beneath its
+    /// entries now their width and count are known.
+    pub fn end_menu(&mut self) {
+        let Some(menu) = self.menus.pop() else {
+            return;
+        };
+        let m = self.p.theme.metrics;
+        let r = Rect::new(menu.x, menu.top, menu.w, menu.y - menu.top + m.gap);
+        self.p.insert_at(menu.mark, |p| widgets::menu_box(p, r));
+        let least = m.row * 6.0;
+        self.ui.menu_widths.insert(menu.id, menu.widest.max(least));
+        if r.contains(self.input.x, self.input.y) {
+            self.on_menus = true;
+            self.over = true;
+        }
+        self.menu_boxes.push(r);
+        if self.menus.is_empty() {
+            self.p.set_on_top(false);
+            self.in_popup = false;
+        }
+    }
+
+    /// An entry of the open menu, greyed and inert when not `enabled`,
+    /// with its `shortcut` shown at its right: true when picked.
+    pub fn menu_item(&mut self, label: &str, shortcut: &str, enabled: bool) -> bool {
+        self.menu_entry(label, shortcut, enabled, false, None).2
+    }
+
+    /// An entry of the open menu ticked while `on`: true when picked,
+    /// having flipped `on`. For one of several choices, pass whether it's
+    /// the chosen one and choose it when picked.
+    pub fn menu_check(&mut self, label: &str, on: &mut bool) -> bool {
+        let picked = self.menu_entry(label, "", true, *on, None).2;
+        if picked {
+            *on = !*on;
+        }
+        picked
+    }
+
+    /// A line between groups of the open menu's entries.
+    pub fn menu_separator(&mut self) {
+        let gap = self.p.theme.metrics.gap;
+        let Some(menu) = self.menus.last_mut() else {
+            return;
+        };
+        let r = Rect::new(menu.x, menu.y, menu.w, gap * 2.0);
+        menu.y += gap * 2.0;
+        widgets::menu_divider(&mut self.p, r);
+    }
+
+    fn menu_width(&self, id: Id) -> f32 {
+        let m = self.p.theme.metrics;
+        self.ui.menu_widths.get(&id).copied().unwrap_or(m.row * 8.0)
+    }
+
+    /// Start listing menu `id` with its top left at `(x, y)`, kept inside
+    /// the window.
+    fn open_menu(&mut self, id: Id, x: f32, y: f32) {
+        let gap = self.p.theme.metrics.gap;
+        let w = self.menu_width(id);
+        let (sw, _) = self.p.engine().size();
+        let x = x.min(sw - gap - w).max(gap);
+        if self.menus.is_empty() {
+            self.p.set_on_top(true);
+            self.in_popup = true;
+        }
+        let mark = self.p.mark();
+        self.menus.push(OpenMenu {
+            id,
+            x,
+            top: y,
+            y: y + gap,
+            w,
+            widest: 0.0,
+            mark,
+        });
+    }
+
+    /// The next entry of the open menu: its row, whether the pointer's on
+    /// it, and whether it was picked.
+    fn menu_entry(
+        &mut self,
+        label: &str,
+        shortcut: &str,
+        enabled: bool,
+        ticked: bool,
+        submenu: Option<Id>,
+    ) -> (Rect, bool, bool) {
+        let m = self.p.theme.metrics;
+        let tick = widgets::menu_tick_width(&self.p);
+        let mut wide = tick + self.p.text_width(label) + m.pad * 2.0;
+        if !shortcut.is_empty() {
+            wide += self.p.text_width(shortcut) + m.pad * 3.0;
+        }
+        if submenu.is_some() {
+            wide += m.row;
+        }
+        let depth = self.menus.len();
+        let Some(menu) = self.menus.last_mut() else {
+            return (Rect::default(), false, false);
+        };
+        let row = Rect::new(menu.x + m.gap, menu.y, menu.w - m.gap * 2.0, m.row);
+        menu.y += m.row;
+        menu.widest = menu.widest.max(wide + m.gap * 2.0);
+        let hover = row.contains(self.input.x, self.input.y);
+        if hover {
+            self.on_menus = true;
+            // An entry of this menu closes any submenu further in.
+            if submenu.is_none() {
+                self.ui.bar_open.truncate(depth);
+            }
+        }
+        let picked = hover && enabled && submenu.is_none() && self.input.released;
+        if picked {
+            self.ui.bar_open.clear();
+        }
+        // A submenu's entry stays lit while its menu is open beside it.
+        let open_sub = submenu.is_some_and(|id| self.ui.bar_open.get(depth) == Some(&id));
+        widgets::menu_entry(
+            &mut self.p,
+            row,
+            label,
+            shortcut,
+            ticked,
+            submenu.is_some(),
+            hover || open_sub,
+            enabled,
+        );
+        (row, hover, picked)
+    }
+
     /// Where a popup `w` by `h` opens from `field`: below it, or above
     /// when there's no room below, and moved in from the window's sides.
     fn popup_box(&mut self, field: Rect, w: f32, h: f32) -> Rect {
@@ -1663,6 +1918,14 @@ mod tests {
         f.finish();
         stage.end_tick();
         stage.clear_draws();
+    }
+
+    /// How wide `s` is in the interface's text.
+    fn ui_text_width(stage: &mut Stage<u8>, ui: &Ui, s: &str) -> f32 {
+        let mut p = Painter::new(stage, ui.theme, ui.font);
+        let w = p.text_width(s);
+        p.finish();
+        w
     }
 
     fn to(x: f32, y: f32) -> InputEvent {
@@ -2192,6 +2455,126 @@ mod tests {
         run(&mut stage, &mut ui, &key(Key::Escape), &mut areas);
         run(&mut stage, &mut ui, &[button(false)], &mut areas);
         assert_eq!(areas, two());
+    }
+
+    /// What a frame of a test menu bar picked.
+    #[derive(Default, Debug, PartialEq)]
+    struct Picked {
+        save: bool,
+        quit: bool,
+        recent: Option<usize>,
+        edit_open: bool,
+    }
+
+    /// File (Save greyed, Quit, Recent > three) and Edit, along the top.
+    fn bar_frame(stage: &mut Stage<u8>, ui: &mut Ui, ev: &[InputEvent], grid: &mut bool) -> Picked {
+        let mut got = Picked::default();
+        frame(stage, ui, ev, |f| {
+            f.begin_menu_bar(Rect::new(0.0, 300.0, 300.0, 28.0));
+            if f.begin_menu("File") {
+                got.save = f.menu_item("Save", "Ctrl+S", false);
+                got.quit = f.menu_item("Quit", "Ctrl+Q", true);
+                f.menu_separator();
+                f.menu_check("Grid", grid);
+                if f.begin_submenu("Recent") {
+                    for i in 0..3 {
+                        if f.menu_item(&format!("File {i}"), "", true) {
+                            got.recent = Some(i);
+                        }
+                    }
+                    f.end_menu();
+                }
+                f.end_menu();
+            }
+            got.edit_open = f.begin_menu("Edit");
+            if got.edit_open {
+                f.menu_item("Undo", "", true);
+                f.end_menu();
+            }
+            f.end_menu_bar();
+        });
+        got
+    }
+
+    #[test]
+    fn a_menu_bar_opens_picks_and_closes() {
+        let (mut stage, mut ui) = setup();
+        let mut grid = false;
+        let m = ui.theme.metrics;
+        let file = to(m.gap + 10.0, 314.0);
+        let click = [button(true), button(false)];
+        let at = |row: f32| to(30.0, 300.0 + 26.0 + 2.0 + m.gap + row * m.row + m.row * 0.5);
+        // Open File by a click on its title.
+        bar_frame(
+            &mut stage,
+            &mut ui,
+            &[file.clone(), button(true), button(false)],
+            &mut grid,
+        );
+        assert_eq!(ui.bar_open.len(), 1);
+        // Save is greyed: a click does nothing and the menu stays.
+        let got = bar_frame(
+            &mut stage,
+            &mut ui,
+            &[at(0.0), click[0].clone(), click[1].clone()],
+            &mut grid,
+        );
+        assert!(!got.save && ui.bar_open.len() == 1);
+        // Grid, past Quit and the separator, ticks and closes the menu.
+        let grid_y = to(
+            30.0,
+            300.0 + 28.0 + m.gap + m.row * 2.0 + m.gap * 2.0 + m.row * 0.5,
+        );
+        bar_frame(
+            &mut stage,
+            &mut ui,
+            &[grid_y, click[0].clone(), click[1].clone()],
+            &mut grid,
+        );
+        assert!(grid && ui.bar_open.is_empty());
+        // Opened again, moving onto Edit's title switches to Edit.
+        bar_frame(
+            &mut stage,
+            &mut ui,
+            &[file, button(true), button(false)],
+            &mut grid,
+        );
+        let edit_x = m.gap + ui_text_width(&mut stage, &ui, "File") + m.pad * 2.0 + 10.0;
+        let got = bar_frame(&mut stage, &mut ui, &[to(edit_x, 314.0)], &mut grid);
+        assert!(got.edit_open);
+        // Escape closes everything.
+        bar_frame(&mut stage, &mut ui, &key(Key::Escape), &mut grid);
+        assert!(ui.bar_open.is_empty());
+    }
+
+    #[test]
+    fn a_submenu_opens_on_hover_and_picks() {
+        let (mut stage, mut ui) = setup();
+        let mut grid = false;
+        let m = ui.theme.metrics;
+        let file = to(m.gap + 10.0, 314.0);
+        bar_frame(
+            &mut stage,
+            &mut ui,
+            &[file, button(true), button(false)],
+            &mut grid,
+        );
+        // Recent's row: past Save, Quit, the separator and Grid.
+        let recent_y = 300.0 + 28.0 + m.gap + m.row * 3.0 + m.gap * 2.0 + m.row * 0.5;
+        bar_frame(&mut stage, &mut ui, &[to(30.0, recent_y)], &mut grid);
+        assert_eq!(ui.bar_open.len(), 2, "the submenu opened");
+        // Its second entry, a row below its first beside Recent.
+        // Menus close from the inside out, so the submenu's box comes first.
+        let sub = *ui.menu_boxes.first().expect("its box");
+        let second = to(sub.x + 20.0, sub.y + m.gap + m.row * 1.5);
+        let got = bar_frame(
+            &mut stage,
+            &mut ui,
+            &[second, button(true), button(false)],
+            &mut grid,
+        );
+        assert_eq!(got.recent, Some(1));
+        assert!(ui.bar_open.is_empty());
     }
 
     #[test]

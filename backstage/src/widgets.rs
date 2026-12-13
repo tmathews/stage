@@ -769,3 +769,103 @@ pub fn drag_tag<A>(p: &mut Painter<A>, x: f32, y: f32, title: &str) {
     );
     p.text(r, title, t.text, Align::Center);
 }
+
+/// A menu's box: shadowed, beneath its entries.
+pub fn menu_box<A>(p: &mut Painter<A>, r: Rect) {
+    let t = p.theme;
+    let c = t.menu;
+    let r = p.snap_rect(r);
+    p.draw(stage::Draw::Shadow {
+        x: r.x,
+        y: r.y + 2.0,
+        w: r.w,
+        h: r.h,
+        blur: 10.0,
+        color: 0x000000,
+        alpha: 0.5,
+    });
+    let fill = c.fill.shade(-4);
+    p.shaded(
+        r,
+        fill,
+        fill,
+        Some(c.outline),
+        t.metrics.radius,
+        Corners::ALL,
+    );
+}
+
+/// One entry of a menu in `row`: a tick when `ticked`, its label, and at
+/// the right its shortcut or, for a submenu, a chevron. Lit while
+/// `hover`; dimmed and inert when not `enabled`.
+#[allow(clippy::too_many_arguments)]
+pub fn menu_entry<A>(
+    p: &mut Painter<A>,
+    row: Rect,
+    label: &str,
+    shortcut: &str,
+    ticked: bool,
+    submenu: bool,
+    hover: bool,
+    enabled: bool,
+) {
+    let t = p.theme;
+    let m = t.metrics;
+    let c = t.menu;
+    let lit = hover && enabled;
+    if lit {
+        p.fill(row, t.accent, m.radius, Corners::ALL);
+    }
+    let text = match (lit, enabled) {
+        (true, _) => c.text_active,
+        (_, true) => c.text,
+        _ => c.text.with_alpha(0.4),
+    };
+    let tick = menu_tick_width(p);
+    if ticked {
+        let side = m.row * 0.5;
+        p.check(row.x + tick * 0.5, row.y + row.h * 0.5, side, text);
+    }
+    let inner = Rect::new(row.x + tick, row.y, row.w - tick - m.pad, row.h);
+    p.text(inner, label, text, Align::Left);
+    if submenu {
+        let x = row.right() - m.pad - m.row * 0.15;
+        p.chevron(x, row.y + row.h * 0.5, m.row * 0.35, true, text);
+    } else if !shortcut.is_empty() {
+        let dim = if lit {
+            text
+        } else {
+            text.with_alpha(text.alpha() * 0.6)
+        };
+        p.text(inner, shortcut, dim, Align::Right);
+    }
+}
+
+/// The room a menu keeps at its entries' left for ticks.
+pub fn menu_tick_width<A>(p: &Painter<A>) -> f32 {
+    p.theme.metrics.row * 1.1
+}
+
+/// A line between groups of a menu's entries, across `r` at its middle.
+pub fn menu_divider<A>(p: &mut Painter<A>, r: Rect) {
+    let t = p.theme;
+    let y = p.snap(r.y + r.h * 0.5);
+    let line = Rect::new(
+        r.x + t.metrics.pad,
+        y,
+        r.w - t.metrics.pad * 2.0,
+        p.hairline(),
+    );
+    p.fill(line, t.menu.outline.shade(10), 0.0, Corners::NONE);
+}
+
+/// A menu bar's title in `r`, lit while its menu is open or hovered.
+pub fn menu_title<A>(p: &mut Painter<A>, r: Rect, title: &str, open: bool, hover: bool) {
+    let t = p.theme;
+    if open {
+        p.fill(r, t.menu.fill_active, t.metrics.radius, Corners::ALL);
+    } else if hover {
+        p.fill(r, t.menu.fill_hover, t.metrics.radius, Corners::ALL);
+    }
+    p.text(r, title, t.text, Align::Center);
+}

@@ -217,16 +217,29 @@ impl<'a, A> Painter<'a, A> {
 
     /// Where the next draw goes, to put draws in under it later.
     pub fn mark(&self) -> usize {
-        self.draws.len()
+        if self.on_top {
+            self.overlay.len()
+        } else {
+            self.draws.len()
+        }
     }
 
     /// Put what `paint` draws in at `mark`, beneath what came after it.
+    /// Draws go in on the layer being drawn, beneath or on top, so a mark
+    /// is taken and used on one layer.
     pub fn insert_at(&mut self, mark: usize, paint: impl FnOnce(&mut Self)) {
-        let after = self.draws.split_off(mark.min(self.draws.len()));
-        let on_top = std::mem::replace(&mut self.on_top, false);
+        let list = if self.on_top {
+            &mut self.overlay
+        } else {
+            &mut self.draws
+        };
+        let after = list.split_off(mark.min(list.len()));
         paint(self);
-        self.on_top = on_top;
-        self.draws.extend(after);
+        if self.on_top {
+            self.overlay.extend(after);
+        } else {
+            self.draws.extend(after);
+        }
     }
 
     /// Cut what's drawn to `r`, within any cut already made, until

@@ -102,6 +102,39 @@ Properties scroll by the wheel or a scrollbar once they're taller than the
 area. Widgets scrolled out of view don't respond, and menus and pickers
 open over every area.
 
+## Menu Bar
+
+A bar of menus runs across an editor's top, as desktop editors have.
+
+```rust
+f.begin_menu_bar(bar);
+if f.begin_menu("File") {
+    if f.menu_item("Save", "Ctrl+S", dirty) {
+        save();
+    }
+    f.menu_separator();
+    if f.begin_submenu("Open") {
+        for name in &recent {
+            if f.menu_item(name, "", true) {
+                open(name);
+            }
+        }
+        f.end_menu();
+    }
+    f.end_menu();
+}
+f.end_menu_bar();
+```
+
+That draws a File menu with a save that's greyed until there's something
+to save, a line, and a submenu of recent files. A click on a title opens
+its menu, and while one is open, moving along the bar switches between
+them. Submenus open on hover. A pick, a click elsewhere or Escape closes
+them. `menu_check` adds an entry ticked while a setting is on, and passing
+whether each of several entries is the chosen one makes them a choice.
+
+The shortcuts shown are labels: the game handles the keys itself.
+
 ## Text and the Pointer
 
 Text fields choose part of their text with Shift or a drag of the pointer,
