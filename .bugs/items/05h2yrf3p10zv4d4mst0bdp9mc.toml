@@ -1,0 +1,16 @@
+id = "05h2yrf3p10zv4d4mst0bdp9mc"
+kind = "todo"
+title = "Load images that are already premultiplied"
+description = """
+Stage premultiplies every image as it loads, so an image exported already
+premultiplied gets multiplied twice and draws with dark fringes. Spine
+atlases are often exported this way (pma: true in the .atlas file).
+
+Images need a way to say they're already premultiplied, such as a load
+option, so their pixels pass through untouched. The workaround until then is
+exporting those pages with straight alpha."""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 2
+state = "open"
+created_at = "2026-12-13T15:05:26.744855020Z"
+updated_at = "2026-12-13T15:05:26.744869617Z"

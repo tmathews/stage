@@ -1,0 +1,26 @@
+id = "cs190c9eys6xd9ns2gr71tkmhm"
+kind = "todo"
+title = "Textured triangle meshes in the 2D draw list"
+description = """
+Apps can't draw a textured triangle mesh: the 2D draw list has sprites,
+shapes and text, but nothing that takes arbitrary vertices. Skeletal 2D
+animation (such as Spine through spine2d) produces batches of triangles,
+each with an image, a blend mode, and a position, UV and colour per vertex.
+
+The renderer already draws textured triangles in flat lists, so a mesh draw
+holding an image, vertices, indices and a blend mode can expand its indices
+into triangles there. It keeps the backend line where it is: a backend still
+renders a list of 2D draws.
+
+Spine's blend modes map one to one onto Stage's four, and Stage's y-down
+coordinates match spine2d's per-skeleton y-down switch. Spine's two-colour
+tint can wait; the first app using this doesn't need it.
+
+Keep Spine itself out of Stage, because Spine code falls under the Spine
+Runtimes License and Stage is MIT. The glue belongs in the app or a separate
+crate."""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 2
+state = "open"
+created_at = "2026-12-13T15:05:26.743100301Z"
+updated_at = "2026-12-13T15:05:26.743120649Z"
