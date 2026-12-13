@@ -47,7 +47,7 @@ pub use color::Color;
 pub use icons::Icons;
 pub use paint::{joined_column, joined_row, Painter, Rect};
 pub use theme::{Metrics, Theme, WidgetColors};
-pub use ui::{Frame, Id, Num, Ui};
+pub use ui::{Frame, Hold, Id, Num, Ui};
 pub use widgets::State;
 
 use stage::{Engine, FontId};

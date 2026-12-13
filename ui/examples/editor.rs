@@ -11,9 +11,12 @@
 use std::path::Path;
 use std::process::ExitCode;
 
+use stage::camera::OrbitCamera;
 use stage::input::{InputMap, Key};
+use stage::math::{Mat4, Quat, Vec2, Vec3};
+use stage::scene::{Instance, Light, Scene3d};
 use stage::{Config, Draw, Engine, Filter, Fit, Stage, Vfs, Window};
-use stage_ui::{widgets, Color, Frame, Num, Rect, Theme, Ui};
+use stage_ui::{Color, Frame, Num, Rect, Theme, Ui};
 use stage_ui::{Areas, Split};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -84,7 +87,7 @@ impl Thing {
             roughness: 0.35,
             mass: 12.0,
             simulate: false,
-            background: Color::rgb(0x28282A),
+            background: Color::rgb(0x3A3A3E),
             resets: 0,
             icons,
         }
@@ -236,75 +239,159 @@ fn physics(f: &mut Frame<Action>, t: &mut Thing) {
 
 fn scene(f: &mut Frame<Action>, t: &mut Thing) {
     if f.begin_panel("World") {
-        f.color("Background", &mut t.background);
+        f.color("Floor", &mut t.background);
         f.end_panel();
     }
 }
 
-/// The viewport: a floor grid, and the box seen from above on it, X
-/// right and Y up the screen.
-fn viewport(f: &mut Frame<Action>, body: Rect, t: &Thing) {
-    f.begin_clip(body);
-    let p = f.painter();
-    p.fill(body, t.background, 0.0, stage::Corners::NONE);
-    let unit = 60.0;
-    let (cx, cy) = (body.x + body.w * 0.5, body.y + body.h * 0.5);
-    widgets::grid(p, body, (cx, cy), unit);
-    if t.visible {
-        draw_box(
-            p,
-            t,
-            cx + t.location[0] * unit,
-            cy - t.location[1] * unit,
-            unit,
-        );
-    }
-    f.end_clip();
+/// The 3D the viewport draws with, made once.
+struct Models {
+    cube: stage::scene::ModelId,
+    /// A cube that blends, for a see-through box and soft shadows.
+    glass: stage::scene::ModelId,
+    floor: stage::scene::ModelId,
 }
 
-fn draw_box(p: &mut stage_ui::Painter<Action>, t: &Thing, x: f32, y: f32, unit: f32) {
-    let (w, h) = (unit * t.scale[0], unit * t.scale[1]);
-    let (s, c) = (-t.rotation[2]).to_radians().sin_cos();
-    let corner = |dx: f32, dy: f32| [x + dx * c - dy * s, y + dx * s + dy * c];
-    let pts = [
-        corner(-w / 2.0, -h / 2.0),
-        corner(w / 2.0, -h / 2.0),
-        corner(w / 2.0, h / 2.0),
-        corner(-w / 2.0, h / 2.0),
-    ];
-    let [_, cr, cg, cb] = t.base.hex().to_be_bytes();
-    let shine = 1.0 - t.roughness * 0.5;
-    let a = t.base.alpha();
-    let channel = |v: u8| v as f32 / 255.0 * shine * a;
-    let premul = [channel(cr), channel(cg), channel(cb), a];
+impl Models {
+    fn new(stage: &mut Stage<Action>) -> Models {
+        use stage::{model, scene};
+        let white = [1.0, 1.0, 1.0, 1.0];
+        Models {
+            cube: stage.add_model(scene::solid(model::cube(1.0), white)),
+            glass: stage.add_model(scene::solid(model::cube(1.0), [1.0, 1.0, 1.0, 0.999])),
+            floor: stage.add_model(scene::solid(model::plane(40.0, 40.0, 1), white)),
+        }
+    }
+}
+
+/// Linear RGBA from a colour, for a 3D tint.
+fn linear(c: Color, alpha: f32) -> [f32; 4] {
+    let [_, r, g, b] = c.hex().to_be_bytes();
+    let lin = |v: u8| (v as f32 / 255.0).powf(2.2);
+    [lin(r), lin(g), lin(b), alpha]
+}
+
+/// The viewport: the box on a floor grid in 3D, seen by a camera that a
+/// drag turns round it and the wheel moves nearer or further. The editor's
+/// X and Y run across the floor and Z up, as modelling tools have them;
+/// Stage's Y is up, so Z becomes its Y and Y its -Z.
+fn viewport(
+    f: &mut Frame<Action>,
+    body: Rect,
+    t: &Thing,
+    models: &Models,
+    orbit: &mut OrbitCamera,
+) {
+    let hold = f.hold("viewport", body);
+    if hold.held {
+        orbit.rotate(-hold.motion.0 * 0.01, hold.motion.1 * 0.01);
+    }
+    if hold.scroll != 0.0 {
+        orbit.zoom(1.1f32.powf(hold.scroll));
+    }
+    let camera = orbit.camera();
+    let e = f.painter().engine();
+    e.scene(Scene3d {
+        camera,
+        light: Light::default(),
+        viewport: Some([body.x, body.y, body.w, body.h]),
+    });
+
+    // The floor, its grid every metre, and the two axes along it.
+    e.draw3d(Instance {
+        tint: linear(t.background, 1.0),
+        ..Instance::new(models.floor, Mat4::IDENTITY)
+    });
+    let line = |from: Vec3, size: Vec3, tint: [f32; 4]| Instance {
+        tint,
+        ..Instance::new(
+            models.cube,
+            Mat4::from_scale_rotation_translation(size, Quat::IDENTITY, from),
+        )
+    };
+    let faint = linear(t.background.shade(18), 1.0);
+    for i in -10..=10 {
+        let at = i as f32;
+        let (along_x, along_z) = match i {
+            0 => (
+                linear(Color::rgb(0xB04848), 1.0),
+                linear(Color::rgb(0x5E9440), 1.0),
+            ),
+            _ => (faint, faint),
+        };
+        e.draw3d(line(
+            Vec3::new(0.0, 0.002, at),
+            Vec3::new(20.0, 0.004, 0.02),
+            along_x,
+        ));
+        e.draw3d(line(
+            Vec3::new(at, 0.002, 0.0),
+            Vec3::new(0.02, 0.004, 20.0),
+            along_z,
+        ));
+    }
+    if !t.visible {
+        return;
+    }
+
+    // The box: sitting on the floor at its place, turned and sized.
+    let [x, y, z] = t.location;
+    let [sx, sy, sz] = t.scale;
+    let [rx, ry, rz] = t.rotation.map(f32::to_radians);
+    let turn = Quat::from_rotation_y(rz) * Quat::from_rotation_z(-ry) * Quat::from_rotation_x(rx);
+    let at = Vec3::new(x, z + sz * 0.5, -y);
+    let size = Vec3::new(sx, sz, sy);
+    let alpha = t.base.alpha();
+    let shine = 1.0 - t.roughness * 0.4;
+    let mut tint = linear(t.base, alpha);
+    for c in &mut tint[..3] {
+        *c *= shine;
+    }
+    let model = if alpha < 1.0 {
+        models.glass
+    } else {
+        models.cube
+    };
+    let transform = Mat4::from_scale_rotation_translation(size, turn, at);
+    e.draw3d(Instance {
+        tint,
+        ..Instance::new(model, transform)
+    });
+    // Stage's 3D has no shadows yet; a soft dark patch under the box,
+    // turned as it is, stands in for one.
     if t.shadow {
-        p.draw(Draw::Shadow {
-            x: x - w / 2.0,
-            y: y - h / 2.0 + 8.0,
-            w,
-            h,
-            blur: 18.0,
-            color: 0,
-            alpha: 0.6 * a,
+        let patch = Mat4::from_scale_rotation_translation(
+            Vec3::new(sx * 1.15, 0.002, sy * 1.15),
+            Quat::from_rotation_y(rz),
+            Vec3::new(x, 0.006, -y),
+        );
+        e.draw3d(Instance {
+            tint: [0.0, 0.0, 0.0, 0.45 * alpha],
+            ..Instance::new(models.glass, patch)
         });
     }
-    p.draw(Draw::Mesh(stage::Mesh2d {
-        image: None,
-        vertices: pts
-            .iter()
-            .map(|&pos| stage::MeshVertex {
-                pos,
-                uv: [0.0, 0.0],
-                color: premul,
-            })
-            .collect(),
-        indices: vec![0, 1, 2, 0, 2, 3],
-        blend: stage::BlendMode::Normal,
-        shade: None,
-    }));
-    let mut label = stage::Label::new(&t.name, x, y + h * 0.5 + 10.0, 14.0, 0xE2E2E4);
-    label.align = stage::Align::Center;
-    p.draw(Draw::Label(label));
+    // Its name, beneath it on the screen.
+    let size2 = Vec2::new(body.w, body.h);
+    if let Some(p) = camera.project(Vec3::new(x, z, -y), size2) {
+        let mut label =
+            stage::Label::new(&t.name, body.x + p.x, body.y + p.y + 8.0, 14.0, 0xE2E2E4);
+        label.align = stage::Align::Center;
+        f.painter().draw(Draw::Label(label));
+    }
+}
+
+/// A second viewport: Stage draws one 3D view a frame.
+fn viewport_elsewhere(f: &mut Frame<Action>, body: Rect) {
+    let p = f.painter();
+    let t = p.theme;
+    p.fill(body, t.region, 0.0, stage::Corners::NONE);
+    let note = Rect::new(body.x, body.y, body.w, body.h);
+    p.text(
+        note,
+        "The 3D shows in the first viewport.",
+        t.text_dim,
+        stage::Align::Center,
+    );
 }
 
 fn main() -> ExitCode {
@@ -333,6 +420,14 @@ fn main() -> ExitCode {
         }
     };
     let mut thing = Thing::new(ui.icons);
+    let models = Models::new(&mut stage);
+    let mut orbit = OrbitCamera {
+        target: Vec3::new(0.0, 0.5, 0.0),
+        distance: 7.0,
+        pitch: 0.45,
+        yaw: 0.6,
+        ..OrbitCamera::default()
+    };
     let mut tab = 0;
     let mut log = Log::default();
     // The layout the user left last time, or the viewport over the log,
@@ -377,12 +472,23 @@ fn main() -> ExitCode {
         let gap = ui.theme.metrics.area_gap;
         let screen = Rect::new(gap, gap, w - 2.0 * gap, h - 2.0 * gap);
         let mut f = ui.frame(&mut stage);
+        let mut drew3d = false;
         for placed in f.areas(&mut areas, screen) {
-            let body = f.editor_area(&mut areas, &placed, &KINDS);
+            // The first viewport's body is left open for the 3D beneath.
+            let open = placed.kind == 0 && !drew3d;
+            let body = if open {
+                f.editor_area_open(&mut areas, &placed, &KINDS)
+            } else {
+                f.editor_area(&mut areas, &placed, &KINDS)
+            };
             // Two areas may show one editor; each keeps its own scroll.
             f.push_id(placed.index);
             match placed.kind {
-                0 => viewport(&mut f, body, &thing),
+                0 if open => {
+                    viewport(&mut f, body, &thing, &models, &mut orbit);
+                    drew3d = true;
+                }
+                0 => viewport_elsewhere(&mut f, body),
                 1 => log_area(&mut f, body, &log),
                 _ => properties(&mut f, body, &mut thing, &mut tab, &mut log),
             }

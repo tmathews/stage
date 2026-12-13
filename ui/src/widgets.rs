@@ -317,8 +317,15 @@ pub fn panel_header<A>(p: &mut Painter<A>, header: Rect, title: &str, open: bool
 /// header's box and the region's.
 pub fn area<A>(p: &mut Painter<A>, r: Rect) -> (Rect, Rect) {
     let t = p.theme;
+    p.fill(r, t.region, t.metrics.panel_radius, Corners::ALL);
+    area_header(p, r)
+}
+
+/// An area's header bar alone, its body left for what's drawn beneath to
+/// show through, such as 3D. Returns the header's box and the body's.
+pub fn area_header<A>(p: &mut Painter<A>, r: Rect) -> (Rect, Rect) {
+    let t = p.theme;
     let m = t.metrics;
-    p.fill(r, t.region, m.panel_radius, Corners::ALL);
     let (header, body) = r.cut_top(m.area_header);
     p.fill(header, t.area_header, m.panel_radius, Corners::TOP);
     (header, body)

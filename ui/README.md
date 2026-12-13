@@ -8,8 +8,9 @@ own dependency next to Stage.
 cargo run -p stage-ui --example editor
 ```
 
-That opens an editor tiled into a viewport, a log, and properties that
-move, turn, size and colour a box in the viewport. Dragging the gaps
+That opens an editor tiled into a 3D viewport, a log, and properties that
+move, turn, size and colour a box in the viewport. Dragging in the
+viewport turns the camera round the box, and the wheel zooms. Dragging the gaps
 between areas resizes them, the three dots on an area's header (or a
 right click on it) change what it shows, split it or close it, and the
 `-` and `=` keys change the UI scale. The layout is kept for the next run.
@@ -82,6 +83,11 @@ f.finish();
 ```
 
 That tiles the screen and draws each area with its header and editor.
+
+An area can show Stage's 3D too. `Frame::editor_area_open` leaves its body
+unpainted, the game gives that box to its scene as the viewport, and
+`Frame::hold` reports drags and the wheel over it, for a camera to orbit
+and zoom by.
 Properties scroll by the wheel or a scrollbar once they're taller than the
 area. Widgets scrolled out of view don't respond, and menus and pickers
 open over every area.

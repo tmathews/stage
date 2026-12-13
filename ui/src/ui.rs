@@ -273,6 +273,18 @@ struct OpenPanel {
     w: f32,
 }
 
+/// What the pointer did this frame to a box the game draws itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Hold {
+    pub hover: bool,
+    /// Pressed there and not yet let go.
+    pub held: bool,
+    /// How far the mouse moved while held, in app pixels.
+    pub motion: (f32, f32),
+    /// Wheel notches scrolled down while over it.
+    pub scroll: f32,
+}
+
 /// What the pointer did to a widget this frame.
 #[derive(Clone, Copy, Default)]
 struct Response {
@@ -950,7 +962,15 @@ impl<'a, A> Frame<'a, A> {
     /// Draw an area in `r`: its region, and a header bar along its top
     /// showing `title`. Returns the box below the header.
     pub fn area(&mut self, title: &str, r: Rect) -> Rect {
-        let (header, body) = widgets::area(&mut self.p, r);
+        self.area_with(title, r, true)
+    }
+
+    fn area_with(&mut self, title: &str, r: Rect, fill: bool) -> Rect {
+        let (header, body) = if fill {
+            widgets::area(&mut self.p, r)
+        } else {
+            widgets::area_header(&mut self.p, r)
+        };
         let m = self.p.theme.metrics;
         let t = Rect::new(header.x + m.pad, header.y, header.w - m.pad, header.h);
         let color = self.p.theme.text;
@@ -959,6 +979,33 @@ impl<'a, A> Frame<'a, A> {
             self.over = true;
         }
         body
+    }
+
+    /// What the pointer does to a box the game draws itself, such as a
+    /// viewport: a press there holds it until let go, and while held the
+    /// pointer is held still so a drag goes as far as the mouse does.
+    pub fn hold(&mut self, name: &str, r: Rect) -> Hold {
+        let id = self.id_of(("hold", name));
+        let resp = self.interact(id, r);
+        if resp.held && !resp.released {
+            self.want_lock = true;
+        }
+        let shown =
+            r.contains(self.input.x, self.input.y) && !self.covered() && self.pointer_shown();
+        Hold {
+            hover: resp.hover,
+            held: resp.held && !resp.released,
+            motion: if resp.held {
+                self.input.motion
+            } else {
+                (0.0, 0.0)
+            },
+            scroll: if shown && self.ui.active.is_none() {
+                self.input.scroll
+            } else {
+                0.0
+            },
+        }
     }
 
     /// Draw an area showing one of the game's editors, titled by its kind's
@@ -972,8 +1019,30 @@ impl<'a, A> Frame<'a, A> {
         placed: &crate::areas::Placed,
         kinds: &[&str],
     ) -> Rect {
+        self.editor_area_with(areas, placed, kinds, true)
+    }
+
+    /// [`Frame::editor_area`] with its body left unpainted, so what's drawn
+    /// beneath the interface shows through: Stage's 3D, given the body as
+    /// its scene's viewport.
+    pub fn editor_area_open(
+        &mut self,
+        areas: &mut crate::Areas,
+        placed: &crate::areas::Placed,
+        kinds: &[&str],
+    ) -> Rect {
+        self.editor_area_with(areas, placed, kinds, false)
+    }
+
+    fn editor_area_with(
+        &mut self,
+        areas: &mut crate::Areas,
+        placed: &crate::areas::Placed,
+        kinds: &[&str],
+        fill: bool,
+    ) -> Rect {
         let title = kinds.get(placed.kind).copied().unwrap_or("");
-        let body = self.area(title, placed.r);
+        let body = self.area_with(title, placed.r, fill);
         let header = Rect::new(placed.r.x, placed.r.y, placed.r.w, body.y - placed.r.y);
         let side = header.h - 6.0;
         let dots = Rect::new(header.right() - side - 4.0, header.y + 3.0, side, side);
