@@ -23,6 +23,15 @@ it opens:
 | The compositor | It offers the experimental gamepad protocol |
 | The devices | Otherwise, and on any compositor without the protocol |
 
+```sh
+cargo run --example pads -- --pads devices
+```
+
+That reads the devices even where the compositor offers pads, to test the
+path other desktops take. A compositor that hides the real pads from apps
+leaves only its virtual copies to read, which carry no motion; turn its
+hiding off first to read the pads themselves.
+
 A compositor that offers the protocol reads the pads itself and hands them
 to the window the player is driving. A press meant for the desktop's own
 interface then never reaches the game. Such a compositor gives other apps

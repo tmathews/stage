@@ -26,6 +26,7 @@ and exits when the script ends.
 | `--script PATH` | Play the script at this path |
 | `--mute` | Run without sound |
 | `--log SPEC` | Log levels, such as `debug` or `warn,Render=debug` |
+| `--pads devices` | Read gamepads from the devices even where the compositor offers them |
 
 Either of the first two works alone. A script in a real window plays over
 live input, which helps reproduce a bug by hand. A headless run without a

@@ -895,12 +895,30 @@ impl Window {
             Some(size) => Window::headless(config, stage, size.unwrap_or(config.window))?,
             None => Window::open(config, stage)?,
         };
+        if opts.pads == crate::args::PadSource::Devices {
+            window.read_device_pads();
+        }
         if let Some(path) = &opts.script {
             let text =
                 std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
             window.play(Script::parse(&text)?);
         }
         Ok(window)
+    }
+
+    /// Read gamepads from the devices even where the compositor offers them,
+    /// as other desktops do. Call it before the first poll.
+    pub fn read_device_pads(&mut self) {
+        let Backend::Wayland { platform, .. } = &mut self.backend else {
+            return;
+        };
+        if platform.has_compositor_pads() {
+            platform.release_compositor_pads();
+            crate::log_i!("Input", "gamepads from the devices, as asked");
+        }
+        if self.pads.is_none() {
+            self.pads = Some(crate::gamepad::Pads::open());
+        }
     }
 
     /// Play a script's input and screenshots from the next frame on. A

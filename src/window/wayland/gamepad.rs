@@ -206,6 +206,22 @@ impl Platform {
         self.gamepads.is_some()
     }
 
+    /// Stops taking pads from the compositor: the window is no longer a
+    /// candidate for them, and they go back to whatever reads the devices.
+    /// Pads already placed aren't disconnected, so call this before the
+    /// first [`take_pad_events`](Self::take_pad_events).
+    pub fn release_compositor_pads(&mut self) {
+        let Some(p) = self.gamepads.take() else {
+            return;
+        };
+        for e in &p.entries {
+            e.object.destroy();
+        }
+        p._listener.destroy();
+        p._seat.destroy();
+        p._manager.destroy();
+    }
+
     /// What the compositor's pads did since the last call.
     pub fn take_pad_events(&mut self, out: &mut Vec<PadEvent>) {
         if let Some(p) = self.gamepads.as_mut() {

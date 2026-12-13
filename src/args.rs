@@ -20,7 +20,20 @@ pub const USAGE: &str = "\
 --headless[=WxH]   draw offscreen, at the window size or WxH pixels
 --script PATH      play input from a script, which can take screenshots
 --mute             run without sound
---log SPEC         log levels, such as debug or warn,Render=debug";
+--log SPEC         log levels, such as debug or warn,Render=debug
+--pads SOURCE      where gamepads come from: auto, or devices to read them
+                   directly even where the compositor offers them";
+
+/// Where a window's gamepads come from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PadSource {
+    /// The compositor's, when it offers them, and the devices otherwise.
+    #[default]
+    Auto,
+    /// The devices, even where the compositor offers pads: for testing the
+    /// path other desktops take.
+    Devices,
+}
 
 /// What the flags asked for.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -30,6 +43,7 @@ pub struct Options {
     pub script: Option<PathBuf>,
     pub mute: bool,
     pub log: Option<String>,
+    pub pads: PadSource,
     /// Every argument that isn't one of these, in order.
     pub rest: Vec<String>,
 }
@@ -72,6 +86,13 @@ impl Options {
                 "--script" => opts.script = Some(PathBuf::from(value("--script")?)),
                 "--mute" => opts.mute = true,
                 "--log" => opts.log = Some(value("--log")?),
+                "--pads" => {
+                    opts.pads = match value("--pads")?.as_str() {
+                        "auto" => PadSource::Auto,
+                        "devices" => PadSource::Devices,
+                        other => return Err(format!("--pads {other}: expected auto or devices")),
+                    }
+                }
                 "--" => {
                     opts.rest.extend(args.by_ref());
                 }
@@ -106,6 +127,7 @@ mod tests {
             "walk.txt",
             "--mute",
             "--log=debug",
+            "--pads=devices",
             "--fast",
             "--",
             "--script",
@@ -115,6 +137,7 @@ mod tests {
         assert_eq!(o.script, Some(PathBuf::from("walk.txt")));
         assert!(o.mute);
         assert_eq!(o.log.as_deref(), Some("debug"));
+        assert_eq!(o.pads, PadSource::Devices);
         assert_eq!(o.rest, vec!["level2", "--fast", "--script"]);
     }
 
@@ -128,5 +151,6 @@ mod tests {
     fn bad_values_say_what_was_wrong() {
         assert!(parse(&["--headless=big"]).unwrap_err().contains("960x540"));
         assert!(parse(&["--script"]).unwrap_err().contains("needs a value"));
+        assert!(parse(&["--pads", "both"]).unwrap_err().contains("auto or devices"));
     }
 }
