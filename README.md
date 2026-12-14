@@ -31,7 +31,7 @@ clips or those in a second file named after it.
 | Area | Provides |
 | --- | --- |
 | Window | A fixed resolution letterboxed, or the whole window at a UI scale; cursor shapes, a held pointer, the clipboard |
-| Input | Keys by position, gamepads with motion, mouse; actions bound and rebound as text |
+| Input | Keys by position, gamepads with motion, mouse; actions each player binds and saves as text |
 | 2D | Sprites, meshes, shapes, gradients, SVG icons, nine-patch, clips, materials, blend modes, layers, post effects |
 | Images | Loading in the background without hitches, mipmaps, BC7 textures, freeing |
 | Text | Shaping, fonts, CJK and emoji fallback, wrapping, fit to box, reveal, readings, measuring |
@@ -66,6 +66,7 @@ Vulkan.
 | --- | --- |
 | [Automated Runs](docs/automated-runs.md) | Headless runs, input scripts and screenshots |
 | [Gamepads](docs/gamepads.md) | Where pads come from, mappings, motion and extra buttons |
+| [Input](docs/input.md) | Players, their bindings, and saving them as profiles |
 | [Images](docs/images.md) | Loading images, and why it never stalls a frame |
 | [Shaders](docs/shaders.md) | Building the engine's shaders, and writing materials |
 | [Testing](docs/testing.md) | Running Stage's own tests, and what they need |

@@ -124,7 +124,7 @@ bottom face button whatever is printed on it.
 A scripted gyroscope reading lasts one frame, so a steady turn takes one
 line a frame. A run's frames are each 1/60 of a second.
 
-Scripted input takes the same path as a player's, through the app's
+Scripted input takes the same path as a player's, through that player's
 bindings. A script that presses `Enter` triggers whatever action `Enter`
 is bound to, which is what makes it a test of the game as played.
 

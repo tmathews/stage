@@ -55,8 +55,8 @@ pub struct Config<A: 'static> {
     pub fallback_fonts: &'static [&'static str],
     /// Scales every sound: 1.0 as mastered.
     pub volume: f32,
-    /// The default bindings of the app's actions. Players can rebind them
-    /// through [`Stage::input`].
+    /// The default bindings of the app's actions, which every player starts
+    /// with. Each rebinds their own through [`Engine::bindings`].
     pub bindings: fn(&mut InputMap<A>),
     /// Keys that close the app.
     pub quit: &'static [Key],
@@ -72,6 +72,10 @@ pub trait Engine<A> {
     fn stick(&self, player: usize, action: A) -> [f32; 2];
     /// Every device's raw state: typed text, the last device used, pads.
     fn devices(&self) -> &DeviceState;
+    /// A player's own bindings, to rebind or to replace with a saved
+    /// profile: no other player's change. `None` for a player that isn't
+    /// there.
+    fn bindings(&mut self, player: usize) -> Option<&mut InputMap<A>>;
 
     /// Whether the first player's action is held, or was tapped this tick.
     fn down(&self, action: A) -> bool {
@@ -259,11 +263,13 @@ pub struct Stage<A> {
     pub audio: Option<Audio>,
     audio_dir: String,
     pub devices: DeviceState,
-    /// The app's bindings: rebind here, or save and load them as text.
-    pub input: InputMap<A>,
-    /// Who reads which devices. One player reading everything by default;
-    /// a local multiplayer game assigns each a pad.
-    pub players: Vec<Player>,
+    /// The config's bindings, which each new player starts with: for a
+    /// rebinding screen's reset.
+    pub defaults: InputMap<A>,
+    /// Who reads which devices, each with bindings of their own. One player
+    /// reading everything by default; a local multiplayer game adds more
+    /// and assigns each a pad.
+    pub players: Vec<Player<A>>,
     /// Game time, which the app may pause.
     pub clock: GameClock,
     /// What the app drew this frame, in order. The app's loop clears it
@@ -326,8 +332,8 @@ impl<A: Copy + Eq + Hash> Stage<A> {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0x9E37_79B9_7F4A_7C15, |d| d.as_nanos() as u64);
         let vfs = Arc::new(vfs);
-        let mut input = InputMap::new();
-        (config.bindings)(&mut input);
+        let mut defaults = InputMap::new();
+        (config.bindings)(&mut defaults);
         let mut shaper = Shaper::new();
         let face = match config.font.map(|name| read_font(&vfs, name)) {
             None => Weight::Bold,
@@ -350,8 +356,8 @@ impl<A: Copy + Eq + Hash> Stage<A> {
             audio_dir: config.audio.trim_matches('/').to_string(),
             vfs,
             devices: DeviceState::default(),
-            input,
-            players: vec![Player::default()],
+            players: vec![Player::new(defaults.clone())],
+            defaults,
             clock: GameClock::new(),
             draws: Vec::new(),
             materials: HashMap::new(),
@@ -429,21 +435,22 @@ impl<A: Copy + Eq + Hash> Stage<A> {
         self.devices.end_tick();
     }
 
-    fn player(&self, player: usize) -> Player {
-        self.players.get(player).copied().unwrap_or(Player {
+    /// Add a player reading `pad` and neither the keyboard nor the mouse,
+    /// with the config's bindings. Returns its number, for
+    /// [`Engine::action`].
+    pub fn add_player(&mut self, pad: PadChoice) -> usize {
+        self.players.push(Player {
             keyboard: false,
             mouse: false,
-            pad: PadChoice::None,
-        })
+            pad,
+            bindings: self.defaults.clone(),
+        });
+        self.players.len() - 1
     }
 
-    /// The pad slots a player reads.
+    /// The pad slots a player reads: none for a player that isn't there.
     fn slots(&self, player: usize) -> std::ops::Range<usize> {
-        match self.player(player).pad {
-            PadChoice::None => 0..0,
-            PadChoice::Any => 0..crate::input::MAX_PADS,
-            PadChoice::Slot(s) => s..s + 1,
-        }
+        self.players.get(player).map_or(0..0, Player::slots)
     }
 
     fn audio_path(&self, name: &str) -> String {
@@ -481,13 +488,19 @@ impl<A> Stage<A> {
 
 impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
     fn action(&self, player: usize, action: A) -> State {
-        self.input
-            .state(action, &self.devices, &self.player(player))
+        self.players
+            .get(player)
+            .map_or(State::Off, |p| p.state(action, &self.devices))
     }
 
     fn stick(&self, player: usize, action: A) -> [f32; 2] {
-        self.input
-            .stick(action, &self.devices, &self.player(player))
+        self.players
+            .get(player)
+            .map_or([0.0; 2], |p| p.stick(action, &self.devices))
+    }
+
+    fn bindings(&mut self, player: usize) -> Option<&mut InputMap<A>> {
+        self.players.get_mut(player).map(|p| &mut p.bindings)
     }
 
     fn devices(&self) -> &DeviceState {
@@ -1327,10 +1340,41 @@ mod tests {
             font: None,
             fallback_fonts: &[],
             volume: 1.0,
-            bindings: |_| {},
+            bindings: |map| {
+                map.bind_button(0, crate::Button::South);
+            },
             quit: &[],
         };
         Stage::new(&config, Vfs::new(), false)
+    }
+
+    #[test]
+    fn a_players_rebind_leaves_the_others_alone() {
+        use crate::input::{Family, InputEvent, PadEvent};
+        let mut s = stage();
+        s.players[0].pad = PadChoice::Slot(0);
+        let two = s.add_player(PadChoice::Slot(1));
+        let theirs = s.bindings(two).unwrap();
+        theirs.clear(0);
+        theirs.bind_button(0, crate::Button::East);
+        for slot in 0..2 {
+            s.devices.apply(&InputEvent::Pad(PadEvent::Connected {
+                slot,
+                name: "p".into(),
+                family: Family::Xbox,
+                motion: false,
+            }));
+            s.devices.apply(&InputEvent::Pad(PadEvent::Button {
+                slot,
+                button: crate::Button::East,
+                down: true,
+            }));
+        }
+        assert_eq!(s.action(0, 0), State::Off);
+        assert_eq!(s.action(two, 0), State::New);
+        assert_eq!(s.action(7, 0), State::Off, "no such player");
+        assert!(s.bindings(7).is_none());
+        assert_eq!(s.defaults.sources(0).count(), 1);
     }
 
     fn scene(x: f32) -> Scene3d {

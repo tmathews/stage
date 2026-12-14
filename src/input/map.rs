@@ -55,13 +55,19 @@ impl State {
     }
 }
 
-/// Which devices a player's actions read. Pads are optional so several
-/// players can share one keyboard, or each take a pad.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Player {
+/// A position at the game: which devices its actions read, and its own
+/// bindings. Each player rebinds, and loads a saved profile, without
+/// changing anyone else's.
+#[derive(Clone, Debug)]
+pub struct Player<A> {
     pub keyboard: bool,
     pub mouse: bool,
+    /// Optional, so several players can share one keyboard, or each take a
+    /// pad.
     pub pad: PadChoice,
+    /// What this player's actions are bound to: edit it to rebind, or
+    /// replace it with a profile read by [`InputMap::from_text`].
+    pub bindings: InputMap<A>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,28 +78,66 @@ pub enum PadChoice {
     Slot(usize),
 }
 
-impl Default for Player {
-    /// Everything: a single-player game takes input from any device.
-    fn default() -> Player {
+impl<A> Default for Player<A> {
+    /// Everything, bound to nothing: a single-player game takes input from
+    /// any device.
+    fn default() -> Player<A> {
+        Player::new(InputMap::default())
+    }
+}
+
+impl<A> Player<A> {
+    /// A player reading every device through `bindings`.
+    pub fn new(bindings: InputMap<A>) -> Player<A> {
         Player {
             keyboard: true,
             mouse: true,
             pad: PadChoice::Any,
+            bindings,
         }
     }
-}
 
-impl Player {
-    fn slots(&self) -> impl Iterator<Item = usize> {
+    /// A player reading only the pad in `slot`.
+    pub fn on_pad(slot: usize, bindings: InputMap<A>) -> Player<A> {
+        Player {
+            keyboard: false,
+            mouse: false,
+            pad: PadChoice::Slot(slot),
+            bindings,
+        }
+    }
+
+    /// The pad slots this player reads.
+    pub fn slots(&self) -> std::ops::Range<usize> {
         match self.pad {
             PadChoice::None => 0..0,
             PadChoice::Any => 0..MAX_PADS,
-            PadChoice::Slot(s) => s..(s + 1).min(MAX_PADS),
+            PadChoice::Slot(s) => s.min(MAX_PADS)..(s + 1).min(MAX_PADS),
         }
     }
 }
 
-/// Actions and what they're bound to.
+impl<A: Copy + Eq + Hash> Player<A> {
+    /// An action's state this tick.
+    pub fn state(&self, action: A, dev: &DeviceState) -> State {
+        self.bindings.state(action, dev, self)
+    }
+
+    /// Whether an action is held, or was tapped this tick.
+    pub fn down(&self, action: A, dev: &DeviceState) -> bool {
+        self.state(action, dev).down()
+    }
+
+    /// A 2D action: the strongest of its bindings, length at most 1, with
+    /// the deadzone cut out and the rest rescaled so motion starts at 0
+    /// rather than jumping to the deadzone's edge.
+    pub fn stick(&self, action: A, dev: &DeviceState) -> [f32; 2] {
+        self.bindings.stick(action, dev, self)
+    }
+}
+
+/// Actions and what they're bound to, with how far a stick or trigger must
+/// move to count: one player's bindings, or a saved profile of them.
 #[derive(Clone, Debug)]
 pub struct InputMap<A> {
     binds: Vec<(A, Source)>,
@@ -170,8 +214,7 @@ impl<A: Copy + Eq + Hash> InputMap<A> {
             .map(|(_, s)| *s)
     }
 
-    /// An action's state for a player.
-    pub fn state(&self, action: A, dev: &DeviceState, player: &Player) -> State {
+    fn state(&self, action: A, dev: &DeviceState, player: &Player<A>) -> State {
         let (mut now, mut before) = (false, false);
         // A tap within one tick reads as new, even though it's already up.
         let mut tapped = false;
@@ -192,7 +235,7 @@ impl<A: Copy + Eq + Hash> InputMap<A> {
 
     /// Whether a source is down now and was down at the previous tick, and
     /// whether it was tapped (pressed and released within this tick).
-    fn source(&self, source: Source, dev: &DeviceState, player: &Player) -> (bool, bool, bool) {
+    fn source(&self, source: Source, dev: &DeviceState, player: &Player<A>) -> (bool, bool, bool) {
         match source {
             Source::Key(k) if player.keyboard => {
                 let held = dev.key_down(k) && !dev.key_released(k);
@@ -242,14 +285,7 @@ impl<A: Copy + Eq + Hash> InputMap<A> {
         }
     }
 
-    pub fn down(&self, action: A, dev: &DeviceState, player: &Player) -> bool {
-        self.state(action, dev, player).down()
-    }
-
-    /// A 2D action: the strongest of its bindings, length at most 1, with
-    /// the deadzone cut out and the rest rescaled so motion starts at 0
-    /// rather than jumping to the deadzone's edge.
-    pub fn stick(&self, action: A, dev: &DeviceState, player: &Player) -> [f32; 2] {
+    fn stick(&self, action: A, dev: &DeviceState, player: &Player<A>) -> [f32; 2] {
         let mut best = [0.0f32, 0.0];
         let mut best_len = 0.0;
         for stick in self.sticks(action) {
@@ -268,7 +304,7 @@ impl<A: Copy + Eq + Hash> InputMap<A> {
         [best[0] / best_len * scaled, best[1] / best_len * scaled]
     }
 
-    fn stick_values(&self, stick: Stick, dev: &DeviceState, player: &Player) -> Vec<[f32; 2]> {
+    fn stick_values(&self, stick: Stick, dev: &DeviceState, player: &Player<A>) -> Vec<[f32; 2]> {
         let dir = |l: bool, r: bool, u: bool, d: bool| {
             let x = r as i32 as f32 - l as i32 as f32;
             let y = d as i32 as f32 - u as i32 as f32;
@@ -287,7 +323,7 @@ impl<A: Copy + Eq + Hash> InputMap<A> {
             Stick::Keys(_) => Vec::new(),
             _ => player
                 .slots()
-                .filter(|&s| dev.pads[s].connected)
+                .filter(|s| dev.pads[*s].connected)
                 .map(|s| {
                     let p = &dev.pads[s];
                     match stick {
@@ -308,9 +344,13 @@ impl<A: Copy + Eq + Hash> InputMap<A> {
     /// The bindings as text, a line each: `<action> key <Key>`,
     /// `<action> pad <Button>`, `<action> mouse <MouseButton>`,
     /// `<action> axis+ <Axis>`, `<action> stick <Left|Right|Dpad>` or
-    /// `<action> keys <L> <R> <U> <D>`.
+    /// `<action> keys <L> <R> <U> <D>`. The `deadzone` and `threshold` lead,
+    /// so a saved profile carries how its player needs sticks and triggers
+    /// to feel.
     pub fn to_text(&self, name: impl Fn(A) -> &'static str) -> String {
         let mut out = String::new();
+        let _ = writeln!(out, "deadzone {}", self.deadzone);
+        let _ = writeln!(out, "threshold {}", self.threshold);
         for (a, s) in &self.binds {
             let _ = match s {
                 Source::Key(k) => writeln!(out, "{} key {}", name(*a), k.name()),
@@ -352,6 +392,18 @@ impl<A: Copy + Eq + Hash> InputMap<A> {
             }
             let bad = || format!("line {}: can't read '{line}'", i + 1);
             let words: Vec<&str> = line.split_whitespace().collect();
+            let amount = |v: &str| v.parse().ok().filter(|v| (0.0..1.0).contains(v));
+            match words.as_slice() {
+                ["deadzone", v] => {
+                    map.deadzone = amount(v).ok_or_else(bad)?;
+                    continue;
+                }
+                ["threshold", v] => {
+                    map.threshold = amount(v).ok_or_else(bad)?;
+                    continue;
+                }
+                _ => {}
+            }
             let [act, kind, rest @ ..] = words.as_slice() else {
                 return Err(bad());
             };
@@ -415,6 +467,10 @@ mod tests {
             .find(|a| name(*a) == s)
     }
 
+    fn player() -> Player<Act> {
+        Player::new(map())
+    }
+
     fn map() -> InputMap<Act> {
         let mut m = InputMap::new();
         m.bind_key(Act::Jump, Key::Space)
@@ -431,28 +487,26 @@ mod tests {
 
     #[test]
     fn states_run_new_active_release_off() {
-        let m = map();
-        let p = Player::default();
+        let p = player();
         let mut d = DeviceState::default();
         d.apply(&InputEvent::Key {
             key: Key::Space,
             down: true,
         });
-        assert_eq!(m.state(Act::Jump, &d, &p), State::New);
+        assert_eq!(p.state(Act::Jump, &d), State::New);
         d.end_tick();
-        assert_eq!(m.state(Act::Jump, &d, &p), State::Active);
+        assert_eq!(p.state(Act::Jump, &d), State::Active);
         d.apply(&InputEvent::Key {
             key: Key::Space,
             down: false,
         });
-        assert_eq!(m.state(Act::Jump, &d, &p), State::Release);
+        assert_eq!(p.state(Act::Jump, &d), State::Release);
         d.end_tick();
-        assert_eq!(m.state(Act::Jump, &d, &p), State::Off);
+        assert_eq!(p.state(Act::Jump, &d), State::Off);
     }
 
     #[test]
     fn a_tap_reads_new() {
-        let m = map();
         let mut d = DeviceState::default();
         for down in [true, false] {
             d.apply(&InputEvent::Key {
@@ -460,13 +514,12 @@ mod tests {
                 down,
             });
         }
-        assert_eq!(m.state(Act::Jump, &d, &Player::default()), State::New);
+        assert_eq!(player().state(Act::Jump, &d), State::New);
     }
 
     #[test]
     fn a_trigger_presses_past_the_threshold() {
-        let m = map();
-        let p = Player::default();
+        let p = player();
         let mut d = DeviceState::default();
         pad(
             &mut d,
@@ -485,14 +538,12 @@ mod tests {
                 value: 0.8,
             },
         );
-        assert_eq!(m.state(Act::Fire, &d, &p), State::New);
+        assert_eq!(p.state(Act::Fire, &d), State::New);
         d.end_tick();
-        assert_eq!(m.state(Act::Fire, &d, &p), State::Active);
+        assert_eq!(p.state(Act::Fire, &d), State::Active);
     }
 
-    #[test]
-    fn players_read_only_their_pad() {
-        let m = map();
+    fn two_pads() -> DeviceState {
         let mut d = DeviceState::default();
         for slot in 0..2 {
             pad(
@@ -505,6 +556,12 @@ mod tests {
                 },
             );
         }
+        d
+    }
+
+    #[test]
+    fn players_read_only_their_pad() {
+        let mut d = two_pads();
         pad(
             &mut d,
             PadEvent::Button {
@@ -513,29 +570,41 @@ mod tests {
                 down: true,
             },
         );
-        let one = Player {
-            keyboard: false,
-            mouse: false,
-            pad: PadChoice::Slot(0),
-        };
-        let two = Player {
-            pad: PadChoice::Slot(1),
-            ..one
-        };
-        assert!(!m.down(Act::Jump, &d, &one));
-        assert!(m.down(Act::Jump, &d, &two));
+        assert!(!Player::on_pad(0, map()).down(Act::Jump, &d));
+        assert!(Player::on_pad(1, map()).down(Act::Jump, &d));
+        assert!(Player::on_pad(9, map()).slots().is_empty());
+    }
+
+    #[test]
+    fn players_bind_the_same_action_apart() {
+        let mut d = two_pads();
+        let one = Player::on_pad(0, map());
+        let mut two = Player::on_pad(1, map());
+        two.bindings.clear(Act::Jump);
+        two.bindings.bind_button(Act::Jump, Button::East);
+        for slot in 0..2 {
+            pad(
+                &mut d,
+                PadEvent::Button {
+                    slot,
+                    button: Button::East,
+                    down: true,
+                },
+            );
+        }
+        assert!(!one.down(Act::Jump, &d), "one still jumps with south");
+        assert!(two.down(Act::Jump, &d));
     }
 
     #[test]
     fn sticks_take_the_strongest_with_a_deadzone() {
-        let m = map();
-        let p = Player::default();
+        let p = player();
         let mut d = DeviceState::default();
         d.apply(&InputEvent::Key {
             key: Key::D,
             down: true,
         });
-        assert_eq!(m.stick(Act::Move, &d, &p), [1.0, 0.0]);
+        assert_eq!(p.stick(Act::Move, &d), [1.0, 0.0]);
         d.apply(&InputEvent::Key {
             key: Key::D,
             down: false,
@@ -559,7 +628,7 @@ mod tests {
                 value: 0.1,
             },
         );
-        assert_eq!(m.stick(Act::Move, &d, &p), [0.0, 0.0]);
+        assert_eq!(p.stick(Act::Move, &d), [0.0, 0.0]);
         pad(
             &mut d,
             PadEvent::Axis {
@@ -568,16 +637,20 @@ mod tests {
                 value: -0.6,
             },
         );
-        let [x, y] = m.stick(Act::Move, &d, &p);
+        let [x, y] = p.stick(Act::Move, &d);
         assert!((x + 0.5).abs() < 1e-6 && y == 0.0);
     }
 
     #[test]
     fn text_round_trips() {
-        let m = map();
+        let mut m = map();
+        m.deadzone = 0.35;
+        m.threshold = 0.25;
         let text = m.to_text(name);
         let back = InputMap::from_text(&text, parse).unwrap();
         assert_eq!(back.to_text(name), text);
+        assert_eq!((back.deadzone, back.threshold), (0.35, 0.25));
+        assert!(InputMap::<Act>::from_text("deadzone 2", parse).is_err());
         assert!(InputMap::<Act>::from_text("jump key Nope", parse).is_err());
         assert!(InputMap::<Act>::from_text("# note\n\nfire mouse left", parse).is_ok());
     }
