@@ -1178,6 +1178,8 @@ dependencies = [
  "wayland-cursor",
  "wayland-protocols",
  "wayland-scanner",
+ "windows",
+ "windows-core",
  "windows-sys 0.61.2",
  "xkbcommon",
 ]

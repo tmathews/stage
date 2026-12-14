@@ -45,7 +45,14 @@ bitflags = "2"
 xkbcommon = "0.8"
 
 # The Windows backend: a Win32 window, XInput pads, and the Fonts folder.
+# `windows` and `windows-core` (the same ones the audio uses) are for
+# DirectManipulation's COM interfaces, which read the touchpad's gestures.
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Graphics_DirectManipulation",
+    "Win32_System_Com",
+] }
+windows-core = "0.62"
 fontdb = { version = "0.24", default-features = false, features = ["std", "fs", "memmap"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
@@ -57,6 +64,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Pointer",
     "Win32_UI_Input_XboxController",
     "Win32_UI_WindowsAndMessaging",
 ] }

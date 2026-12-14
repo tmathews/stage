@@ -11,8 +11,13 @@
 //! them to [`Key`](crate::Key)s everywhere. Text comes from `WM_CHAR`, so
 //! the user's layout and input methods apply.
 //!
+//! A precision touchpad's swipes and pinches come through DirectManipulation
+//! (see `touchpad.rs`); without it they arrive as wheel turns.
+//!
 //! Dragging or resizing the window runs Windows' own loop until the mouse
 //! is let go, so the app doesn't step or draw meanwhile.
+
+mod touchpad;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -104,6 +109,8 @@ struct Shared {
     msgs: RefCell<Vec<Msg>>,
     /// The cursor to show over the client area; null hides it.
     cursor: Cell<HCURSOR>,
+    /// Where touchpad contacts go, when there are touchpad gestures.
+    contacts: Option<touchpad::Contacts>,
 }
 
 impl Shared {
@@ -165,6 +172,8 @@ pub struct Platform {
     locked: bool,
     /// The window's style and placement before going fullscreen.
     windowed: Option<(isize, WINDOWPLACEMENT)>,
+    /// Touchpad gestures, where DirectManipulation is offered.
+    touchpad: Option<touchpad::Touchpad>,
 }
 
 const CLASS: &str = "StageWindow";
@@ -312,6 +321,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_SETFOCUS => shared.push(Msg::Focus(true)),
         WM_KILLFOCUS => shared.push(Msg::Focus(false)),
         WM_ERASEBKGND => return 1, // Vulkan draws every pixel
+        DM_POINTERHITTEST => {
+            if let Some(c) = &shared.contacts {
+                c.hit_test(wparam);
+            }
+        }
         WM_SETCURSOR if lo(lparam as usize) as u32 == HTCLIENT => {
             unsafe { SetCursor(shared.cursor.get()) };
             return 1;
@@ -504,9 +518,13 @@ pub fn init(title: &str, logical: (u32, u32)) -> Result<Init, String> {
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
 
+        let touchpad = touchpad::Touchpad::new(hwnd)
+            .inspect_err(|e| crate::log_i!("Input", "no touchpad gestures: {e}"))
+            .ok();
         let shared = Box::into_raw(Box::new(Shared {
             msgs: RefCell::new(Vec::new()),
             cursor: Cell::new(cursor_handle(Cursor::Default)),
+            contacts: touchpad.as_ref().and_then(|t| t.contacts()),
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, shared as isize);
         let mut platform = Box::new(Platform {
@@ -532,6 +550,7 @@ pub fn init(title: &str, logical: (u32, u32)) -> Result<Init, String> {
             cursor_hidden: false,
             locked: false,
             windowed: None,
+            touchpad,
         });
         ShowWindow(hwnd, SW_SHOWNORMAL);
         platform.read_client_size();
@@ -598,6 +617,10 @@ impl Platform {
     /// Dispatch the window's messages, waiting up to `wait` for some. False
     /// once the window has been closed.
     pub fn pump(&mut self, wait: Duration) -> bool {
+        let wait = match &self.touchpad {
+            Some(t) if t.busy() => Duration::ZERO,
+            _ => wait,
+        };
         unsafe {
             let mut msg: MSG = std::mem::zeroed();
             if !wait.is_zero() && PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE) == 0 {
@@ -621,7 +644,36 @@ impl Platform {
         for m in msgs {
             self.apply(m);
         }
+        let gestures = self
+            .touchpad
+            .as_mut()
+            .map(|t| t.update())
+            .unwrap_or_default();
+        for g in gestures {
+            self.gesture(g);
+        }
         self.running
+    }
+
+    /// A touchpad gesture, as the Wayland backend reports one: a swipe is
+    /// finger scrolling, in logical pixels, and a pinch its growth.
+    fn gesture(&mut self, g: touchpad::Gesture) {
+        crate::log_d!("Input", "touchpad {g:?}");
+        let s = self.scale();
+        let p = &mut self.pointer_state;
+        match g {
+            touchpad::Gesture::Pan(dx, dy) => {
+                // The content follows the fingers; scrolling goes the other
+                // way, as a wheel turned down moves the content up.
+                p.scroll_dx -= dx as f64 / s;
+                p.scroll_dy -= dy as f64 / s;
+                p.scroll_finger = true;
+            }
+            touchpad::Gesture::Pinch(grew) => {
+                let grew = grew as f64;
+                p.pinch = if p.pinch == 0.0 { grew } else { p.pinch * grew };
+            }
+        }
     }
 
     fn apply(&mut self, m: Msg) {
@@ -1043,6 +1095,9 @@ impl Drop for Platform {
             ShowWindow(self.hwnd, SW_HIDE);
             drop(Box::from_raw(self.shared as *mut Shared));
         }
+        // After the procedure's copy of its viewport, and while the window
+        // is still there to let go of.
+        drop(self.touchpad.take());
     }
 }
 
