@@ -39,7 +39,8 @@ that follows, 2D and 3D, onto it, until another is named or the frame ends.
 | 2D draws | The surface set when each was made |
 | A 3D scene, with the models drawn in it | The surface set when the scene was started |
 | An open group, camera or clip | The surface it was opened on, and it ends when the draws move away |
-| Post effects and the status line | The window only |
+| Post effects | The surface they were set for: each has its own, and none by default |
+| The status line | The window only, so it never reaches a streamed view |
 
 A surface has its own space in app pixels, so each is laid out to its own
 shape. A further surface fits the app's pixels the way a window does:
@@ -52,6 +53,11 @@ whatever the display's is.
 
 A picture draws a further surface into a box on another surface, as it looks
 this same frame. Further surfaces are drawn first each frame for that reason.
+
+A picture is a draw of its own, not an image. An image lives in the atlas
+and keeps its pixels, while a surface's picture is redrawn every frame and
+rebuilt when the surface changes size, so it cannot yet stand in wherever an
+image can.
 
 | Limit | Why |
 | --- | --- |
@@ -89,6 +95,12 @@ Showing the picture is a plain copy, with no drawing of its own. That is
 what lets a second window share the main window's frame without each
 waiting on the other.
 
+> [!NOTE]
+> One frame that presented to every window would save the copy. It would
+> also make each window wait for the slowest, and a covered window is
+> given no frames at all, so the main window would stall behind it. The
+> copy was chosen to keep the windows independent.
+
 ## Input on a Further Surface
 
 Every pointer says which surface it is on, and its position is in that
@@ -108,7 +120,9 @@ touch reads the same as a local one.
 
 | Limit | Workaround |
 | --- | --- |
-| Post effects apply to the main window only | Draw a further surface's effect as a group with a material |
+| A picture is only a box with an alpha: a surface cannot be a sprite, a material's texture or a model's | Draw the view straight onto the surface that needs it |
+| Each further window costs a copy of its whole surface every frame | Keep a second window's surface no larger than it is shown |
+| A further window is paced by the main window's display, not its own | Put the main window on the faster display |
 | Readback copies through main memory | Fine for a stream at modest size; a large one costs a copy each frame |
 | A further window cannot be made fullscreen or given a cursor shape of its own | Use the main window for what needs them |
 | A further window on a display that cannot take copies shows nothing | Its surface still draws; show it as a picture |

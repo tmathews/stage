@@ -70,6 +70,10 @@ the desktop's pointer and each further one gets a number. A further mouse
 says only how far it moved, so Stage keeps its place and the app draws its
 cursor, as for a pad's cursor.
 
+The compositor numbers mice from 1, as it does gamepads, because that is
+the number shown to the person holding one. Stage counts from 0 like its pad
+slots and players, so a mouse's number here is the compositor's less one.
+
 > [!NOTE]
 > No compositor tells its mice apart yet. Scripts can play further mice, to
 > build a game against.

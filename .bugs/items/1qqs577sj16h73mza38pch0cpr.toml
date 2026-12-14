@@ -1,0 +1,12 @@
+id = "1qqs577sj16h73mza38pch0cpr"
+kind = "todo"
+title = "Present every window from one frame, if the copy costs too much"
+description = """
+A further window is shown by copying its surface's finished picture onto its swapchain in a frame of its own. That costs one full copy per window per frame, shows nothing on a display that refuses copies, and paces the window by the main window's loop.
+
+One frame that acquires and presents every swapchain would remove the copy. It was not done because a covered window is given no frames, so the main window would wait behind it. Worth revisiting only with a measured cost, and with an answer for the covered window."""
+author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
+severity = 4
+state = "open"
+created_at = "2026-12-14T17:39:02.532600241Z"
+updated_at = "2026-12-14T17:39:02.532619487Z"

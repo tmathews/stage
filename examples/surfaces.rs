@@ -19,7 +19,8 @@ use stage::math::{Mat4, Quat, Vec3};
 use stage::model;
 use stage::scene::{self, Instance, Light, ModelId, Scene3d};
 use stage::{
-    Clock, Config, Draw, Engine, Filter, Fit, Label, Stage, SurfaceDesc, SurfaceId, Vfs, Window,
+    Clock, Config, Draw, Engine, Filter, Fit, Label, Shade, Stage, SurfaceDesc, SurfaceId, Vfs,
+    Window,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -189,6 +190,9 @@ fn main() -> ExitCode {
         let second = window.add_window("Stage Surfaces: Second", SECOND, &mut stage)?;
         // As a sender would: its pixels come back a frame or two behind.
         window.read_surface(second, true);
+        // Its own effect: the window's frame is left as drawn.
+        let vignette = stage.material("shaders/vignette.spv")?;
+        stage.set_surface_post(second, vec![Shade::new(vignette, &[0.9])]);
         Ok((window, second))
     });
     let (mut window, second) = match added {

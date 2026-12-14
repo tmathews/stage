@@ -1285,7 +1285,7 @@ pub struct Window {
     /// The frame the script started on: its frame 0.
     script_start: u64,
     /// A picture asked for this frame, saved once it's drawn.
-    shot: Option<(PathBuf, SurfaceId)>,
+    shots: std::collections::VecDeque<(PathBuf, SurfaceId)>,
     frames: u64,
     /// Gamepads, for a real window; a headless run's come from its script.
     pads: Option<crate::gamepad::Pads>,
@@ -1492,7 +1492,7 @@ impl Window {
             quit: config.quit,
             script: None,
             script_start: 0,
-            shot: None,
+            shots: Default::default(),
             frames: 0,
             pads: None,
             fonts: Some(crate::text::spawn_fallback_loader()),
@@ -1758,12 +1758,12 @@ impl Window {
                             }
                         }
                     }
-                    Step::Shot(path, of) => self.shot = Some((path.clone(), *of)),
+                    Step::Shot(path, of) => self.shots.push_back((path.clone(), *of)),
                     Step::Quit => stage.quit = true,
                 }
             }
             // A headless run has no one to close it.
-            if headless && script.finished() && self.shot.is_none() {
+            if headless && script.finished() && self.shots.is_empty() {
                 stage.quit = true;
             }
         }
@@ -2148,8 +2148,11 @@ impl Window {
                 &self.gfx,
                 &self.renderer,
             )?;
-            // Post effects are the window's.
-            let post: &[crate::Shade] = if me.is_none() { &stage.post } else { &[] };
+            // Each surface has its own post effects.
+            let post: &[crate::Shade] = match me {
+                None => &stage.post,
+                Some(i) => stage.surface_post.get(i).map_or(&[], |p| p),
+            };
             let post_keys: &[LayerKey] = if post.is_empty() {
                 &[]
             } else {
@@ -2414,7 +2417,8 @@ impl Window {
             }
             Ok(())
         };
-        let shot = self.shot.take();
+        // One a frame: shots asked for together come out on frames in a row.
+        let shot = self.shots.pop_front();
         let window_shot = shot.as_ref().filter(|(_, of)| *of == SurfaceId::MAIN);
         match &self.backend {
             Backend::Wayland { .. } => {

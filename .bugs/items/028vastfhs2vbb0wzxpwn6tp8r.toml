@@ -1,12 +1,17 @@
 id = "028vastfhs2vbb0wzxpwn6tp8r"
 kind = "todo"
-title = "Further windows: fullscreen, cursor shapes, post effects"
+title = "Further windows: fullscreen and cursor shapes"
 description = """
-A further window follows its size and scale and shares the seat, and that is all. It cannot be made fullscreen, the cursor shape is the main window's, and post effects and the status line apply to the main window only.
+A further window follows its size and scale and shares the seat. It cannot be made fullscreen, and the cursor shape is the main window's.
 
 Each needs the per-window state that the main window keeps for itself to be kept per window."""
 author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
 severity = 4
 state = "open"
 created_at = "2026-12-14T14:25:21.114590808Z"
-updated_at = "2026-12-14T14:25:21.114611548Z"
+updated_at = "2026-12-14T17:39:02.528211965Z"
+
+[[notes]]
+timestamp = "2026-12-14T17:39:02.528211243Z"
+author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
+body = "Post effects are now set per surface, so that part is done. The status line stays on the main window on purpose, so it never reaches a streamed view."

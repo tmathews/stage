@@ -1,0 +1,12 @@
+id = "634n3p272n3nx99v76mqr4q6km"
+kind = "todo"
+title = "Use a surface's picture wherever an image can be used"
+description = """
+A further surface can be shown inside another only as a box with an alpha. It cannot be a sprite with rotation or tint, a material's second texture, or a texture on a 3D model, which is what a screen inside the world needs.
+
+An image lives in the atlas and keeps its pixels. A surface's picture is redrawn each frame and rebuilt on resize, so the sprite, material and 3D paths each need to accept a render target as well as an atlas image. Surfaces would also need drawing in dependency order, since today every further surface draws before the window and none can show another reliably."""
+author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
+severity = 3
+state = "open"
+created_at = "2026-12-14T17:39:02.530032883Z"
+updated_at = "2026-12-14T17:39:02.530064833Z"

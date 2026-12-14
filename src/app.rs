@@ -254,8 +254,15 @@ pub trait Engine<A> {
     /// Load a material: a SPIR-V fragment shader in the app's files (see
     /// `shaders/blur.frag` for what it's given). Once per name.
     fn material(&mut self, name: &str) -> Result<Material, String>;
-    /// Full-screen effects run over each frame in order, until replaced.
-    fn set_post(&mut self, effects: Vec<Shade>);
+    /// Full-screen effects run over each of the window's frames in order,
+    /// until replaced.
+    fn set_post(&mut self, effects: Vec<Shade>) {
+        self.set_surface_post(SurfaceId::MAIN, effects);
+    }
+    /// [`set_post`](Self::set_post) for any surface. Each has its own
+    /// effects, so a second screen or a streamed view is not given the
+    /// window's. Ignored for a surface that isn't there.
+    fn set_surface_post(&mut self, surface: SurfaceId, effects: Vec<Shade>);
 
     /// Load a glTF model (`.glb`, or `.gltf` with its files beside it) from
     /// the app's files, once per name.
@@ -313,8 +320,10 @@ pub struct Stage<A> {
     /// Materials by name, and the shaders not yet given to the renderer.
     materials: HashMap<String, Material>,
     pub(crate) shaders: Vec<Vec<u8>>,
-    /// Effects over the whole frame.
+    /// Effects over the window's whole frame.
     pub(crate) post: Vec<Shade>,
+    /// Each further surface's effects, by its id less one.
+    pub(crate) surface_post: Vec<Vec<Shade>>,
     /// Models by the order they were added, and loaded ones by name.
     pub(crate) models: Vec<Arc<Model>>,
     model_names: HashMap<String, ModelId>,
@@ -414,6 +423,7 @@ impl<A: Copy + Eq + Hash> Stage<A> {
             last_scene: None,
             surface: SurfaceId::MAIN,
             surface_sizes: Vec::new(),
+            surface_post: Vec::new(),
             draws3d: Vec::new(),
             rumbles: Vec::new(),
             motion: [false; crate::input::MAX_PADS],
@@ -878,8 +888,18 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
         Ok(m)
     }
 
-    fn set_post(&mut self, effects: Vec<Shade>) {
-        self.post = effects;
+    fn set_surface_post(&mut self, surface: SurfaceId, effects: Vec<Shade>) {
+        match surface.0.checked_sub(1) {
+            None => self.post = effects,
+            Some(i) if (i as usize) < self.surface_sizes.len() => {
+                let i = i as usize;
+                if self.surface_post.len() <= i {
+                    self.surface_post.resize_with(i + 1, Vec::new);
+                }
+                self.surface_post[i] = effects;
+            }
+            Some(_) => {}
+        }
     }
 
     fn model(&mut self, name: &str) -> Result<ModelId, String> {
