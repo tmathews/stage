@@ -20,7 +20,7 @@ That opens a window with a box that the arrow keys, WASD or a gamepad move.
 | --- | --- |
 | `hello` | The smallest app: actions, input and a frame loop |
 | `showcase2d` | Sprites, materials, layers, labels and a following camera |
-| `showcase3d` | Lit, skinned and blended models under a 2D HUD |
+| `showcase3d` | Lit, skinned and blended models under a 2D HUD, with a sound placed in the scene |
 | `pads` | Every pad's buttons, sticks, touches, cursors and motion, with rumble |
 | `surfaces` | A second surface in a window of its own, also shown in the main one and read back |
 
@@ -38,7 +38,7 @@ clips or those in a second file named after it.
 | Images | Loading in the background without hitches, mipmaps, BC7 textures, freeing |
 | Text | Shaping, fonts, CJK and emoji fallback, wrapping, fit to box, reveal, readings, measuring |
 | 3D | glTF models, skeletal animation, morph targets, one light, cameras |
-| Sound | A real-time mixer with buses, fades and streamed music |
+| Sound | A real-time mixer with buses, fades and streamed music; sounds placed in the world, changed as they play, or made by the app |
 | Files | Folders and packs read by name, loose files overriding packs |
 | Saves | Per-user folders, crash-safe writes, versioned settings |
 | Time | Frame time, fixed ticks, a game clock that pauses while hidden |
@@ -71,6 +71,7 @@ Vulkan.
 | [Images](docs/images.md) | Loading images, and why it never stalls a frame |
 | [Input](docs/input.md) | Players, their bindings and profiles, and pointers |
 | [Shaders](docs/shaders.md) | Building the engine's shaders, and writing materials |
+| [Sound](docs/sound.md) | Playing, placing and making sounds, and why changes never click |
 | [Surfaces](docs/surfaces.md) | Drawing a frame to more than one place, and reading pixels back |
 | [Testing](docs/testing.md) | Running Stage's own tests, and what they need |
 | [Text](docs/text.md) | Fonts, labels, and measuring text as it draws |

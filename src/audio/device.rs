@@ -20,6 +20,7 @@ pub(super) fn spawn(
     volume: f32,
     cmds: Consumer<Cmd>,
     garbage: (rtrb::Producer<Garbage>, Consumer<Garbage>),
+    ended: rtrb::Producer<u64>,
     rate: Rate,
     quit: Receiver<()>,
 ) {
@@ -27,7 +28,7 @@ pub(super) fn spawn(
         .name("audio-device".into())
         .spawn(move || {
             let (garbage_in, mut garbage_out) = garbage;
-            let stream = match open(volume, cmds, garbage_in, &rate) {
+            let stream = match open(volume, cmds, garbage_in, ended, &rate) {
                 Ok(s) => s,
                 Err(e) => {
                     crate::log_w!("Audio", "no output: {e}");
@@ -53,6 +54,7 @@ fn open(
     volume: f32,
     cmds: Consumer<Cmd>,
     garbage: rtrb::Producer<Garbage>,
+    ended: rtrb::Producer<u64>,
     rate: &Rate,
 ) -> Result<cpal::Stream, String> {
     let device = cpal::default_host()
@@ -60,7 +62,7 @@ fn open(
         .ok_or("no output device")?;
     let supported = device.default_output_config().map_err(|e| e.to_string())?;
     let config = supported.config();
-    let mixer = Mixer::new(config.sample_rate, volume, cmds, garbage);
+    let mixer = Mixer::new(config.sample_rate, volume, cmds, garbage, ended);
     let stream = match supported.sample_format() {
         SampleFormat::F32 => build::<f32>(&device, &config, mixer),
         SampleFormat::I16 => build::<i16>(&device, &config, mixer),

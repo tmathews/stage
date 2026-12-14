@@ -9,12 +9,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::audio::{Audio, Bus, Play, SoundHandle, SoundSource};
+use crate::audio::{Audio, Bus, Emitter, Listener, Play, SoundHandle, SoundSource};
 use crate::clock::{self, GameClock};
 use crate::images::{AlphaMask, Bitmap, Image, ImageOptions, ImageStats, Images};
 use crate::input::{
     DeviceState, InputMap, Key, Origin, PadChoice, Player, Pointer, PointerChoice, State,
 };
+use crate::math::Vec3;
 use crate::model::Model;
 use crate::scene::{Instance, ModelId, Scene3d};
 use crate::shape::{FontId, FontMetrics, Shaper, TextLayout, Weight};
@@ -177,6 +178,24 @@ pub trait Engine<A> {
     /// Play a sound with a bus, volume, pan, rate or looping: the handle
     /// stops it or changes its volume.
     fn play(&mut self, name: &str, opts: Play) -> Result<SoundHandle, String>;
+    /// Play a sound at a place in the world. How loud it is in each ear
+    /// and its pitch as it moves follow where it and the listener are; its
+    /// options' pan is ignored.
+    fn play_at(&mut self, name: &str, opts: Play, emitter: Emitter) -> Result<SoundHandle, String>;
+    /// Move a placed sound: where it is now, and how fast it is moving,
+    /// which is what shifts its pitch.
+    fn move_sound(&mut self, sound: SoundHandle, position: Vec3, velocity: Vec3);
+    /// Say where the world's sounds are heard from: usually the camera,
+    /// each frame it moves.
+    fn listen(&mut self, listener: Listener);
+    /// Move a sound's volume to `volume` over `fade` seconds.
+    fn set_sound_volume(&mut self, sound: SoundHandle, volume: f32, fade: f32);
+    /// Move a sound's balance to `pan`, -1.0 (left only) to 1.0 (right
+    /// only), over `fade` seconds. A placed sound's place decides instead.
+    fn set_sound_pan(&mut self, sound: SoundHandle, pan: f32, fade: f32);
+    /// Move a sound's speed, and so its pitch, to `rate` over `fade`
+    /// seconds: 2.0 is an octave up.
+    fn set_sound_rate(&mut self, sound: SoundHandle, rate: f32, fade: f32);
     /// Stop a sound, fading out over `fade` seconds.
     fn stop(&mut self, sound: SoundHandle, fade: f32);
     /// Loop music from the audio folder, crossfading from what's playing
@@ -466,6 +485,11 @@ impl<A: Copy + Eq + Hash> Stage<A> {
     /// app's loop calls it after every tick.
     pub fn end_tick(&mut self) {
         self.devices.end_tick();
+        // Placed sounds are heard again from where things are now, gliding
+        // there over about two ticks so no tick's change is a step.
+        if let Some(audio) = &mut self.audio {
+            audio.update(1.0 / 30.0);
+        }
         // Each pad's cursors move at the speed of the player who reads it,
         // inside the app's space.
         let pointers = &mut self.devices.pointers;
@@ -492,6 +516,23 @@ impl<A: Copy + Eq + Hash> Stage<A> {
     /// The pad slots a player reads: none for a player that isn't there.
     fn slots(&self, player: usize) -> std::ops::Range<usize> {
         self.players.get(player).map_or(0..0, Player::slots)
+    }
+
+    /// Where a sound's samples come from, or `None` when running silently.
+    /// Decoded sounds are kept by name; only a first play reads the file,
+    /// on the decode thread. A missing file still fails here.
+    fn sound_source(&self, name: &str) -> Result<Option<SoundSource>, String> {
+        let Some(audio) = &self.audio else {
+            return Ok(None);
+        };
+        let path = self.audio_path(name);
+        if audio.has(name) {
+            Ok(Some(SoundSource::Bytes(Arc::from([]))))
+        } else if self.vfs.exists(&path) {
+            Ok(Some(SoundSource::File(self.vfs.clone(), path)))
+        } else {
+            Err(format!("{path}: not found"))
+        }
     }
 
     fn audio_path(&self, name: &str) -> String {
@@ -693,20 +734,49 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
     }
 
     fn play(&mut self, name: &str, opts: Play) -> Result<SoundHandle, String> {
-        let path = self.audio_path(name);
-        let Some(audio) = &mut self.audio else {
-            return Ok(SoundHandle::default());
-        };
-        // Decoded sounds are kept by name; only a first play reads the
-        // file, on the decode thread. A missing file still fails here.
-        let source = if audio.is_loaded(name) {
-            SoundSource::Bytes(Arc::from([]))
-        } else if self.vfs.exists(&path) {
-            SoundSource::File(self.vfs.clone(), path)
-        } else {
-            return Err(format!("{path}: not found"));
-        };
-        Ok(audio.play(name, source, opts))
+        let source = self.sound_source(name)?;
+        Ok(match (&mut self.audio, source) {
+            (Some(audio), Some(source)) => audio.play(name, source, opts),
+            _ => SoundHandle::default(),
+        })
+    }
+
+    fn play_at(&mut self, name: &str, opts: Play, emitter: Emitter) -> Result<SoundHandle, String> {
+        let source = self.sound_source(name)?;
+        Ok(match (&mut self.audio, source) {
+            (Some(audio), Some(source)) => audio.play_at(name, source, opts, emitter),
+            _ => SoundHandle::default(),
+        })
+    }
+
+    fn move_sound(&mut self, sound: SoundHandle, position: Vec3, velocity: Vec3) {
+        if let Some(audio) = &mut self.audio {
+            audio.move_sound(sound, position, velocity);
+        }
+    }
+
+    fn listen(&mut self, listener: Listener) {
+        if let Some(audio) = &mut self.audio {
+            audio.listen(listener);
+        }
+    }
+
+    fn set_sound_volume(&mut self, sound: SoundHandle, volume: f32, fade: f32) {
+        if let Some(audio) = &mut self.audio {
+            audio.set_sound_volume(sound, volume, fade);
+        }
+    }
+
+    fn set_sound_pan(&mut self, sound: SoundHandle, pan: f32, fade: f32) {
+        if let Some(audio) = &mut self.audio {
+            audio.set_sound_pan(sound, pan, fade);
+        }
+    }
+
+    fn set_sound_rate(&mut self, sound: SoundHandle, rate: f32, fade: f32) {
+        if let Some(audio) = &mut self.audio {
+            audio.set_sound_rate(sound, rate, fade);
+        }
     }
 
     fn stop(&mut self, sound: SoundHandle, fade: f32) {

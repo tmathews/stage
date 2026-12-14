@@ -1,5 +1,6 @@
 //! 3D in a Stage app: an orbit camera over a ground plane and a few
-//! shapes, lit by one light, with a 2D HUD drawn over the top.
+//! shapes, lit by one light, with a 2D HUD drawn over the top. The ball
+//! hums, and the hum is heard from where the ball is.
 //!
 //! Name a `.glb` file to show it in the middle; it plays its first
 //! animation, or the first one in a second `.glb` named after it whose clips
@@ -20,7 +21,10 @@ use stage::input::{InputMap, Key, Stick};
 use stage::math::{Mat4, Quat, Vec3};
 use stage::model::{self, Animator, Model, MorphWeights};
 use stage::scene::{self, Instance, Light, ModelId, Scene3d};
-use stage::{Clock, Config, Draw, Engine, Filter, Fit, Label, Stage, Vfs, Window};
+use stage::{
+    Clock, Config, Draw, Emitter, Engine, Filter, Fit, Label, Listener, Play, SoundHandle, Stage,
+    Vfs, Window,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Action {
@@ -70,6 +74,32 @@ struct Scene {
     character: Option<Character>,
     orbit: OrbitCamera,
     time: f32,
+    /// The ball's hum, which is heard from where the ball is.
+    hum: SoundHandle,
+}
+
+/// Where the ball is at `time`, and how fast it is moving.
+fn ball_at(time: f32) -> (Vec3, Vec3) {
+    let wave = (time * 2.0).sin();
+    let rising = (time * 2.0).cos() * 2.0 * 0.8 * wave.signum();
+    (
+        Vec3::new(2.2, 0.6 + wave.abs() * 0.8, -0.5),
+        Vec3::new(0.0, rising, 0.0),
+    )
+}
+
+/// A second of a low hum that swells twice, made here: the example ships
+/// no sound files.
+fn hum() -> Vec<f32> {
+    let rate = 22050.0;
+    let tau = std::f32::consts::TAU;
+    (0..22050)
+        .map(|i| {
+            let t = i as f32 / rate;
+            let swell = 0.6 + 0.4 * (t * tau * 2.0).sin();
+            (t * tau * 220.0).sin() * swell * 0.5
+        })
+        .collect()
 }
 
 /// The model named on the command line, with clips from a second file.
@@ -141,6 +171,22 @@ impl Scene {
             character: character(engine, files)?,
             orbit,
             time: 0.0,
+            hum: {
+                if let Some(audio) = &mut engine.audio {
+                    audio.load_samples("hum", 22050, 1, &hum());
+                }
+                let looped = Play {
+                    looped: true,
+                    volume: 0.6,
+                    ..Play::default()
+                };
+                let place = Emitter {
+                    near: 2.0,
+                    far: 30.0,
+                    ..Emitter::at(ball_at(0.0).0)
+                };
+                engine.play_at("hum", looped, place)?
+            },
         })
     }
 
@@ -148,6 +194,11 @@ impl Scene {
         self.time += dt;
         let [x, y] = engine.stick(0, Action::Orbit);
         self.orbit.rotate(-x * 1.5 * dt, -y * 1.0 * dt);
+        // The hum follows the ball, and is heard from the camera: orbit
+        // round, and it crosses from one ear to the other.
+        let (at, moving) = ball_at(self.time);
+        engine.move_sound(self.hum, at, moving);
+        engine.listen(Listener::from(&self.orbit.camera()));
         if let Some(c) = &mut self.character {
             if let Some(a) = &mut c.animator {
                 a.update(dt);
@@ -167,10 +218,9 @@ impl Scene {
             self.cube,
             Mat4::from_rotation_translation(spin, Vec3::new(-2.2, 0.5, 0.5)),
         ));
-        let bob = 0.6 + (self.time * 2.0).sin().abs() * 0.8;
         engine.draw3d(Instance::new(
             self.ball,
-            Mat4::from_translation(Vec3::new(2.2, bob, -0.5)),
+            Mat4::from_translation(ball_at(self.time).0),
         ));
         // Translucent: drawn after the opaque shapes, depth-tested.
         engine.draw3d(Instance::new(

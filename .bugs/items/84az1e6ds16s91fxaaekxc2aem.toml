@@ -1,0 +1,12 @@
+id = "84az1e6ds16s91fxaaekxc2aem"
+kind = "todo"
+title = "Sound: height and front against back, surround output"
+description = """
+A placed sound is worked out as two gains and a speed, so it is plain stereo: nothing tells a sound above from one below, or ahead from behind. Output beyond two channels is silent on the extra ones.
+
+Both want the mixer to place sounds itself, per ear or per speaker, from sounds kept as one channel. Clips are decoded to stereo today, with one-channel files copied to both ears, so keeping them as one channel is the first step."""
+author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
+severity = 4
+state = "open"
+created_at = "2026-12-14T14:31:40.932079081Z"
+updated_at = "2026-12-14T14:31:40.932095062Z"

@@ -29,6 +29,30 @@ pub(super) enum Cmd {
         id: u64,
         clip: Arc<Clip>,
         opts: Play,
+        /// For a sound with a place in the world: the left and right gains
+        /// it starts at, in place of its options' pan. It also says when
+        /// it ends, since the control side keeps placing it until then.
+        placed: Option<(f32, f32)>,
+    },
+    /// Move a sound's left and right gains to these over `fade` seconds.
+    Gains {
+        id: u64,
+        left: f32,
+        right: f32,
+        fade: f32,
+    },
+    /// Move a sound's playback speed to `rate` over `fade` seconds.
+    Rate {
+        id: u64,
+        rate: f32,
+        fade: f32,
+    },
+    /// Start mixing samples the app feeds through a ring.
+    Feed {
+        id: u64,
+        ring: Consumer<f32>,
+        bus: Bus,
+        volume: f32,
     },
     Stop {
         id: u64,
@@ -117,15 +141,36 @@ struct Voice {
     clip: Option<Arc<Clip>>,
     /// Position in frames, fractional for pitch changes.
     pos: f64,
-    rate: f64,
+    /// Ramped like the gains: a sound that moves changes all three many
+    /// times a second, and a stepped gain clicks.
+    rate: Ramp,
     bus: Bus,
-    left: f32,
-    right: f32,
+    left: Ramp,
+    right: Ramp,
     looped: bool,
     volume: Ramp,
     fade: Ramp,
     stopping: bool,
+    /// Tell the control side when it ends.
+    report: bool,
 }
+
+/// The left and right gains of a balance from -1 (left only) to 1 (right
+/// only): full on both at the centre.
+pub(super) fn balance(pan: f32) -> (f32, f32) {
+    let pan = pan.clamp(-1.0, 1.0);
+    ((1.0 - pan).min(1.0), (1.0 + pan).min(1.0))
+}
+
+/// Samples the app feeds, mixed on a bus until the app lets go of them.
+struct Fed {
+    id: u64,
+    bus: Bus,
+    stream: Stream,
+}
+
+/// App-fed streams that can sound at once.
+pub(super) const FEEDS: usize = 8;
 
 impl Voice {
     fn empty() -> Voice {
@@ -133,14 +178,15 @@ impl Voice {
             id: 0,
             clip: None,
             pos: 0.0,
-            rate: 1.0,
+            rate: Ramp::new(1.0),
             bus: Bus::Effects,
-            left: 1.0,
-            right: 1.0,
+            left: Ramp::new(1.0),
+            right: Ramp::new(1.0),
             looped: false,
             volume: Ramp::new(1.0),
             fade: Ramp::new(1.0),
             stopping: false,
+            report: false,
         }
     }
 
@@ -178,9 +224,9 @@ impl Voice {
             let r = data[i * 2 + 1] + (data[j * 2 + 1] - data[i * 2 + 1]) * t;
             let fade = self.fade.next();
             let gain = self.volume.next() * fade;
-            frame[0] += l * gain * self.left;
-            frame[1] += r * gain * self.right;
-            self.pos += self.rate;
+            frame[0] += l * gain * self.left.next();
+            frame[1] += r * gain * self.right.next();
+            self.pos += self.rate.next() as f64;
             if self.stopping && fade == 0.0 {
                 return false;
             }
@@ -230,7 +276,10 @@ pub struct Mixer {
     rate: u32,
     cmds: Consumer<Cmd>,
     garbage: Producer<Garbage>,
+    /// The ids of reporting voices that ended.
+    ended: Producer<u64>,
     voices: Box<[Voice]>,
+    feeds: Box<[Option<Fed>]>,
     music: Option<Stream>,
     outgoing: Option<Stream>,
     incoming: Option<(Stream, f32)>,
@@ -252,6 +301,7 @@ impl Mixer {
         volume: f32,
         cmds: Consumer<Cmd>,
         garbage: Producer<Garbage>,
+        ended: Producer<u64>,
     ) -> Mixer {
         let mut buses = [Ramp::new(1.0); 4];
         buses[Bus::Master as usize] = Ramp::new(volume);
@@ -259,7 +309,9 @@ impl Mixer {
             rate,
             cmds,
             garbage,
+            ended,
             voices: (0..VOICES).map(|_| Voice::empty()).collect(),
+            feeds: (0..FEEDS).map(|_| None).collect(),
             music: None,
             outgoing: None,
             incoming: None,
@@ -306,20 +358,66 @@ impl Mixer {
     fn commands(&mut self) {
         while let Ok(cmd) = self.cmds.pop() {
             match cmd {
-                Cmd::Play { id, clip, opts } => self.play(id, clip, opts),
+                Cmd::Play {
+                    id,
+                    clip,
+                    opts,
+                    placed,
+                } => self.play(id, clip, opts, placed),
                 Cmd::Stop { id, fade } => {
                     let frames = self.fade_frames(fade);
                     if let Some(v) = self.voice(id) {
                         v.stopping = true;
                         v.fade.set(0.0, frames);
+                    } else if let Some(f) = self.feed(id) {
+                        f.stream.stopping = true;
+                        f.stream.gain.set(0.0, frames);
                     }
                 }
                 Cmd::Volume { id, volume, fade } => {
                     let frames = self.fade_frames(fade);
                     if let Some(v) = self.voice(id) {
                         v.volume.set(volume.max(0.0), frames);
+                    } else if let Some(f) = self.feed(id).filter(|f| !f.stream.stopping) {
+                        f.stream.gain.set(volume.max(0.0), frames);
                     }
                 }
+                Cmd::Gains {
+                    id,
+                    left,
+                    right,
+                    fade,
+                } => {
+                    let frames = self.fade_frames(fade);
+                    if let Some(v) = self.voice(id) {
+                        v.left.set(left.max(0.0), frames);
+                        v.right.set(right.max(0.0), frames);
+                    }
+                }
+                Cmd::Rate { id, rate, fade } => {
+                    let frames = self.fade_frames(fade);
+                    if let Some(v) = self.voice(id) {
+                        v.rate.set(rate.max(0.0), frames);
+                    }
+                }
+                Cmd::Feed {
+                    id,
+                    ring,
+                    bus,
+                    volume,
+                } => match self.feeds.iter_mut().find(|f| f.is_none()) {
+                    Some(slot) => {
+                        let stream = Stream {
+                            ring,
+                            gain: Ramp::new(volume.max(0.0)),
+                            stopping: false,
+                        };
+                        *slot = Some(Fed { id, bus, stream });
+                    }
+                    // Every feed is taken: the app's writer finds its end
+                    // of the ring abandoned.
+                    None => self.discard(Garbage::Stream(ring)),
+                },
                 Cmd::Bus { bus, volume } => {
                     let frames = self.fade_frames(0.0);
                     self.buses[bus as usize].set(volume.max(0.0), frames);
@@ -362,24 +460,33 @@ impl Mixer {
             .find(|v| v.clip.is_some() && v.id == id)
     }
 
-    fn play(&mut self, id: u64, clip: Arc<Clip>, opts: Play) {
+    fn feed(&mut self, id: u64) -> Option<&mut Fed> {
+        self.feeds.iter_mut().flatten().find(|f| f.id == id)
+    }
+
+    fn play(&mut self, id: u64, clip: Arc<Clip>, opts: Play, placed: Option<(f32, f32)>) {
+        let report = placed.is_some();
         let Some(v) = self.voices.iter_mut().find(|v| v.clip.is_none()) else {
             self.discard(Garbage::Clip(clip));
+            if report {
+                let _ = self.ended.push(id);
+            }
             return;
         };
-        let pan = opts.pan.clamp(-1.0, 1.0);
+        let (left, right) = placed.unwrap_or_else(|| balance(opts.pan));
         *v = Voice {
             id,
             clip: Some(clip),
             pos: 0.0,
-            rate: opts.rate.max(0.0) as f64,
+            rate: Ramp::new(opts.rate.max(0.0)),
             bus: opts.bus,
-            left: (1.0 - pan).min(1.0),
-            right: (1.0 + pan).min(1.0),
+            left: Ramp::new(left.max(0.0)),
+            right: Ramp::new(right.max(0.0)),
             looped: opts.looped,
             volume: Ramp::new(opts.volume.max(0.0)),
             fade: Ramp::new(1.0),
             stopping: false,
+            report,
         };
     }
 
@@ -420,8 +527,36 @@ impl Mixer {
                 bus => &mut self.mix[bus as usize - 1][..out.len()],
             };
             if v.clip.is_some() && !v.render(target) {
+                let (id, report) = (v.id, v.report);
                 if let Some(clip) = v.clip.take() {
                     self.discard(Garbage::Clip(clip));
+                }
+                // A full ring only delays the control side forgetting it.
+                if report {
+                    let _ = self.ended.push(id);
+                }
+            }
+        }
+
+        // What the app feeds: silent while it has fed nothing, and gone
+        // once the app lets go and the last of it has played.
+        for slot in self.feeds.iter_mut() {
+            let Some(fed) = slot else {
+                continue;
+            };
+            if frozen[fed.bus as usize] {
+                continue;
+            }
+            let target = match fed.bus {
+                Bus::Master => &mut *out,
+                bus => &mut self.mix[bus as usize - 1][..out.len()],
+            };
+            if !fed.stream.render(target, &mut self.scratch) {
+                let fed = slot.take().unwrap();
+                if let Err(rtrb::PushError::Full(g)) =
+                    self.garbage.push(Garbage::Stream(fed.stream.ring))
+                {
+                    std::mem::forget(g);
                 }
             }
         }

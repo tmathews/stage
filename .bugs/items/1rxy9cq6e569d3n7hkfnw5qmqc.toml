@@ -1,0 +1,12 @@
+id = "1rxy9cq6e569d3n7hkfnw5qmqc"
+kind = "todo"
+title = "Sound: effects on a bus, and more than one listener"
+description = """
+No bus has an effect such as reverb or a filter, and there is one listener.
+
+Bus effects are a chain run over a bus's mix before it joins the master. Several listeners, for split screen, means hearing each placed sound from the nearest, or once per listener."""
+author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
+severity = 4
+state = "open"
+created_at = "2026-12-14T14:31:40.934639297Z"
+updated_at = "2026-12-14T14:31:40.934660627Z"

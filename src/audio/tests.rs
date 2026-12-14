@@ -342,3 +342,183 @@ fn music_streams_and_crossfades() {
     assert!(max_step(&out) < 1e-3, "fade out stepped");
     assert!(out[4800..].iter().all(|&s| s == 0.0));
 }
+
+/// Render `frames` frames, returning the left and right channels.
+fn render_stereo(mixer: &mut Mixer, frames: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut out = vec![0.0; frames * 2];
+    COUNTING.with(|c| c.set(true));
+    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    mixer.process(&mut out);
+    let after = ALLOCATIONS.load(Ordering::Relaxed);
+    COUNTING.with(|c| c.set(false));
+    assert_eq!(before, after, "the mixer allocated or freed");
+    out.chunks_exact(2).map(|f| (f[0], f[1])).unzip()
+}
+
+/// A looping level to place and move.
+fn looping(value: f32) -> (Audio, Mixer, Arc<[u8]>, Play) {
+    let a = level(value, 4800);
+    let (audio, mixer) = loaded(&[("a.wav", a.clone())]);
+    let looped = Play {
+        looped: true,
+        ..Play::default()
+    };
+    (audio, mixer, a, looped)
+}
+
+#[test]
+fn a_pan_change_glides_without_a_step() {
+    let (mut audio, mut mixer, a, looped) = looping(0.5);
+    let sound = audio.play("a.wav", a, looped);
+    let (l, r) = render_stereo(&mut mixer, 480);
+    assert!(close(l[479], 0.5) && close(r[479], 0.5));
+    audio.set_sound_pan(sound, 1.0, 0.1);
+    let (l, r) = render_stereo(&mut mixer, 9600);
+    assert!(max_step(&l) < 1e-3, "the pan stepped");
+    assert!(close(l[2400], 0.25), "halfway there: {}", l[2400]);
+    assert_eq!(l[9599], 0.0);
+    assert!(r.iter().all(|&s| close(s, 0.5)), "the near ear changed");
+    // Asked for at once, it still takes the moment that keeps it quiet.
+    audio.set_sound_pan(sound, -1.0, 0.0);
+    let (l, r) = render_stereo(&mut mixer, 4800);
+    assert!(max_step(&l) < 0.01 && max_step(&r) < 0.01);
+    assert!(close(l[4799], 0.5) && r[4799] == 0.0);
+}
+
+#[test]
+fn a_rate_change_glides_to_the_new_pitch() {
+    // A rising line: how fast its samples climb is how fast it plays.
+    let ramp: Vec<i16> = (0..24000).map(|i| i as i16).collect();
+    let a = wav(RATE, 1, &ramp);
+    let (mut audio, mut mixer) = loaded(&[("a.wav", a.clone())]);
+    let sound = audio.play("a.wav", a, Play::default());
+    let out = render(&mut mixer, 480);
+    let climb = out[400] - out[399];
+    audio.set_sound_rate(sound, 2.0, 0.05);
+    let out = render(&mut mixer, 4800);
+    let twice = (out[4700] - out[4699]) / climb;
+    assert!((twice - 2.0).abs() < 0.02, "not twice as fast: {twice}");
+    let mid = (out[1200] - out[1199]) / climb;
+    assert!(mid > 1.2 && mid < 1.8, "no glide: {mid}");
+}
+
+#[test]
+fn a_placed_sound_is_in_the_ear_it_is_beside_and_follows_as_it_moves() {
+    let (mut audio, mut mixer, a, looped) = looping(0.5);
+    let right = Emitter::at(Vec3::new(1.0, 0.0, 0.0));
+    let sound = audio.play_at("a.wav", a, looped, right);
+    let (l, r) = render_stereo(&mut mixer, 480);
+    assert!(l.iter().all(|&s| s == 0.0), "it began in the middle");
+    assert!(close(r[479], 0.5));
+    // Across to the other side, and twice as far off.
+    audio.move_sound(sound, Vec3::new(-2.0, 0.0, 0.0), Vec3::ZERO);
+    audio.update(0.05);
+    let (l, r) = render_stereo(&mut mixer, 4800);
+    assert!(max_step(&l) < 1e-3 && max_step(&r) < 1e-3, "it jumped");
+    assert!(r[4799] == 0.0, "{}", r[4799]);
+    let reach = (50.0 - 2.0) / 49.0;
+    assert!(close(l[4799], 0.5 * 0.5 * reach), "{}", l[4799]);
+    // Its place decides its balance; a pan asked for is ignored.
+    audio.set_sound_pan(sound, 1.0, 0.0);
+    let (_, r) = render_stereo(&mut mixer, 2400);
+    assert!(r.iter().all(|&s| s == 0.0));
+    // Turn the listener round, and it is on the right again.
+    audio.listen(Listener {
+        forward: Vec3::Z,
+        ..Listener::default()
+    });
+    audio.update(0.0);
+    let (l, r) = render_stereo(&mut mixer, 2400);
+    assert!(l[2399] == 0.0 && r[2399] > 0.2);
+}
+
+#[test]
+fn a_sound_coming_closer_plays_higher() {
+    let ramp: Vec<i16> = (0..24000).map(|i| i as i16).collect();
+    let a = wav(RATE, 1, &ramp);
+    let (mut audio, mut mixer) = loaded(&[("a.wav", a.clone())]);
+    // Near enough to be at full volume either way.
+    let ahead = Emitter {
+        near: 100.0,
+        far: 1000.0,
+        ..Emitter::at(Vec3::new(0.0, 0.0, -10.0))
+    };
+    let still = audio.play_at("a.wav", a.clone(), Play::default(), ahead);
+    let out = render(&mut mixer, 480);
+    let climb = out[400] - out[399];
+    audio.stop(still, 0.0);
+    render(&mut mixer, 4800);
+    // Towards the listener at a tenth of the speed of sound.
+    let closing = Emitter {
+        velocity: Vec3::new(0.0, 0.0, SPEED_OF_SOUND / 10.0),
+        ..ahead
+    };
+    audio.play_at("a.wav", a, Play::default(), closing);
+    let out = render(&mut mixer, 480);
+    let faster = (out[400] - out[399]) / climb;
+    assert!((faster - 1.0 / 0.9).abs() < 0.02, "{faster}");
+}
+
+#[test]
+fn a_placed_sound_that_ends_is_forgotten() {
+    let a = level(0.5, 480);
+    let (mut audio, mut mixer) = loaded(&[("a.wav", a.clone())]);
+    let place = Emitter::at(Vec3::ZERO);
+    audio.play_at("a.wav", a.clone(), Play::default(), place);
+    let stopped = audio.play_at("a.wav", a, Play::default(), place);
+    audio.update(0.0);
+    assert_eq!(audio.placed.len(), 2);
+    audio.stop(stopped, 0.0);
+    render(&mut mixer, 4800);
+    audio.update(0.0);
+    assert!(audio.placed.is_empty(), "ended sounds were still placed");
+}
+
+#[test]
+fn a_fed_stream_plays_what_it_is_given_and_is_silent_when_starved() {
+    let (mut audio, mut mixer) = Audio::offline(RATE, 1.0);
+    assert_eq!(audio.rate(), Some(RATE));
+    let (sound, mut writer) = audio.stream(Bus::Effects, 1.0);
+    let (l, _) = render_stereo(&mut mixer, 240);
+    assert!(l.iter().all(|&s| s == 0.0), "nothing fed, yet it sounded");
+    // A hundred frames, the left ear only; an odd sample is left over.
+    let frames: Vec<f32> = (0..201).map(|i| [0.25, 0.0][i % 2]).collect();
+    assert_eq!(writer.write(&frames), 200);
+    let (l, r) = render_stereo(&mut mixer, 240);
+    assert!(l[..100].iter().all(|&s| close(s, 0.25)));
+    assert!(
+        l[100..].iter().all(|&s| s == 0.0),
+        "starved, yet it sounded"
+    );
+    assert!(r.iter().all(|&s| s == 0.0), "the channels swapped");
+    // Its volume is a sound's volume, and stopping it lets go of it.
+    audio.set_sound_volume(sound, 0.5, 0.0);
+    render(&mut mixer, 4800);
+    writer.write(&frames[..200]);
+    let (l, _) = render_stereo(&mut mixer, 100);
+    assert!(close(l[50], 0.125), "{}", l[50]);
+    audio.stop(sound, 0.0);
+    render(&mut mixer, 4800);
+    audio.update(0.0);
+    assert!(writer.ended());
+    // Its place is free for another.
+    for _ in 0..mixer::FEEDS {
+        let (_, mut w) = audio.stream(Bus::Master, 1.0);
+        assert_eq!(w.write(&[0.5, 0.5]), 2);
+        let (l, _) = render_stereo(&mut mixer, 4);
+        assert!(close(l[0], 0.5));
+    }
+}
+
+#[test]
+fn samples_an_app_made_play_like_a_file() {
+    let (mut audio, mut mixer) = Audio::offline(RATE, 1.0);
+    // A tenth of a second at half the output's rate, one channel.
+    audio.load_samples("made", RATE / 2, 1, &vec![0.5; 2400]);
+    wait_loaded(&audio, "made");
+    audio.play("made", Vec::new(), Play::default());
+    let (l, r) = render_stereo(&mut mixer, 9600);
+    assert!(l[100..4700].iter().all(|&s| close(s, 0.5)), "not resampled");
+    assert!(close(r[2400], 0.5), "one channel reaches both ears");
+    assert!(l[4900..].iter().all(|&s| s == 0.0), "it ran on");
+}

@@ -109,7 +109,10 @@ pub use app::{
     Mesh2d, MeshVertex, RoundRect, Ruby, Shade, Sprite, Stage, Status, SurfaceId, View2d,
     MATERIAL_PARAMS, MAX_UI_SCALE, MIN_UI_SCALE,
 };
-pub use audio::{Audio, Bus, Mixer, Play, SoundHandle, SoundSource};
+pub use audio::{
+    Audio, Bus, Emitter, Listener, Mixer, Play, SoundHandle, SoundSource, SoundWriter,
+    SPEED_OF_SOUND,
+};
 pub use clock::{Clock, FixedStep, GameClock};
 pub use cursor::Cursor;
 pub use images::{Alpha, AlphaMask, Bitmap, Image, ImageOptions, ImageStats, Images};

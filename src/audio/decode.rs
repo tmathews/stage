@@ -161,6 +161,24 @@ fn hermite([a, b, c, d]: [f32; 4], t: f32) -> f32 {
     ((c3 * t + c2) * t + c1) * t + b
 }
 
+/// Samples an app made, as interleaved stereo at `to`: one channel is put
+/// in both ears, and channels past the second are dropped.
+pub(super) fn from_samples(samples: &[f32], channels: u16, from: u32, to: u32) -> Box<[f32]> {
+    let frames: Vec<[f32; 2]> = match channels {
+        0 => Vec::new(),
+        1 => samples.iter().map(|&s| [s, s]).collect(),
+        n => samples
+            .chunks_exact(n as usize)
+            .map(|f| [f[0], f[1]])
+            .collect(),
+    };
+    let mut resampler = Resampler::new(from, to);
+    let mut out = Vec::new();
+    resampler.push(&frames, &mut out);
+    resampler.finish(&mut out);
+    out.into_boxed_slice()
+}
+
 /// Decode a whole sound to interleaved stereo at `rate`.
 pub(super) fn decode(name: &str, bytes: Arc<[u8]>, rate: u32) -> Result<Box<[f32]>, String> {
     let mut decoder = Decoder::open(name, bytes)?;

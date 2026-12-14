@@ -7,11 +7,19 @@
 //! file those threads read, so a large file never stalls the frame.
 //!
 //! Every voice plays through a [`Bus`]: its own volume, then the bus's, then
-//! the master volume. Volume changes ramp so they don't click.
+//! the master volume. A playing sound's volume, balance and speed can each
+//! change, and every change ramps so it doesn't click.
+//!
+//! A sound can have a place in the world ([`Emitter`]) heard by a
+//! [`Listener`]. That is worked out here, on the control side, as gains and
+//! a speed the mixer is told: the mixer itself knows nothing of places. An
+//! app can also make its own sound, as samples played by name or as a
+//! stream it feeds through a [`SoundWriter`].
 
 mod decode;
 mod device;
 mod mixer;
+mod space;
 #[cfg(test)]
 mod tests;
 
@@ -23,6 +31,9 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use crate::vfs::Vfs;
 
 pub use mixer::Mixer;
+pub use space::{Emitter, Listener, SPEED_OF_SOUND};
+
+use crate::math::Vec3;
 use mixer::{Cmd, Garbage};
 
 /// A group of voices sharing a volume. Every bus feeds [`Bus::Master`].
@@ -100,6 +111,12 @@ pub enum SoundSource {
     Bytes(Arc<[u8]>),
     /// A file, read by the thread that decodes it.
     File(Arc<Vfs>, String),
+    /// Samples the app made: `channels` interleaved, at `rate` a second.
+    Samples {
+        rate: u32,
+        channels: u16,
+        data: Arc<[f32]>,
+    },
 }
 
 impl SoundSource {
@@ -107,6 +124,7 @@ impl SoundSource {
         match self {
             SoundSource::Bytes(b) => Ok(b),
             SoundSource::File(vfs, path) => vfs.read(&path).map(Arc::from),
+            SoundSource::Samples { .. } => Err("samples are not a file to decode".into()),
         }
     }
 }
@@ -144,8 +162,55 @@ pub struct Audio {
     /// The track playing, so asking for it again does nothing.
     music: Option<String>,
     paused: bool,
+    /// The placed sounds that ended, from the mixer.
+    ended: Consumer<u64>,
+    /// Sounds with a place in the world, heard afresh every tick.
+    placed: HashMap<u64, Placed>,
+    listener: Listener,
+    /// How fast sound travels, in the world's units a second: what a
+    /// moving sound's pitch shifts by. Zero leaves pitch alone.
+    pub speed_of_sound: f32,
     /// Dropping it stops the device thread.
     _quit: Option<mpsc::Sender<()>>,
+}
+
+/// A sound with a place: where it is, and how it plays before its place
+/// is heard.
+struct Placed {
+    emitter: Emitter,
+    rate: f32,
+}
+
+/// The app's end of a stream of samples it makes itself: a synthesiser, a
+/// voice from the network, a video's sound. What it writes plays on the
+/// stream's bus. Dropping it ends the stream once what was written has
+/// played.
+pub struct SoundWriter {
+    ring: Producer<f32>,
+}
+
+impl SoundWriter {
+    /// Queue interleaved stereo samples at the output's rate
+    /// ([`Audio::rate`]), and return how many were taken: all of them,
+    /// unless the queue is full. A stream written too slowly goes silent
+    /// until more arrives, and never stalls the rest of the mix.
+    pub fn write(&mut self, stereo: &[f32]) -> usize {
+        // Whole frames only, so the channels never swap.
+        let even = self.ring.slots().min(stereo.len()) & !1;
+        let (taken, _) = self.ring.push_partial_slice(&stereo[..even]);
+        taken.len()
+    }
+
+    /// How many samples can be written now without any being left over.
+    pub fn space(&self) -> usize {
+        self.ring.slots() & !1
+    }
+
+    /// Whether the mixer has let go of the stream: it was stopped, or
+    /// there were too many at once.
+    pub fn ended(&self) -> bool {
+        self.ring.is_abandoned()
+    }
 }
 
 impl Audio {
@@ -156,14 +221,16 @@ impl Audio {
         let (cmds, cmds_out) = RingBuffer::new(mixer::COMMANDS);
         let rate = Rate::default();
         let (quit, quit_rx) = mpsc::channel();
+        let (ended_in, ended) = RingBuffer::new(mixer::VOICES * 4);
         device::spawn(
             volume,
             cmds_out,
             RingBuffer::new(mixer::GARBAGE),
+            ended_in,
             rate.clone(),
             quit_rx,
         );
-        Audio::control(cmds, None, rate, Some(quit))
+        Audio::control(cmds, None, ended, rate, Some(quit))
     }
 
     /// Audio with no device: the caller renders by calling
@@ -171,15 +238,18 @@ impl Audio {
     pub fn offline(rate: u32, volume: f32) -> (Audio, Mixer) {
         let (cmds, cmds_out) = RingBuffer::new(mixer::COMMANDS);
         let (garbage_in, garbage_out) = RingBuffer::new(mixer::GARBAGE);
-        let mixer = Mixer::new(rate, volume, cmds_out, garbage_in);
+        let (ended_in, ended) = RingBuffer::new(mixer::VOICES * 4);
+        let mixer = Mixer::new(rate, volume, cmds_out, garbage_in, ended_in);
         let cell = Rate::default();
         cell.set(rate);
-        (Audio::control(cmds, Some(garbage_out), cell, None), mixer)
+        let audio = Audio::control(cmds, Some(garbage_out), ended, cell, None);
+        (audio, mixer)
     }
 
     fn control(
         cmds: Producer<Cmd>,
         garbage: Option<Consumer<Garbage>>,
+        ended: Consumer<u64>,
         rate: Rate,
         quit: Option<mpsc::Sender<()>>,
     ) -> Audio {
@@ -190,8 +260,16 @@ impl Audio {
             .spawn(move || {
                 for job in jobs_rx {
                     let rate = worker_rate.wait();
-                    let data = job.source.read();
-                    let data = data.and_then(|b| decode::decode(&job.name, b, rate));
+                    let data = match job.source {
+                        SoundSource::Samples {
+                            rate: from,
+                            channels,
+                            data,
+                        } => Ok(decode::from_samples(&data, channels, from, rate)),
+                        source => source
+                            .read()
+                            .and_then(|b| decode::decode(&job.name, b, rate)),
+                    };
                     let data = data.unwrap_or_else(|e| {
                         crate::log_w!("Audio", "{e}");
                         Box::default()
@@ -211,6 +289,10 @@ impl Audio {
             next_id: 0,
             music: None,
             paused: false,
+            ended,
+            placed: HashMap::new(),
+            listener: Listener::default(),
+            speed_of_sound: SPEED_OF_SOUND,
             _quit: quit,
         }
     }
@@ -229,6 +311,14 @@ impl Audio {
             .is_some_and(|d| !d.is_empty())
     }
 
+    /// Whether `name` is a sound this already has, decoded or on its way:
+    /// one that plays by name alone. A sound that failed to decode isn't.
+    pub fn has(&self, name: &str) -> bool {
+        self.sounds
+            .get(name)
+            .is_some_and(|c| c.get().is_none_or(|d| !d.is_empty()))
+    }
+
     /// Forget a decoded sound; voices playing it play on.
     pub fn unload(&mut self, name: &str) {
         self.sounds.remove(name);
@@ -237,11 +327,159 @@ impl Audio {
     /// Play a sound, decoding it first if `name` is new. A sound asked for
     /// before it has decoded starts once it has.
     pub fn play(&mut self, name: &str, source: impl Into<SoundSource>, opts: Play) -> SoundHandle {
-        let clip = self.clip(name, source.into());
+        self.start(name, source.into(), opts, None)
+    }
+
+    /// `placed` is the left and right gains a sound with a place starts at.
+    fn start(
+        &mut self,
+        name: &str,
+        source: SoundSource,
+        opts: Play,
+        placed: Option<(f32, f32)>,
+    ) -> SoundHandle {
+        let clip = self.clip(name, source);
         self.next_id += 1;
         let id = self.next_id;
-        self.send(Cmd::Play { id, clip, opts });
+        self.send(Cmd::Play {
+            id,
+            clip,
+            opts,
+            placed,
+        });
         SoundHandle(id)
+    }
+
+    /// Play a sound at a place in the world: how loud it is in each ear,
+    /// and its pitch as it moves, follow where it and the listener are
+    /// from then on. `opts`' pan is ignored, since its place decides that.
+    pub fn play_at(
+        &mut self,
+        name: &str,
+        source: impl Into<SoundSource>,
+        opts: Play,
+        emitter: Emitter,
+    ) -> SoundHandle {
+        // It starts as heard from where it is, not centred for a moment.
+        let heard = space::hear(&self.listener, &emitter, self.speed_of_sound);
+        let heard_opts = Play {
+            rate: opts.rate * heard.rate,
+            ..opts
+        };
+        let gains = Some((heard.left, heard.right));
+        let sound = self.start(name, source.into(), heard_opts, gains);
+        let rate = opts.rate;
+        self.placed.insert(sound.0, Placed { emitter, rate });
+        sound
+    }
+
+    /// Move a placed sound: where it is now, and how it is moving.
+    pub fn move_sound(&mut self, sound: SoundHandle, position: Vec3, velocity: Vec3) {
+        if let Some(p) = self.placed.get_mut(&sound.0) {
+            (p.emitter.position, p.emitter.velocity) = (position, velocity);
+        }
+    }
+
+    /// Say where the world's sounds are heard from.
+    pub fn listen(&mut self, listener: Listener) {
+        self.listener = listener;
+    }
+
+    /// Hear every placed sound again from where things are now, taking
+    /// `seconds` to get there, which is how long until the next update: an
+    /// app's tick. Each change is a ramp, so a sound that moves glides.
+    pub fn update(&mut self, seconds: f32) {
+        self.collect();
+        while let Ok(id) = self.ended.pop() {
+            self.placed.remove(&id);
+        }
+        let fade = seconds.clamp(0.0, 0.25);
+        let heard: Vec<(u64, space::Heard, f32)> = self
+            .placed
+            .iter()
+            .map(|(id, p)| {
+                let heard = space::hear(&self.listener, &p.emitter, self.speed_of_sound);
+                (*id, heard, p.rate)
+            })
+            .collect();
+        for (id, h, rate) in heard {
+            let (left, right) = (h.left, h.right);
+            self.send(Cmd::Gains {
+                id,
+                left,
+                right,
+                fade,
+            });
+            let rate = rate * h.rate;
+            self.send(Cmd::Rate { id, rate, fade });
+        }
+    }
+
+    /// Move a sound's balance to `pan`, from -1.0 (left only) to 1.0
+    /// (right only), over `fade` seconds. A placed sound's place decides
+    /// its balance instead.
+    pub fn set_sound_pan(&mut self, sound: SoundHandle, pan: f32, fade: f32) {
+        if self.placed.contains_key(&sound.0) {
+            return;
+        }
+        let (left, right) = mixer::balance(pan);
+        self.send(Cmd::Gains {
+            id: sound.0,
+            left,
+            right,
+            fade,
+        });
+    }
+
+    /// Move a sound's speed, and so its pitch, to `rate` over `fade`
+    /// seconds: 2.0 is an octave up.
+    pub fn set_sound_rate(&mut self, sound: SoundHandle, rate: f32, fade: f32) {
+        match self.placed.get_mut(&sound.0) {
+            // Its motion is heard on top of this at the next update.
+            Some(p) => p.rate = rate,
+            None => self.send(Cmd::Rate {
+                id: sound.0,
+                rate,
+                fade,
+            }),
+        }
+    }
+
+    /// Start a stream of samples the app makes itself, on `bus`: write
+    /// them to what this returns. Its handle stops it or changes its
+    /// volume like any sound's.
+    pub fn stream(&mut self, bus: Bus, volume: f32) -> (SoundHandle, SoundWriter) {
+        let (ring, ring_out) = RingBuffer::new(MUSIC_RING);
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send(Cmd::Feed {
+            id,
+            ring: ring_out,
+            bus,
+            volume,
+        });
+        (SoundHandle(id), SoundWriter { ring })
+    }
+
+    /// Make a sound from samples the app generated, to play by `name` like
+    /// one from a file: `samples` hold `channels` interleaved (1 or 2), at
+    /// `rate` a second. Replaces a sound already known by the name.
+    pub fn load_samples(&mut self, name: &str, rate: u32, channels: u16, samples: &[f32]) {
+        self.sounds.remove(name);
+        self.clip(
+            name,
+            SoundSource::Samples {
+                rate: rate.max(1),
+                channels,
+                data: samples.into(),
+            },
+        );
+    }
+
+    /// The output's rate in frames a second, once the device has opened:
+    /// what a [`SoundWriter`]'s samples are played at.
+    pub fn rate(&self) -> Option<u32> {
+        *self.rate.0 .0.lock().unwrap()
     }
 
     /// Stop a sound, fading it out over `fade` seconds.
@@ -346,10 +584,15 @@ impl Audio {
         clip
     }
 
-    fn send(&mut self, cmd: Cmd) {
+    /// Free what the mixer is done with, when no device thread does.
+    fn collect(&mut self) {
         if let Some(garbage) = &mut self.garbage {
             while garbage.pop().is_ok() {}
         }
+    }
+
+    fn send(&mut self, cmd: Cmd) {
+        self.collect();
         // An abandoned ring means no device: stay silent quietly.
         if self.cmds.push(cmd).is_err() && !self.cmds.is_abandoned() {
             crate::log_w!("Audio", "command queue full");
