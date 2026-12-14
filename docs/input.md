@@ -64,6 +64,16 @@ comes from:
 A finger holds the left button while it touches, so code written for a
 click works for a tap.
 
+A desktop sums every mouse into its one pointer, so there is one mouse
+unless the compositor tells them apart. Where it does, the first mouse stays
+the desktop's pointer and each further one gets a number. A further mouse
+says only how far it moved, so Stage keeps its place and the app draws its
+cursor, as for a pad's cursor.
+
+> [!NOTE]
+> No compositor tells its mice apart yet. Scripts can play further mice, to
+> build a game against.
+
 ### The Primary Pointer
 
 One pointer is the primary: the mouse or finger that pressed last. An app

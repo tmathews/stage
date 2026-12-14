@@ -16,6 +16,7 @@
 //! | N64 pad | Its four C buttons are the right stick pushed fully |
 //! | Extra buttons | Named per driver: capture, share, back paddles, L4 and R4 |
 //! | Motion | A second event device beside the pad's, in units its axes give |
+//! | Touchpad | Another event device beside it, as fingers in multi-touch slots |
 //!
 //! Pads on the generic HID driver report numbered buttons in their maker's
 //! order, so those take a mapping from [`crate::input::mapping`] when one
@@ -32,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::input::mapping::{self, Guid, Half, Input, Mapping, Output};
-use crate::input::{Axis, Button, Family, PadEvent, MAX_PADS};
+use crate::input::{Axis, Button, Family, PadEvent, MAX_PADS, MAX_TOUCHES};
 
 const DIR: &str = "/dev/input";
 
@@ -86,6 +87,10 @@ const ABS_BRAKE: u16 = 0x0a;
 const ABS_HAT0X: u16 = 0x10;
 const ABS_HAT0Y: u16 = 0x11;
 const ABS_HAT3Y: u16 = 0x17;
+const ABS_MT_SLOT: u16 = 0x2f;
+const ABS_MT_POSITION_X: u16 = 0x35;
+const ABS_MT_POSITION_Y: u16 = 0x36;
+const ABS_MT_TRACKING_ID: u16 = 0x39;
 const ABS_MAX: u16 = 0x3f;
 
 const FF_RUMBLE: u16 = 0x50;
@@ -654,6 +659,8 @@ struct Device {
     dropped: bool,
     /// The pad's motion sensors, when its driver gives them.
     motion: Option<Motion>,
+    /// The pad's touchpad, likewise.
+    touchpad: Option<Touchpad>,
     name: String,
     family: Family,
 }
@@ -764,9 +771,133 @@ impl Motion {
     }
 }
 
+/// Which fingers are on a touchpad, from the kernel's multi-touch reports:
+/// a report names a finger's slot, then what changed for it, and a
+/// tracking id of -1 lifts it.
+#[derive(Default)]
+struct Fingers {
+    /// The slot the next values are for.
+    slot: usize,
+    down: [bool; MAX_TOUCHES],
+    at: [[i32; 2]; MAX_TOUCHES],
+    changed: [bool; MAX_TOUCHES],
+}
+
+impl Fingers {
+    fn event(&mut self, code: u16, value: i32) {
+        if code == ABS_MT_SLOT {
+            self.slot = value.max(0) as usize;
+            return;
+        }
+        let s = self.slot;
+        if s >= MAX_TOUCHES {
+            return;
+        }
+        match code {
+            ABS_MT_TRACKING_ID => self.down[s] = value >= 0,
+            ABS_MT_POSITION_X => self.at[s][0] = value,
+            ABS_MT_POSITION_Y => self.at[s][1] = value,
+            _ => return,
+        }
+        self.changed[s] = true;
+    }
+
+    /// Ends a report: each finger that changed, as a place from 0 to 1
+    /// across a touchpad `max` counts wide and high.
+    fn report(&mut self, slot: usize, max: [f32; 2], out: &mut Vec<PadEvent>) {
+        for contact in 0..MAX_TOUCHES {
+            if !std::mem::take(&mut self.changed[contact]) {
+                continue;
+            }
+            let at = self.down[contact].then(|| {
+                let unit = |i: usize| (self.at[contact][i] as f32 / max[i]).clamp(0.0, 1.0);
+                [unit(0), unit(1)]
+            });
+            out.push(PadEvent::Touch { slot, contact, at });
+        }
+    }
+}
+
+/// A pad's touchpad node, which its driver gives beside the pad's own. The
+/// desktop reads the same node as a mouse; reading it here too takes
+/// nothing from it.
+struct Touchpad {
+    fd: OwnedFd,
+    /// The largest x and y it reports.
+    max: [f32; 2],
+    fingers: Fingers,
+}
+
+impl Touchpad {
+    fn open(path: &Path) -> io::Result<Touchpad> {
+        let fd = open_node(path, libc::O_RDONLY)?;
+        let mut max = [1.0; 2];
+        for (i, code) in [ABS_MT_POSITION_X, ABS_MT_POSITION_Y]
+            .into_iter()
+            .enumerate()
+        {
+            // SAFETY: plain C struct, valid when zeroed.
+            let mut info: libc::input_absinfo = unsafe { zeroed() };
+            ioctl(fd.as_raw_fd(), eviocgabs(code), &mut info)?;
+            max[i] = info.maximum.max(1) as f32;
+        }
+        Ok(Touchpad {
+            fd,
+            max,
+            fingers: Fingers::default(),
+        })
+    }
+
+    /// Reads every report queued. False when the node is gone.
+    fn read(&mut self, slot: usize, out: &mut Vec<PadEvent>) -> bool {
+        // SAFETY: plain C struct, valid when zeroed.
+        let mut buf: [libc::input_event; 64] = unsafe { zeroed() };
+        loop {
+            // SAFETY: `buf` is writable for its full size.
+            let n = unsafe {
+                libc::read(
+                    self.fd.as_raw_fd(),
+                    buf.as_mut_ptr().cast(),
+                    size_of::<[libc::input_event; 64]>(),
+                )
+            };
+            if n < 0 {
+                match io::Error::last_os_error().raw_os_error() {
+                    Some(libc::EAGAIN) => return true,
+                    Some(libc::EINTR) => continue,
+                    _ => return false,
+                }
+            }
+            let count = n as usize / size_of::<libc::input_event>();
+            for ev in &buf[..count] {
+                if ev.type_ == EV_ABS {
+                    self.fingers.event(ev.code, ev.value);
+                } else if ev.type_ == EV_SYN && ev.code == SYN_REPORT {
+                    self.fingers.report(slot, self.max, out);
+                }
+            }
+            if count < buf.len() {
+                return true;
+            }
+        }
+    }
+}
+
 /// The motion node beside a pad's event node (`event7`): an input device
 /// of the same HID device with the accelerometer property.
 fn motion_node(node: &std::ffi::OsStr) -> Option<PathBuf> {
+    sibling_node(node, INPUT_PROP_ACCELEROMETER)
+}
+
+/// The touchpad node beside a pad's event node: the same, with the property
+/// of a pad that clicks.
+fn touchpad_node(node: &std::ffi::OsStr) -> Option<PathBuf> {
+    sibling_node(node, INPUT_PROP_BUTTONPAD)
+}
+
+/// An input device of the same HID device as a pad's event node, with a
+/// property set.
+fn sibling_node(node: &std::ffi::OsStr, prop: u16) -> Option<PathBuf> {
     let hid = Path::new("/sys/class/input")
         .join(node)
         .join("device/device");
@@ -780,8 +911,7 @@ fn motion_node(node: &std::ffi::OsStr) -> Option<PathBuf> {
     children(hid.join("input"))
         .find(|input| {
             let props = std::fs::read_to_string(input.join("properties")).unwrap_or_default();
-            u64::from_str_radix(props.trim(), 16)
-                .is_ok_and(|p| p & (1 << INPUT_PROP_ACCELEROMETER) != 0)
+            u64::from_str_radix(props.trim(), 16).is_ok_and(|p| p & (1 << prop) != 0)
         })
         .and_then(|input| {
             children(input).find_map(|p| {
@@ -949,6 +1079,7 @@ fn open_device(path: &Path) -> Opened {
         rumble,
         dropped: false,
         motion,
+        touchpad: touchpad_node(node).and_then(|p| Touchpad::open(&p).ok()),
         name: name.clone(),
         family,
     };
@@ -1151,6 +1282,12 @@ impl Pads {
             if let Some(m) = self.slots[slot].as_mut().and_then(|d| d.motion.as_mut()) {
                 m.read(slot, out);
             }
+            if let Some(d) = self.slots[slot].as_mut() {
+                // A touchpad that went away went with its pad.
+                if d.touchpad.as_mut().is_some_and(|t| !t.read(slot, out)) {
+                    d.touchpad = None;
+                }
+            }
         }
         if self.overflow && self.slots.iter().any(Option::is_none) {
             self.overflow = false;
@@ -1212,6 +1349,13 @@ impl Pads {
     /// Looks again for the motion node of each pad without one, and
     /// describes the pads that now have it.
     fn find_motion(&mut self, out: &mut Vec<PadEvent>) {
+        // The touchpad's node can come late the same way.
+        for d in self.slots.iter_mut().flatten() {
+            if d.touchpad.is_none() {
+                let path = d.path.file_name().and_then(touchpad_node);
+                d.touchpad = path.and_then(|p| Touchpad::open(&p).ok());
+            }
+        }
         for (slot, d) in self.slots.iter_mut().enumerate() {
             let Some(d) = d.as_mut().filter(|d| d.motion.is_none()) else {
                 continue;
@@ -1724,6 +1868,40 @@ mod tests {
         out.clear();
         m.release_all(0, &mut out);
         assert_eq!(out, []);
+    }
+
+    #[test]
+    fn fingers_follow_the_kernels_slots() {
+        let mut f = Fingers::default();
+        let mut out = Vec::new();
+        let max = [1000.0, 500.0];
+        // The first finger comes down with no slot named: it is slot 0.
+        f.event(ABS_MT_TRACKING_ID, 7);
+        f.event(ABS_MT_POSITION_X, 250);
+        f.event(ABS_MT_POSITION_Y, 500);
+        f.event(ABS_MT_SLOT, 1);
+        f.event(ABS_MT_TRACKING_ID, 8);
+        f.event(ABS_MT_POSITION_X, 2000);
+        f.event(ABS_MT_SLOT, 5);
+        f.event(ABS_MT_TRACKING_ID, 9);
+        f.report(3, max, &mut out);
+        let touch = |contact, at| PadEvent::Touch {
+            slot: 3,
+            contact,
+            at,
+        };
+        assert_eq!(
+            out,
+            [touch(0, Some([0.25, 1.0])), touch(1, Some([1.0, 0.0]))],
+            "past the edge is held to it, and a finger past the last is dropped"
+        );
+        out.clear();
+        f.report(3, max, &mut out);
+        assert!(out.is_empty(), "nothing changed");
+        f.event(ABS_MT_SLOT, 0);
+        f.event(ABS_MT_TRACKING_ID, -1);
+        f.report(3, max, &mut out);
+        assert_eq!(out, [touch(0, None)]);
     }
 
     #[test]

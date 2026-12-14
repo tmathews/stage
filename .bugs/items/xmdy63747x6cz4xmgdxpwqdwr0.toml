@@ -1,0 +1,14 @@
+id = "xmdy63747x6cz4xmgdxpwqdwr0"
+kind = "todo"
+title = "Try pad cursors and separate mice against a compositor"
+description = """
+Stage's clients for version 2 of the gamepad protocol (a pad's own pointers) and for the pointers protocol (each mouse of a seat apart) are written against the protocol files alone. No compositor implements either yet, so both are proven only by unit tests and scripted runs.
+
+Once a compositor does: check that a pad's cursor moves at a sensible speed for its motion, that the first mouse stays the seat's pointer while the others report apart, that a renumbered or unplugged mouse lets go of its buttons, and that leaving the window releases everything held.
+
+Open questions the protocol files answer one way, to revisit with a real implementation: whether a further mouse's motion should carry the desktop's acceleration, and whether mouse number 1 should report on the pointers protocol at all."""
+author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
+severity = 3
+state = "open"
+created_at = "2026-12-14T14:03:42.429801304Z"
+updated_at = "2026-12-14T14:03:42.429833745Z"

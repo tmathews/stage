@@ -146,6 +146,29 @@ knows, such as Sony's and Nintendo's, as a second device beside the pad.
 Nintendo's driver keeps the pad's own axis directions, which Stage turns to
 match. Through the compositor, motion comes for whatever pads it reads.
 
+## Touchpads and Cursors
+
+Some pads carry a touchpad, and some a sensor that lets half the pad slide
+over a table like a mouse. Both belong to the pad, so they arrive with it
+and follow whoever reads it.
+
+| Part | Reports | Where It Is Read |
+| --- | --- | --- |
+| Touchpad | Each finger's place, 0 to 1 across it, up to two | The pad's state |
+| Cursor | A pointer per half of the pad | The pointers (see [Input](input.md)) |
+
+A touchpad reports whenever a finger is on it. Cursors stay off until the
+app asks for them, since the sensor costs the pad's battery.
+
+Where each comes from depends on who reads the pad:
+
+| Source | Touchpad | Cursor |
+| --- | --- | --- |
+| The compositor | Yes | Yes, from version 2 of its protocol |
+| The devices | Yes, from the node beside the pad's | No |
+
+Pressing the touchpad in is a button like any other, and is not a touch.
+
 ## Known Limits
 
 | Limit | Workaround |
@@ -153,3 +176,6 @@ match. Through the compositor, motion comes for whatever pads it reads.
 | Pads on the generic driver have no motion | None through the devices; a compositor that reads the pad may provide it |
 | Through the devices, Steam's virtual pad appears beside the real one | Close Steam, or play through a compositor that provides the pads |
 | Rumble, motion and the extra buttons are checked by tests, not yet on every pad | Report a pad that reads wrong, with its mapping line |
+| Touchpads and cursors are checked by tests and scripts, not yet on a real pad | Report a pad whose touches or cursor read wrong |
+| No compositor sends pad cursors yet | Scripts can play them, to build a game against |
+| Through the devices, the desktop also moves its own pointer with a pad's touchpad | Play through a compositor that provides the pads |

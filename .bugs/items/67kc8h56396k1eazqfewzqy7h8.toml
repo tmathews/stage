@@ -1,0 +1,12 @@
+id = "67kc8h56396k1eazqfewzqy7h8"
+kind = "todo"
+title = "Backstage: two fingers on two widgets"
+description = """
+Backstage follows the primary pointer, so it works by touch with one finger at a time. A second finger on another widget does nothing while the first holds.
+
+Two at once needs the state Backstage keeps once to be kept per pointer: the active widget, the drag in progress, the text selection drag, the last press for a double click, and the hover tip. Its input snapshot would become one per pointer, keyed by origin."""
+author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
+severity = 4
+state = "open"
+created_at = "2026-12-14T14:03:42.425392331Z"
+updated_at = "2026-12-14T14:03:42.425411256Z"

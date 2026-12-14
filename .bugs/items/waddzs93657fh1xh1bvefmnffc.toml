@@ -1,0 +1,12 @@
+id = "waddzs93657fh1xh1bvefmnffc"
+kind = "todo"
+title = "Pad cursors through the event devices"
+description = """
+A pad's own cursors (the sensor that makes half a pad a mouse) arrive only through the compositor's gamepad protocol. Reading the devices gives the touchpad but no cursor.
+
+The kernel would expose the sensor as a relative-motion node beside the pad's, found the way the motion and touchpad nodes are. No driver to test against was at hand when the rest was written."""
+author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
+severity = 4
+state = "open"
+created_at = "2026-12-14T14:03:42.427625762Z"
+updated_at = "2026-12-14T14:03:42.427645578Z"

@@ -65,7 +65,7 @@ Vulkan.
 | Document | Covers |
 | --- | --- |
 | [Automated Runs](docs/automated-runs.md) | Headless runs, input scripts and screenshots |
-| [Gamepads](docs/gamepads.md) | Where pads come from, mappings, motion and extra buttons |
+| [Gamepads](docs/gamepads.md) | Where pads come from, mappings, motion, touchpads and cursors |
 | [Images](docs/images.md) | Loading images, and why it never stalls a frame |
 | [Input](docs/input.md) | Players, their bindings and profiles, and pointers |
 | [Shaders](docs/shaders.md) | Building the engine's shaders, and writing materials |

@@ -12,4 +12,9 @@ author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 severity = 4
 state = "open"
 created_at = "2026-12-13T15:03:32.311869292Z"
-updated_at = "2026-12-13T15:03:32.311905670Z"
+updated_at = "2026-12-14T14:03:42.433808149Z"
+
+[[notes]]
+timestamp = "2026-12-14T14:03:42.433807538Z"
+author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
+body = "The touchpad is done: a pad's touches are on its state, from the compositor and from the devices, and scripts can play them. Battery, link, the colour light and trigger rumble remain."
