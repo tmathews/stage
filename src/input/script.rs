@@ -34,7 +34,7 @@ use super::pointer::{MouseButton, Origin, PointerChange, Side};
 pub enum Step {
     Input(InputEvent),
     /// Save the frame as a PNG once it's drawn.
-    Shot(PathBuf),
+    Shot(PathBuf, crate::SurfaceId),
     Quit,
 }
 
@@ -224,7 +224,12 @@ impl Script {
                     button: Button::from_name(b).ok_or_else(bad)?,
                     down: down(d)?,
                 })),
-                ["shot", path] => Step::Shot(PathBuf::from(path)),
+                ["shot", path] => Step::Shot(PathBuf::from(path), crate::SurfaceId::MAIN),
+                // A further surface, by the order it was added, from 1.
+                ["shot", path, n] => {
+                    let n = n.parse().ok().filter(|n| *n > 0).ok_or_else(bad)?;
+                    Step::Shot(PathBuf::from(path), crate::SurfaceId(n))
+                }
                 ["quit"] => Step::Quit,
                 _ => return Err(bad()),
             };

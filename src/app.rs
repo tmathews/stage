@@ -253,6 +253,13 @@ pub trait Engine<A> {
     fn scene(&mut self, scene: Scene3d);
     /// Add a model to this frame's 3D drawing.
     fn draw3d(&mut self, instance: Instance);
+    /// Draw what follows, 2D and 3D, onto another surface: one the window
+    /// added, or [`SurfaceId::MAIN`] for the window again. Each frame
+    /// starts on the window.
+    fn surface(&mut self, surface: SurfaceId);
+    /// A surface's space this frame, in its own app pixels: what to lay
+    /// out to when drawing on it. `None` for a surface that isn't there.
+    fn surface_size(&self, surface: SurfaceId) -> Option<(f32, f32)>;
     /// A random int with min <= n < max.
     fn random(&mut self, min: i64, max: i64) -> i64;
     /// Game seconds: stops while the window is hidden or the game paused.
@@ -295,7 +302,14 @@ pub struct Stage<A> {
     /// This frame's scenes, each with the first of [`Stage::draws3d`] it
     /// holds, and the last scene set, for a frame that sets none.
     pub(crate) scenes: Vec<(Scene3d, usize)>,
+    /// The surface each of this frame's scenes is on.
+    scene_surfaces: Vec<SurfaceId>,
     last_scene: Option<Scene3d>,
+    /// Where draws and scenes go now, set by [`Engine::surface`].
+    surface: SurfaceId,
+    /// The app-pixel size of each further surface, by its id less one.
+    /// The window's own is [`Stage::size`].
+    pub(crate) surface_sizes: Vec<(f32, f32)>,
     /// This frame's 3D draws; cleared with the 2D ones.
     pub draws3d: Vec<Instance>,
     /// Rumble asked for this frame: pad slot, strong, weak, seconds.
@@ -377,7 +391,10 @@ impl<A: Copy + Eq + Hash> Stage<A> {
             models: Vec::new(),
             model_names: HashMap::new(),
             scenes: Vec::new(),
+            scene_surfaces: Vec::new(),
             last_scene: None,
+            surface: SurfaceId::MAIN,
+            surface_sizes: Vec::new(),
             draws3d: Vec::new(),
             rumbles: Vec::new(),
             motion: [false; crate::input::MAX_PADS],
@@ -435,10 +452,14 @@ impl<A: Copy + Eq + Hash> Stage<A> {
     pub fn clear_draws(&mut self) {
         self.draws.clear();
         self.draws3d.clear();
-        if let Some(&(last, _)) = self.scenes.last() {
-            self.last_scene = Some(last);
+        // The scene a frame without one reuses is the window's last.
+        let main = |i: &usize| self.scene_surfaces[*i] == SurfaceId::MAIN;
+        if let Some(i) = (0..self.scenes.len()).rev().find(main) {
+            self.last_scene = Some(self.scenes[i].0);
         }
         self.scenes.clear();
+        self.scene_surfaces.clear();
+        self.surface = SurfaceId::MAIN;
     }
 
     /// Forget this tick's presses and releases: each reaches one tick. The
@@ -503,6 +524,17 @@ impl<A> Stage<A> {
                 (self.scenes[i].0, &self.draws3d[start.min(end)..end])
             })
             .collect()
+    }
+
+    /// The surface each of [`scenes3d`](Self::scenes3d)'s scenes is on, in
+    /// the same order. A frame reusing the last scene shows it in the
+    /// window.
+    pub(crate) fn scene_surfaces(&self) -> &[SurfaceId] {
+        if self.scenes.is_empty() {
+            &[SurfaceId::MAIN]
+        } else {
+            &self.scene_surfaces
+        }
     }
 }
 
@@ -801,6 +833,19 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
 
     fn scene(&mut self, scene: Scene3d) {
         self.scenes.push((scene, self.draws3d.len()));
+        self.scene_surfaces.push(self.surface);
+    }
+
+    fn surface(&mut self, surface: SurfaceId) {
+        self.surface = surface;
+        self.draws.push(Draw::Surface(surface));
+    }
+
+    fn surface_size(&self, surface: SurfaceId) -> Option<(f32, f32)> {
+        match surface.0.checked_sub(1) {
+            None => Some(self.size),
+            Some(i) => self.surface_sizes.get(i as usize).copied(),
+        }
     }
 
     fn draw3d(&mut self, instance: Instance) {
@@ -1344,6 +1389,32 @@ pub enum Draw {
     Begin(Group),
     /// End the innermost group.
     End,
+    /// Draw what follows onto another surface, until the next of these or
+    /// the frame's end: [`Engine::surface`] adds it. Any open group, camera
+    /// and clip end with the surface they were on.
+    Surface(SurfaceId),
+    /// What another surface shows this frame, drawn into a box here: a
+    /// second view inside the main one, such as a map or a mirror. A
+    /// surface can't show itself, and the main surface can't be shown.
+    Picture {
+        surface: SurfaceId,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        alpha: f32,
+    },
+}
+
+/// Somewhere a frame is drawn: the window, or a further surface the window
+/// was asked to add. Each has its own size in app pixels, so a second
+/// screen is laid out to its own shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SurfaceId(pub(crate) u32);
+
+impl SurfaceId {
+    /// The window: where a frame's draws go unless told otherwise.
+    pub const MAIN: SurfaceId = SurfaceId(0);
 }
 
 #[cfg(test)]
@@ -1373,6 +1444,30 @@ mod tests {
             quit: &[],
         };
         Stage::new(&config, Vfs::new(), false)
+    }
+
+    #[test]
+    fn draws_and_scenes_go_to_the_surface_set_until_the_frame_ends() {
+        let mut s = stage();
+        let second = SurfaceId(1);
+        s.surface_sizes.push((40.0, 30.0));
+        s.scene(scene(0.0));
+        draw(&mut s, 0);
+        s.surface(second);
+        s.scene(scene(20.0));
+        draw(&mut s, 1);
+        assert!(matches!(s.draws[..], [Draw::Surface(id)] if id == second));
+        assert_eq!(s.scene_surfaces(), [SurfaceId::MAIN, second]);
+        assert_eq!(s.scenes3d().len(), 2);
+        assert_eq!(s.surface_size(second), Some((40.0, 30.0)));
+        assert_eq!(s.surface_size(SurfaceId(2)), None);
+        s.clear_draws();
+        // The window's scene is the one a frame without any reuses.
+        draw(&mut s, 2);
+        assert_eq!(s.scene_surfaces(), [SurfaceId::MAIN]);
+        assert_eq!(s.scenes3d()[0].0.viewport, scene(0.0).viewport);
+        s.scene(scene(5.0));
+        assert_eq!(s.scene_surfaces(), [SurfaceId::MAIN], "back on the window");
     }
 
     #[test]

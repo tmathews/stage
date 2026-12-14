@@ -106,8 +106,8 @@ pub mod window;
 
 pub use app::{
     Align, BlendMode, Config, Corners, Draw, Engine, Filter, Fit, Group, Icon, Label, Material,
-    Mesh2d, MeshVertex, RoundRect, Ruby, Shade, Sprite, Stage, Status, View2d, MATERIAL_PARAMS,
-    MAX_UI_SCALE, MIN_UI_SCALE,
+    Mesh2d, MeshVertex, RoundRect, Ruby, Shade, Sprite, Stage, Status, SurfaceId, View2d,
+    MATERIAL_PARAMS, MAX_UI_SCALE, MIN_UI_SCALE,
 };
 pub use audio::{Audio, Bus, Mixer, Play, SoundHandle, SoundSource};
 pub use clock::{Clock, FixedStep, GameClock};
@@ -121,7 +121,7 @@ pub use shape::{FontId, FontMetrics, TextLayout, TextLine};
 pub use vfs::Vfs;
 
 #[cfg(target_os = "linux")]
-pub use display::Window;
+pub use display::{SurfaceDesc, SurfacePixels, Window};
 #[cfg(target_os = "linux")]
 pub use gpu::{
     Blend, BlendTerm, Depth, Effect, Features, Frame, Gfx, GpuState, Pass, PipelineBuilder,

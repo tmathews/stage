@@ -21,7 +21,8 @@ That opens a window with a box that the arrow keys, WASD or a gamepad move.
 | `hello` | The smallest app: actions, input and a frame loop |
 | `showcase2d` | Sprites, materials, layers, labels and a following camera |
 | `showcase3d` | Lit, skinned and blended models under a 2D HUD |
-| `pads` | Every pad's buttons, sticks and motion, with rumble |
+| `pads` | Every pad's buttons, sticks, touches, cursors and motion, with rumble |
+| `surfaces` | A second surface drawn offscreen, shown in the window and read back |
 
 The 3D example also shows a glTF model named after `--`, animated by its own
 clips or those in a second file named after it.
@@ -31,6 +32,7 @@ clips or those in a second file named after it.
 | Area | Provides |
 | --- | --- |
 | Window | A fixed resolution letterboxed, or the whole window at a UI scale; cursor shapes, a held pointer, the clipboard |
+| Surfaces | Further surfaces drawn in the same frame, shown inside the window or read back as pixels |
 | Input | Keys by position, gamepads with motion, mice, touch and pad cursors; actions each player binds and saves as text |
 | 2D | Sprites, meshes, shapes, gradients, SVG icons, nine-patch, clips, materials, blend modes, layers, post effects |
 | Images | Loading in the background without hitches, mipmaps, BC7 textures, freeing |
@@ -69,5 +71,6 @@ Vulkan.
 | [Images](docs/images.md) | Loading images, and why it never stalls a frame |
 | [Input](docs/input.md) | Players, their bindings and profiles, and pointers |
 | [Shaders](docs/shaders.md) | Building the engine's shaders, and writing materials |
+| [Surfaces](docs/surfaces.md) | Drawing a frame to more than one place, and reading pixels back |
 | [Testing](docs/testing.md) | Running Stage's own tests, and what they need |
 | [Text](docs/text.md) | Fonts, labels, and measuring text as it draws |

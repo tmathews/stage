@@ -114,7 +114,7 @@ opening the window, with its line number in the error.
 | `pad <n> touch <finger> <x> <y>` | `37 pad 0 touch 0 0.5 0.5` | Put or move a finger on the pad's touchpad, 0 to 1 each way |
 | `pad <n> touch <finger> up` | `38 pad 0 touch 0 up` | Lift it |
 | `pad <n> cursor left\|right <dx> <dy>` | `39 pad 0 cursor right 12 -4` | Move the cursor on that half of the pad |
-| `shot <path>` | `60 shot out/frame.png` | Save this frame as a PNG |
+| `shot <path> [surface]` | `60 shot out/frame.png` | Save this frame as a PNG: the window, or a further surface by the order it was added, from 1 |
 | `quit` | `61 quit` | End the run |
 
 Names follow Stage's input types and ignore case:

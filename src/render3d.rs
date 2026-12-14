@@ -646,6 +646,7 @@ impl Renderer3d {
         cmd: vk::CommandBuffer,
         frame_idx: usize,
         viewports: &[vk::Rect2D],
+        scenes: &std::ops::Range<usize>,
     ) {
         if self.items.is_empty() {
             return;
@@ -658,7 +659,7 @@ impl Renderer3d {
             for item in &self.items {
                 if item.scene != scene {
                     scene = item.scene;
-                    shown = match viewports.get(scene) {
+                    shown = match viewports.get(scene).filter(|_| scenes.contains(&scene)) {
                         Some(&viewport) => {
                             self.begin_scene(device, cmd, f, scene, viewport);
                             true
@@ -776,6 +777,12 @@ impl Renderer3d {
     /// Whether this frame has anything to draw.
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+
+    /// Whether any of these scenes has something to draw: a frame's scenes
+    /// are split between the surfaces they are on.
+    pub fn draws_in(&self, scenes: &std::ops::Range<usize>) -> bool {
+        self.items.iter().any(|i| scenes.contains(&i.scene))
     }
 
     pub fn destroy(&mut self, device: &ash::Device) {

@@ -171,7 +171,12 @@ pub struct TextSystem {
     /// Keyed by font slot, glyph id and size (quantized to quarter-pixels —
     /// see [`size_key`]).
     /// By font slot, glyph, size and quarter-pixel shift.
-    glyphs: HashMap<(u16, u32, u16, u8), Option<GlyphInfo>>,
+    /// The scale it was made for is the last part: surfaces at different
+    /// scales share the atlas.
+    glyphs: HashMap<(u16, u32, u16, u8, u32), Option<GlyphInfo>>,
+    /// The scale text is drawn at now: the output's, unless a surface with
+    /// its own is being drawn.
+    draw_scale: f32,
     icon_defs: Vec<IconDef>,
     icon_uvs: HashMap<IconId, [f32; 4]>,
     /// Icons rasterized at a drawn size ([`TextSystem::draw_icon`]), by
@@ -236,6 +241,7 @@ impl TextSystem {
             icon_resets: 0,
             pending: Vec::new(),
             scale,
+            draw_scale: scale,
             resets: 0,
             crisp_zoom: false,
         };
@@ -369,8 +375,16 @@ impl TextSystem {
             return;
         }
         self.scale = scale;
+        self.draw_scale = scale;
         self.reset();
         self.reset_icons();
+    }
+
+    /// Draw the text that follows for an output at another scale, such as
+    /// an offscreen surface: its glyphs are made at that scale beside the
+    /// window's own, so neither is blurred. `None` is the window's again.
+    pub fn set_draw_scale(&mut self, scale: Option<f32>) {
+        self.draw_scale = scale.unwrap_or(self.scale);
     }
 
     pub fn begin_frame(&mut self) {
@@ -590,11 +604,17 @@ impl TextSystem {
     /// over, each made the first time it's needed: the letters stay sharp
     /// and land within an eighth of a pixel of where the font puts them.
     fn glyph(&mut self, slot: u16, gid: u32, size: f32, quarter: u8) -> Option<GlyphInfo> {
-        let key = (slot, gid, size_key(size), quarter);
+        let key = (
+            slot,
+            gid,
+            size_key(size),
+            quarter,
+            self.draw_scale.to_bits(),
+        );
         if let Some(g) = self.glyphs.get(&key) {
             return *g;
         }
-        let px = size * self.scale;
+        let px = size * self.draw_scale;
         let shift = quarter as f32 / SUBPIXEL_STEPS;
         let Some(mut img) = self.render_glyph(slot, gid, px, shift) else {
             self.glyphs.insert(key, None);
@@ -848,7 +868,7 @@ impl TextSystem {
         size: f32,
         spacing: Spacing,
     ) -> f32 {
-        let scale = self.scale;
+        let scale = self.draw_scale;
         let clip_phys = clip.map(|c| {
             [
                 c.min.x * scale,

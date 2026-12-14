@@ -426,6 +426,33 @@ impl<'g> Frame<'g> {
         self.device.cmd_begin_rendering(self.cmd, &info);
     }
 
+    /// Copy a colour target into a buffer as this frame's last word on it,
+    /// to read back once the frame's work is done; see
+    /// [`Gfx::read_buffer`](super::Gfx::read_buffer). Outside any pass.
+    pub fn copy_out(&mut self, t: &Target, buf: vk::Buffer) {
+        self.transition(Attachment::Target(t), vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .layer_count(1),
+            )
+            .image_extent(vk::Extent3D {
+                width: t.extent.width,
+                height: t.extent.height,
+                depth: 1,
+            });
+        unsafe {
+            self.device.cmd_copy_image_to_buffer(
+                self.cmd,
+                t.image(),
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                buf,
+                &[region],
+            );
+        }
+    }
+
     /// Put the swapchain image into presentable layout. Called by the context
     /// once the app's closure has returned.
     pub(crate) fn finish(&mut self) {

@@ -14,11 +14,11 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use wayland_client::{Connection, EventQueue, Proxy};
 
-use crate::app::{Config, Draw, Fit, Stage};
+use crate::app::{Config, Draw, Fit, Stage, SurfaceId};
 use crate::clock;
 use crate::geom::{Point, Rect};
 use crate::gpu::upload::{self, Texture};
-use crate::gpu::Target;
+use crate::gpu::{ReadBuffer, Target};
 use crate::image_upload::{Made, Uploader};
 use crate::images::{Image, Images};
 use crate::input::{
@@ -113,10 +113,6 @@ struct Textures {
     /// Textures let go while the GPU may still use them, with the frame
     /// count they were let go at.
     retired: Vec<(u64, Texture, vk::DescriptorSet)>,
-    /// Offscreen layers for groups, by the frame's layer index.
-    layers: Vec<Layer>,
-    /// The scene and its ping-pong partner, while post effects run.
-    post: Vec<Layer>,
     /// App materials handed to the renderer so far.
     materials: usize,
 }
@@ -143,6 +139,96 @@ impl Layer {
     fn destroy(self, gfx_device: &ash::Device, renderer: &Renderer2d) {
         renderer.free_texture_set(gfx_device, self.set);
         self.target.destroy(gfx_device);
+    }
+}
+
+/// The key of a further surface's own target, among layers.
+const PICTURE: LayerKey = (usize::MAX - 2, 0);
+
+/// One place a frame is drawn: the window, or a further surface drawn
+/// offscreen. Each fits the app's pixels to its own size, and keeps the
+/// targets that are sized to it.
+struct Surface {
+    fit: Fit,
+    /// Its space, in app pixels.
+    game_size: (f32, f32),
+    view: View,
+    /// Its size in logical pixels.
+    size: Point,
+    /// Physical pixels per logical one.
+    scale: f32,
+    clear: [f32; 4],
+    /// Made on its first frame with 3D draws.
+    depth: Option<Target>,
+    /// Offscreen layers for groups, by the frame's layer index.
+    layers: Vec<Layer>,
+    /// The scene and its ping-pong partner, while post effects run.
+    post: Vec<Layer>,
+    /// What a further surface draws into, which other surfaces can show.
+    /// The window has none: its frames go to the screen.
+    picture: Option<Layer>,
+    /// Its pixels, read back for the app when asked.
+    read: Option<Readback>,
+}
+
+/// A surface's pixels on their way back to the app. Each frame copies the
+/// surface into the buffer of its frame slot, and the copy is whole by the
+/// time that slot comes round again, so nothing waits on the GPU.
+struct Readback {
+    buffers: Vec<Option<ReadBuffer>>,
+    /// The frame each slot's buffer was copied on, while it waits.
+    copied: Vec<Option<u64>>,
+    /// The newest pixels collected, and the frame they show.
+    latest: Option<(u64, Vec<u8>)>,
+}
+
+impl Surface {
+    fn new(fit: Fit, game_size: (f32, f32), clear: [f32; 4], size: Point, scale: f32) -> Surface {
+        Surface {
+            fit,
+            game_size,
+            view: View::new(game_size, size.x, size.y),
+            size,
+            scale,
+            clear,
+            depth: None,
+            layers: Vec::new(),
+            post: Vec::new(),
+            picture: None,
+            read: None,
+        }
+    }
+
+    /// Its size in physical pixels.
+    fn extent(&self) -> vk::Extent2D {
+        vk::Extent2D {
+            width: ((self.size.x * self.scale).round() as u32).max(1),
+            height: ((self.size.y * self.scale).round() as u32).max(1),
+        }
+    }
+
+    /// Free what it holds on the GPU. The caller has waited for the GPU to
+    /// be idle, and frees the renderer (whose pools hold the sets) after.
+    fn release(&mut self, gfx: &Gfx) {
+        if let Some(d) = self.depth.take() {
+            d.destroy(&gfx.device);
+        }
+        let layers = self.layers.drain(..).chain(self.post.drain(..));
+        for layer in layers.chain(self.picture.take()) {
+            layer.target.destroy(&gfx.device);
+        }
+        if let Some(read) = self.read.as_mut() {
+            for b in read.buffers.iter_mut().filter_map(Option::take) {
+                gfx.destroy_read_buffer(b);
+            }
+            read.copied.fill(None);
+        }
+    }
+
+    /// Make a further surface's target, after a release or at its start.
+    fn make_picture(&mut self, gfx: &Gfx, renderer: &Renderer2d) -> Result<(), String> {
+        self.picture = Some(Layer::new(gfx, renderer, PICTURE, self.extent())?);
+        Ok(())
     }
 }
 
@@ -331,9 +417,6 @@ impl Textures {
         for (_, texture, _) in self.retired.drain(..) {
             unsafe { upload::destroy_texture(device, &texture) };
         }
-        for layer in self.layers.drain(..).chain(self.post.drain(..)) {
-            layer.target.destroy(device);
-        }
         self.sets.clear();
         self.loaded_now.clear();
         self.materials = 0;
@@ -344,7 +427,8 @@ impl Textures {
 struct GpuState<'a> {
     renderer: &'a mut Renderer2d,
     r3d: &'a mut Option<Renderer3d>,
-    depth: &'a mut Option<Target>,
+    main: &'a mut Surface,
+    extra: &'a mut Vec<Surface>,
     ts: &'a mut TextSystem,
     atlas_set: &'a mut vk::DescriptorSet,
     icon_set: &'a mut vk::DescriptorSet,
@@ -356,8 +440,9 @@ impl crate::GpuState for GpuState<'_> {
         if let Some(mut r) = self.r3d.take() {
             r.destroy(&gfx.device);
         }
-        if let Some(d) = self.depth.take() {
-            d.destroy(&gfx.device);
+        self.main.release(gfx);
+        for s in self.extra.iter_mut() {
+            s.release(gfx);
         }
         self.textures.release(gfx);
         self.ts.destroy_atlases(&gfx.device);
@@ -374,6 +459,9 @@ impl crate::GpuState for GpuState<'_> {
         *self.icon_set = self
             .renderer
             .register_texture(&gfx.device, &self.ts.icon_texture)?;
+        for s in self.extra.iter_mut() {
+            s.make_picture(gfx, self.renderer)?;
+        }
         // The window has the images load again from their files.
         Ok(())
     }
@@ -387,8 +475,17 @@ struct Frame {
     window: Point,
     /// Physical pixels per logical one.
     scale: f32,
-    /// Texture slots of the layer targets start here, after the images.
+    /// Texture slots of this surface's layer targets start here.
     layer_base: u32,
+    /// Texture slots of the further surfaces' pictures start here, after
+    /// the images.
+    picture_base: u32,
+    /// How many further surfaces there are, and which this is, if one:
+    /// a surface can't show itself.
+    pictures: usize,
+    me: Option<usize>,
+    /// Whether the status line is drawn here: on the window.
+    status: bool,
 }
 
 /// Where a pass draws.
@@ -406,6 +503,8 @@ struct Seg {
     clear: bool,
     list: DrawList,
     reads: Vec<usize>,
+    /// The further surfaces whose pictures it samples.
+    pictures: Vec<usize>,
 }
 
 /// An offscreen layer's key: its nesting depth and resolution. Siblings at
@@ -453,6 +552,7 @@ impl<'a, A> Composer<'a, A> {
                 clear: true,
                 list: DrawList::new(frame.scale),
                 reads: Vec::new(),
+                pictures: Vec::new(),
             }],
             stack: Vec::new(),
             layers: Vec::new(),
@@ -513,6 +613,7 @@ impl<'a, A> Composer<'a, A> {
             clear: true,
             list,
             reads: Vec::new(),
+            pictures: Vec::new(),
         });
     }
 
@@ -534,6 +635,7 @@ impl<'a, A> Composer<'a, A> {
             clear: false,
             list,
             reads: vec![layer],
+            pictures: Vec::new(),
         });
         let w = self.frame.window;
         let slot = TexSlot::Tex(self.frame.layer_base + layer as u32);
@@ -780,7 +882,51 @@ impl<'a, A> Composer<'a, A> {
             Draw::View(view) => self.camera = *view,
             Draw::Begin(g) => self.begin(*g),
             Draw::End => self.end(),
+            // The frame hands each surface only its own draws.
+            Draw::Surface(_) => {}
+            Draw::Picture {
+                surface,
+                x,
+                y,
+                w,
+                h,
+                alpha,
+            } => {
+                let Some(of) = (surface.0 as usize).checked_sub(1) else {
+                    return;
+                };
+                if of >= self.frame.pictures || Some(of) == self.frame.me {
+                    return;
+                }
+                let at = self.at(*x, *y);
+                let (w, h) = (self.len(*w), self.len(*h));
+                let corners = [
+                    Point::new(at.x, at.y),
+                    Point::new(at.x + w, at.y),
+                    Point::new(at.x + w, at.y + h),
+                    Point::new(at.x, at.y + h),
+                ];
+                let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+                let slot = TexSlot::Tex(self.frame.picture_base + of as u32);
+                let tint = Rgba::new(1.0, 1.0, 1.0, alpha.clamp(0.0, 1.0));
+                let seg = self.segs.last_mut().expect("a pass");
+                if !seg.pictures.contains(&of) {
+                    seg.pictures.push(of);
+                }
+                seg.list.image_quad(corners, slot, uv, tint);
+            }
         }
+    }
+
+    /// The draws move to another surface: what was open here ends, so
+    /// coming back starts plain.
+    fn leave(&mut self) {
+        while !self.stack.is_empty() {
+            self.end();
+        }
+        self.camera = None;
+        self.clip = None;
+        self.cur().set_clip(None);
     }
 
     fn sprite(&mut self, s: &crate::Sprite) {
@@ -964,7 +1110,7 @@ impl<'a, A> Composer<'a, A> {
             clear,
         );
 
-        if let Some(status) = &self.stage.status {
+        if let Some(status) = self.stage.status.as_ref().filter(|_| frame.status) {
             let size = 14.0;
             let width = ts.measure_sized(&status.text, Weight::Bold, size).x;
             let list = self.cur();
@@ -990,6 +1136,70 @@ impl<'a, A> Composer<'a, A> {
     }
 }
 
+/// The draws of a frame that are for one surface, in order: each frame
+/// starts on the window, and a [`Draw::Surface`] moves what follows. `None`
+/// marks the draws moving away, where whatever was open ends.
+fn routed(draws: &[Draw], id: SurfaceId) -> Vec<Option<&Draw>> {
+    let mut on = SurfaceId::MAIN;
+    let mut out = Vec::new();
+    for draw in draws {
+        match draw {
+            Draw::Surface(to) => {
+                if on == id && *to != id {
+                    out.push(None);
+                }
+                on = *to;
+            }
+            draw if on == id => out.push(Some(draw)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// One surface's part of a frame: its passes, and which of the frame's
+/// scenes are on it.
+struct Plan {
+    segs: Vec<Seg>,
+    post_lists: Vec<DrawList>,
+    scenes: std::ops::Range<usize>,
+    clear: [f32; 4],
+}
+
+/// What a surface's passes draw into and sample.
+struct Out<'a> {
+    layers: &'a [Layer],
+    post: &'a [Layer],
+    picture: Option<&'a Layer>,
+    depth: Option<&'a Target>,
+    read: Option<&'a mut Readback>,
+}
+
+/// A further surface for a window to draw each frame, offscreen: a second
+/// screen, a view sent elsewhere, or a picture shown inside the window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceDesc {
+    /// Its size in pixels.
+    pub pixels: (u32, u32),
+    /// How the app's pixels cover it.
+    pub fit: Fit,
+    /// The app's resolution on it, for [`Fit::Letterbox`]: scaled to fit.
+    /// [`Fit::Window`] ignores it, and an app pixel is one of its pixels.
+    pub size: (f32, f32),
+    /// Behind what's drawn, and over the letterbox.
+    pub clear: [f32; 4],
+}
+
+/// A surface's pixels as they were on a frame a little before this one:
+/// rows from the top, four bytes a pixel, red first.
+pub struct SurfacePixels<'a> {
+    pub width: u32,
+    pub height: u32,
+    /// The frame they show, counted as [`Window::frames`] counts.
+    pub frame: u64,
+    pub rgba: &'a [u8],
+}
+
 /// Where frames go.
 enum Backend {
     Wayland {
@@ -1010,7 +1220,9 @@ pub struct Window {
     renderer: Renderer2d,
     /// Made on the first frame with 3D draws, with its depth target.
     r3d: Option<Renderer3d>,
-    depth: Option<Target>,
+    /// The window's own surface, and those added to it, by id less one.
+    main: Surface,
+    extra: Vec<Surface>,
     ts: TextSystem,
     atlas_set: vk::DescriptorSet,
     /// The atlas of icons and colour glyphs, such as emoji.
@@ -1020,19 +1232,13 @@ pub struct Window {
     icons: usize,
     face: Weight,
     app_id: &'static str,
-    fit: Fit,
-    /// The app's space, in app pixels.
-    game_size: (f32, f32),
     filter: Filter,
-    clear: [f32; 4],
-    view: View,
-    size: Point,
     quit: &'static [Key],
     script: Option<Script>,
     /// The frame the script started on: its frame 0.
     script_start: u64,
     /// A picture asked for this frame, saved once it's drawn.
-    shot: Option<PathBuf>,
+    shot: Option<(PathBuf, SurfaceId)>,
     frames: u64,
     /// Gamepads, for a real window; a headless run's come from its script.
     pads: Option<crate::gamepad::Pads>,
@@ -1220,12 +1426,14 @@ impl Window {
             Fit::Letterbox => (config.width, config.height),
             Fit::Window => (w as f32, h as f32),
         };
+        let size = Point::new(w as f32, h as f32);
         Ok(Window {
             backend,
             gfx,
             renderer,
             r3d: None,
-            depth: None,
+            main: Surface::new(config.fit, game_size, config.clear, size, scale),
+            extra: Vec::new(),
             ts,
             atlas_set,
             icon_set,
@@ -1233,12 +1441,7 @@ impl Window {
             icons: 0,
             face,
             app_id: config.app_id,
-            fit: config.fit,
-            game_size,
             filter: config.filter,
-            clear: config.clear,
-            view: View::new(game_size, w as f32, h as f32),
-            size: Point::new(w as f32, h as f32),
             quit: config.quit,
             script: None,
             script_start: 0,
@@ -1262,20 +1465,91 @@ impl Window {
         size: (f32, f32),
         stage: &mut Stage<A>,
     ) {
-        if fit == self.fit && (fit == Fit::Window || size == self.game_size) {
+        if fit == self.main.fit && (fit == Fit::Window || size == self.main.game_size) {
             return;
         }
-        self.fit = fit;
+        self.main.fit = fit;
         if fit == Fit::Letterbox {
-            self.game_size = size;
+            self.main.game_size = size;
         }
         let display = self.platform().map_or(1.0, |p| p.scale() as f32);
-        self.view = refit(self.fit, &mut self.game_size, self.size, display, stage);
+        self.main.view = refit(
+            self.main.fit,
+            &mut self.main.game_size,
+            self.main.size,
+            display,
+            stage,
+        );
     }
 
     /// Frames presented so far.
     pub fn frames(&self) -> u64 {
         self.frames
+    }
+
+    /// Add a surface drawn offscreen each frame, beside the window. Draws
+    /// reach it after [`Engine::surface`](crate::Engine::surface) names it,
+    /// and the window can show it with [`Draw::Picture`].
+    pub fn add_surface<A>(
+        &mut self,
+        desc: SurfaceDesc,
+        stage: &mut Stage<A>,
+    ) -> Result<SurfaceId, String> {
+        let (w, h) = (desc.pixels.0.max(1) as f32, desc.pixels.1.max(1) as f32);
+        let game_size = match desc.fit {
+            Fit::Letterbox => (desc.size.0.max(1.0), desc.size.1.max(1.0)),
+            Fit::Window => (w, h),
+        };
+        // Its pixels are its own, whatever the display's scale.
+        let mut surface = Surface::new(desc.fit, game_size, desc.clear, Point::new(w, h), 1.0);
+        surface.make_picture(&self.gfx, &self.renderer)?;
+        self.extra.push(surface);
+        stage.surface_sizes.push(game_size);
+        Ok(SurfaceId(self.extra.len() as u32))
+    }
+
+    /// Start or stop reading a further surface's pixels back, for sending
+    /// them elsewhere. Off until asked, since each frame then copies them.
+    pub fn read_surface(&mut self, surface: SurfaceId, on: bool) {
+        let Some(s) = self.further(surface) else {
+            return;
+        };
+        if on && s.read.is_none() {
+            s.read = Some(Readback {
+                buffers: (0..crate::FRAMES_IN_FLIGHT).map(|_| None).collect(),
+                copied: vec![None; crate::FRAMES_IN_FLIGHT],
+                latest: None,
+            });
+        } else if !on {
+            if let Some(mut read) = s.read.take() {
+                unsafe { self.gfx.device.device_wait_idle().ok() };
+                for b in read.buffers.iter_mut().filter_map(Option::take) {
+                    self.gfx.destroy_read_buffer(b);
+                }
+            }
+        }
+    }
+
+    /// The newest pixels read back from a surface, once
+    /// [`read_surface`](Self::read_surface) is on and a frame or two have
+    /// been presented. They trail the frame being drawn, because waiting
+    /// for the GPU to finish this one would stall it.
+    pub fn pixels(&self, surface: SurfaceId) -> Option<SurfacePixels<'_>> {
+        let i = (surface.0 as usize).checked_sub(1)?;
+        let s = self.extra.get(i)?;
+        let (frame, rgba) = s.read.as_ref()?.latest.as_ref()?;
+        let extent = s.extent();
+        Some(SurfacePixels {
+            width: extent.width,
+            height: extent.height,
+            frame: *frame,
+            rgba,
+        })
+    }
+
+    fn further(&mut self, surface: SurfaceId) -> Option<&mut Surface> {
+        let i = (surface.0 as usize).checked_sub(1)?;
+        self.extra.get_mut(i)
     }
 
     /// Read the window's events into `stage`: keys, the pointer, pads,
@@ -1290,7 +1564,13 @@ impl Window {
             return false;
         }
         let display = self.platform().map_or(1.0, |p| p.scale() as f32);
-        self.view = refit(self.fit, &mut self.game_size, self.size, display, stage);
+        self.main.view = refit(
+            self.main.fit,
+            &mut self.main.game_size,
+            self.main.size,
+            display,
+            stage,
+        );
 
         let headless = matches!(self.backend, Backend::Headless { .. });
         // Offscreen, the app's own last copy is the clipboard.
@@ -1314,7 +1594,7 @@ impl Window {
                             }
                         }
                     }
-                    Step::Shot(path) => self.shot = Some(path.clone()),
+                    Step::Shot(path, of) => self.shot = Some((path.clone(), *of)),
                     Step::Quit => stage.quit = true,
                 }
             }
@@ -1348,7 +1628,7 @@ impl Window {
             stage.fullscreen = platform.fullscreen;
         }
         // What moves by an amount arrives in the window's pixels.
-        let scale = self.view.scale;
+        let scale = self.main.view.scale;
         for mut ev in self.pad_events.drain(..) {
             // A pad new to its slot starts with its sensors off.
             if let PadEvent::Connected { slot, .. } | PadEvent::Disconnected { slot } = ev {
@@ -1449,7 +1729,8 @@ impl Window {
         let mut state = GpuState {
             renderer: &mut self.renderer,
             r3d: &mut self.r3d,
-            depth: &mut self.depth,
+            main: &mut self.main,
+            extra: &mut self.extra,
             ts: &mut self.ts,
             atlas_set: &mut self.atlas_set,
             icon_set: &mut self.icon_set,
@@ -1472,10 +1753,16 @@ impl Window {
         }
 
         let (lw, lh) = platform.logical_size;
-        self.size = Point::new(lw.max(1) as f32, lh.max(1) as f32);
+        self.main.size = Point::new(lw.max(1) as f32, lh.max(1) as f32);
         // Before the pointer maps into the app's pixels.
         let display = platform.scale() as f32;
-        self.view = refit(self.fit, &mut self.game_size, self.size, display, stage);
+        self.main.view = refit(
+            self.main.fit,
+            &mut self.main.game_size,
+            self.main.size,
+            display,
+            stage,
+        );
 
         for ev in platform.take_key_events() {
             let key = Key::from_evdev(ev.code);
@@ -1495,7 +1782,7 @@ impl Window {
             }
         }
         let pointer = platform.pointer_state;
-        let (x, y) = self.view.to_game(pointer.x as f32, pointer.y as f32);
+        let (x, y) = self.main.view.to_game(pointer.x as f32, pointer.y as f32);
         let mouse = *stage.devices.pointers.mouse();
         if (x, y) != (mouse.x, mouse.y) {
             let moved = PointerChange::Move { x, y };
@@ -1506,7 +1793,7 @@ impl Window {
         }
         // Held still, the pointer doesn't move; its motion comes this way.
         if platform.pointer_locked() && (pointer.rel_dx, pointer.rel_dy) != (0.0, 0.0) {
-            let s = self.view.scale;
+            let s = self.main.view.scale;
             stage
                 .devices
                 .apply(&InputEvent::mouse(PointerChange::Motion {
@@ -1518,7 +1805,7 @@ impl Window {
             stage.devices.apply(&InputEvent::mouse(change));
         }
         if pointer.scroll_finger && (pointer.scroll_dx, pointer.scroll_dy) != (0.0, 0.0) {
-            let s = self.view.scale;
+            let s = self.main.view.scale;
             stage
                 .devices
                 .apply(&InputEvent::mouse(PointerChange::Swipe {
@@ -1533,7 +1820,7 @@ impl Window {
                     scale: pointer.pinch as f32,
                 }));
         }
-        let view = self.view;
+        let view = self.main.view;
         for (finger, change) in platform.take_touches() {
             for change in touch_changes(change, |x, y| view.to_game(x, y)) {
                 stage.devices.apply(&InputEvent::touch(finger, change));
@@ -1611,75 +1898,14 @@ impl Window {
         textures.materials = stage.shaders.len();
 
         self.ts.begin_frame();
-        let frame = Frame {
-            filter: self.filter,
-            clear: self.clear,
-            face: self.face,
-            view: self.view,
-            window: self.size,
-            scale,
-            layer_base: stage.images.len() as u32,
-        };
-        let mut composer = Composer::new(stage, &frame, &textures.sets);
-        for draw in &stage.draws {
-            composer.draw(&mut self.ts, draw);
-        }
-        let (segs, layer_keys) = composer.finish(&mut self.ts);
-
-        let extent = match &self.backend {
+        self.main.scale = scale;
+        let main_extent = match &self.backend {
             Backend::Wayland { .. } => self.gfx.extent(),
             Backend::Headless { target } => target.extent,
         };
-        fit_layers(
-            &mut textures.layers,
-            &layer_keys,
-            extent,
-            &self.gfx,
-            &self.renderer,
-        )?;
-        let post_keys: &[LayerKey] = if stage.post.is_empty() {
-            &[]
-        } else {
-            &[
-                (usize::MAX, 1f32.to_bits()),
-                (usize::MAX - 1, 1f32.to_bits()),
-            ]
-        };
-        fit_layers(
-            &mut textures.post,
-            post_keys,
-            extent,
-            &self.gfx,
-            &self.renderer,
-        )?;
-
-        // Each post effect draws the last result over the whole frame.
-        let mut post_lists = Vec::new();
-        for (i, shade) in stage.post.iter().enumerate() {
-            let mut list = DrawList::new(scale);
-            let w = self.size;
-            let slot =
-                TexSlot::Tex(frame.layer_base + textures.layers.len() as u32 + (i % 2) as u32);
-            let tex2 = shade.texture.map(|im| TexSlot::Tex(im.0 as u32));
-            list.set_style(
-                crate::BlendMode::Normal,
-                shade.material.0,
-                Some(shade.params),
-                tex2,
-            );
-            let corners = [
-                Point::new(0.0, 0.0),
-                Point::new(w.x, 0.0),
-                Point::new(w.x, w.y),
-                Point::new(0.0, w.y),
-            ];
-            let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-            list.image_quad(corners, slot, uv, Rgba::new(1.0, 1.0, 1.0, 1.0));
-            post_lists.push(list);
-        }
-
-        // 3D: models uploaded and the depth target sized before the frame.
+        // 3D: models uploaded before the frame.
         let scenes3d = stage.scenes3d();
+        let scene_on = stage.scene_surfaces();
         if !scenes3d.is_empty() {
             if self.r3d.is_none() {
                 self.r3d = Some(Renderer3d::new(&self.gfx)?);
@@ -1687,54 +1913,170 @@ impl Window {
             if let Some(r) = &mut self.r3d {
                 r.sync_models(&self.gfx, &stage.models);
             }
-            if self.depth.as_ref().is_none_or(|d| d.extent != extent) {
-                if let Some(d) = self.depth.take() {
+        }
+
+        // Texture slots: the images, each further surface's picture, then
+        // each surface's layers in the order the surfaces draw.
+        let images = stage.images.len() as u32;
+        let pictures = self.extra.len();
+        let mut layer_base = images + pictures as u32;
+        let mut plans = Vec::with_capacity(pictures + 1);
+        // Each scene's box in screen pixels, and its shape; a surface's
+        // scenes sit together.
+        let mut viewports = Vec::with_capacity(scenes3d.len());
+        let mut prepared = Vec::with_capacity(scenes3d.len());
+        // Further surfaces draw first, so the window can show this frame's.
+        for me in (0..pictures).map(Some).chain([None]) {
+            let id = SurfaceId(me.map_or(0, |i| i as u32 + 1));
+            let surface = match me {
+                Some(i) => &mut self.extra[i],
+                None => &mut self.main,
+            };
+            let extent = match me {
+                Some(_) => surface.extent(),
+                None => main_extent,
+            };
+            let frame = Frame {
+                filter: self.filter,
+                clear: surface.clear,
+                face: self.face,
+                view: surface.view,
+                window: surface.size,
+                scale: surface.scale,
+                layer_base,
+                picture_base: images,
+                pictures,
+                me,
+                status: me.is_none(),
+            };
+            self.ts.set_draw_scale(Some(surface.scale));
+            let mut composer = Composer::new(stage, &frame, &self.textures.sets);
+            for draw in routed(&stage.draws, id) {
+                match draw {
+                    Some(draw) => composer.draw(&mut self.ts, draw),
+                    None => composer.leave(),
+                }
+            }
+            let (segs, layer_keys) = composer.finish(&mut self.ts);
+            fit_layers(
+                &mut surface.layers,
+                &layer_keys,
+                extent,
+                &self.gfx,
+                &self.renderer,
+            )?;
+            // Post effects are the window's.
+            let post: &[crate::Shade] = if me.is_none() { &stage.post } else { &[] };
+            let post_keys: &[LayerKey] = if post.is_empty() {
+                &[]
+            } else {
+                &[
+                    (usize::MAX, 1f32.to_bits()),
+                    (usize::MAX - 1, 1f32.to_bits()),
+                ]
+            };
+            fit_layers(
+                &mut surface.post,
+                post_keys,
+                extent,
+                &self.gfx,
+                &self.renderer,
+            )?;
+
+            // Each post effect draws the last result over the whole frame.
+            let mut post_lists = Vec::new();
+            for (i, shade) in post.iter().enumerate() {
+                let mut list = DrawList::new(frame.scale);
+                let w = surface.size;
+                let slot = TexSlot::Tex(layer_base + surface.layers.len() as u32 + (i % 2) as u32);
+                let tex2 = shade.texture.map(|im| TexSlot::Tex(im.0 as u32));
+                list.set_style(
+                    crate::BlendMode::Normal,
+                    shade.material.0,
+                    Some(shade.params),
+                    tex2,
+                );
+                let corners = [
+                    Point::new(0.0, 0.0),
+                    Point::new(w.x, 0.0),
+                    Point::new(w.x, w.y),
+                    Point::new(0.0, w.y),
+                ];
+                let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+                list.image_quad(corners, slot, uv, Rgba::new(1.0, 1.0, 1.0, 1.0));
+                post_lists.push(list);
+            }
+
+            // Its scenes: each one's box is its own, or the surface's whole
+            // space, kept inside the frame.
+            let first = prepared.len();
+            for (i, &(scene, draws)) in scenes3d.iter().enumerate() {
+                if scene_on.get(i) != Some(&id) {
+                    continue;
+                }
+                let (gw, gh) = surface.game_size;
+                let [vx, vy, vw, vh] = scene.viewport.unwrap_or([0.0, 0.0, gw, gh]);
+                let (view, scale) = (surface.view, surface.scale);
+                let at = view.to_window(vx, vy);
+                let (x0, y0) = (
+                    (at.x * scale).round().max(0.0),
+                    (at.y * scale).round().max(0.0),
+                );
+                let x1 = ((at.x + vw * view.scale) * scale)
+                    .round()
+                    .min(extent.width as f32);
+                let y1 = ((at.y + vh * view.scale) * scale)
+                    .round()
+                    .min(extent.height as f32);
+                viewports.push(vk::Rect2D {
+                    offset: vk::Offset2D {
+                        x: x0 as i32,
+                        y: y0 as i32,
+                    },
+                    extent: vk::Extent2D {
+                        width: ((x1 - x0).max(1.0)) as u32,
+                        height: ((y1 - y0).max(1.0)) as u32,
+                    },
+                });
+                prepared.push((scene, draws, vw.max(1.0) / vh.max(1.0)));
+            }
+            let scenes = first..prepared.len();
+            // The depth target is sized before the frame.
+            if !scenes.is_empty() && surface.depth.as_ref().is_none_or(|d| d.extent != extent) {
+                if let Some(d) = surface.depth.take() {
                     unsafe { self.gfx.device.device_wait_idle() }.map_err(|e| e.to_string())?;
                     d.destroy(&self.gfx.device);
                 }
-                self.depth = Some(self.gfx.create_depth_target(extent)?);
+                surface.depth = Some(self.gfx.create_depth_target(extent)?);
             }
-        }
-        let mem_props = self.gfx.mem_props;
-        // Each scene's box: its own, or the app's whole space, in screen
-        // pixels and kept inside the frame; and its shape.
-        let mut viewports = Vec::with_capacity(scenes3d.len());
-        let mut prepared = Vec::with_capacity(scenes3d.len());
-        for &(scene, draws) in &scenes3d {
-            let [vx, vy, vw, vh] =
-                scene
-                    .viewport
-                    .unwrap_or([0.0, 0.0, self.game_size.0, self.game_size.1]);
-            let at = self.view.to_window(vx, vy);
-            let (x0, y0) = (
-                (at.x * scale).round().max(0.0),
-                (at.y * scale).round().max(0.0),
-            );
-            let x1 = ((at.x + vw * self.view.scale) * scale)
-                .round()
-                .min(extent.width as f32);
-            let y1 = ((at.y + vh * self.view.scale) * scale)
-                .round()
-                .min(extent.height as f32);
-            viewports.push(vk::Rect2D {
-                offset: vk::Offset2D {
-                    x: x0 as i32,
-                    y: y0 as i32,
-                },
-                extent: vk::Extent2D {
-                    width: ((x1 - x0).max(1.0)) as u32,
-                    height: ((y1 - y0).max(1.0)) as u32,
-                },
+            // A buffer for each frame slot, if the app reads its pixels.
+            if let (Some(read), Some(picture)) = (surface.read.as_mut(), &surface.picture) {
+                for b in read.buffers.iter_mut().filter(|b| b.is_none()) {
+                    *b = Some(self.gfx.read_buffer(&picture.target)?);
+                }
+            }
+            layer_base += (surface.layers.len() + surface.post.len()) as u32;
+            plans.push(Plan {
+                segs,
+                post_lists,
+                scenes,
+                clear: surface.clear,
             });
-            prepared.push((scene, draws, vw.max(1.0) / vh.max(1.0)));
         }
-        let r3d = &mut self.r3d;
-        let depth = &self.depth;
+        self.ts.set_draw_scale(None);
+        let mem_props = self.gfx.mem_props;
 
         let uploads = std::mem::take(&mut self.ts.pending);
-        let mut sets = textures.sets.clone();
-        sets.extend(textures.layers.iter().map(|l| l.set));
-        sets.extend(textures.post.iter().map(|l| l.set));
+        let mut sets = self.textures.sets.clone();
+        let null = vk::DescriptorSet::null();
+        sets.extend(
+            self.extra
+                .iter()
+                .map(|s| s.picture.as_ref().map_or(null, |l| l.set)),
+        );
+        for s in self.extra.iter().chain([&self.main]) {
+            sets.extend(s.layers.iter().chain(&s.post).map(|l| l.set));
+        }
         let tex_sets = TexSets {
             atlas: self.atlas_set,
             previews: &sets,
@@ -1742,107 +2084,161 @@ impl Window {
             blur: None,
             icons: Some(self.icon_set),
         };
+        let frame_no = self.frames;
+
+        let bgra = matches!(
+            self.gfx.format(),
+            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
+        );
+        // What each surface draws into, in the plans' order.
+        let mut outs: Vec<Out<'_>> = self
+            .extra
+            .iter_mut()
+            .chain([&mut self.main])
+            .map(|s| Out {
+                layers: &s.layers,
+                post: &s.post,
+                picture: s.picture.as_ref(),
+                depth: s.depth.as_ref(),
+                read: s.read.as_mut(),
+            })
+            .collect();
+        let shown: Vec<Option<&Target>> =
+            outs.iter().map(|o| o.picture.map(|l| &l.target)).collect();
+        let r3d = &mut self.r3d;
         let renderer = &mut self.renderer;
-        let clear = self.clear;
-        let layers = &textures.layers;
-        let post = &textures.post;
-        // Draws the frame's passes; the last goes to `last`, or the screen.
+        // Draws every surface's passes; the window's last pass goes to
+        // `last`, or the screen.
         let mut record = |f: &mut crate::Frame<'_>, last: Option<&Target>| -> Result<(), String> {
-            let last_att = || match last {
-                Some(t) => crate::gpu::frame::Attachment::from(t),
-                None => Screen.into(),
-            };
+            use crate::gpu::frame::Attachment;
             let frame_idx = f.frame_idx();
-            let lists: Vec<&DrawList> = segs
+            let lists: Vec<&DrawList> = plans
                 .iter()
-                .map(|s| &s.list)
-                .chain(post_lists.iter())
+                .flat_map(|p| p.segs.iter().map(|s| &s.list).chain(p.post_lists.iter()))
                 .collect();
             let offsets = f.upload(|device, cmd| {
                 renderer.record_pre(device, cmd, frame_idx, &lists, &uploads)
             })?;
-            let root_att = || match post.first() {
-                Some(scene) => crate::gpu::frame::Attachment::from(&scene.target),
-                None => last_att(),
-            };
-            // 3D first, into the root behind the 2D, which then keeps it.
-            let mut drew3d = false;
-            if let (false, Some(r), Some(depth)) =
-                (prepared.is_empty(), r3d.as_mut(), depth.as_ref())
-            {
+            if let (false, Some(r)) = (prepared.is_empty(), r3d.as_mut()) {
                 r.prepare(f.device(), &mem_props, frame_idx, &stage.models, &prepared)?;
-                if !r.is_empty() {
-                    let r = &*r;
-                    f.pass(root_att())
-                        .clear(clear)
-                        .depth_clear(depth, 0.0)
-                        .record(|p| {
-                            r.record(p.device, p.cmd, p.frame_idx, &viewports);
-                            Ok(())
-                        })?;
-                    drew3d = true;
+            }
+            // Where this surface's lists start among the frame's.
+            let mut base = 0;
+            for (plan, out) in plans.iter().zip(outs.iter_mut()) {
+                let clear = plan.clear;
+                let (layers, post) = (out.layers, out.post);
+                let picture = out.picture;
+                let last_att = || match (picture, last) {
+                    (Some(l), _) => Attachment::from(&l.target),
+                    (None, Some(t)) => Attachment::from(t),
+                    (None, None) => Screen.into(),
+                };
+                let root_att = || match post.first() {
+                    Some(scene) => Attachment::from(&scene.target),
+                    None => last_att(),
+                };
+                // 3D first, into the root behind the 2D, which then keeps it.
+                let mut drew3d = false;
+                if let (Some(r), Some(depth)) = (r3d.as_ref(), out.depth) {
+                    if r.draws_in(&plan.scenes) {
+                        f.pass(root_att())
+                            .clear(clear)
+                            .depth_clear(depth, 0.0)
+                            .record(|p| {
+                                r.record(p.device, p.cmd, p.frame_idx, &viewports, &plan.scenes);
+                                Ok(())
+                            })?;
+                        drew3d = true;
+                    }
                 }
-            }
-            for (i, seg) in segs.iter().enumerate() {
-                let dst = match seg.dst {
-                    Dst::Root => root_att(),
-                    Dst::Layer(l) => (&layers[l].target).into(),
-                };
-                let reads: Vec<&Target> = seg.reads.iter().map(|&l| &layers[l].target).collect();
-                let color = if matches!(seg.dst, Dst::Root) {
-                    clear
-                } else {
-                    [0.0; 4]
-                };
-                let pass = f.pass(dst).reads(&reads);
-                // The first root pass keeps what 3D drew there.
-                let pass = if seg.clear && !(i == 0 && drew3d) {
-                    pass.clear(color)
-                } else {
-                    pass.keep()
-                };
-                pass.record(|p| {
-                    renderer.record_pass(
-                        p.device,
-                        p.cmd,
-                        p.extent,
-                        p.frame_idx,
-                        &seg.list,
-                        offsets[i],
-                        &tex_sets,
-                    );
-                    Ok(())
-                })?;
-            }
-            for (k, list) in post_lists.iter().enumerate() {
-                let src = &post[k % 2].target;
-                let dst = if k + 1 == post_lists.len() {
-                    last_att()
-                } else {
-                    (&post[(k + 1) % 2].target).into()
-                };
-                let base = offsets[segs.len() + k];
-                f.pass(dst).reads(&[src]).clear(clear).record(|p| {
-                    renderer.record_pass(
-                        p.device,
-                        p.cmd,
-                        p.extent,
-                        p.frame_idx,
-                        list,
-                        base,
-                        &tex_sets,
-                    );
-                    Ok(())
-                })?;
+                for (i, seg) in plan.segs.iter().enumerate() {
+                    let dst = match seg.dst {
+                        Dst::Root => root_att(),
+                        Dst::Layer(l) => (&layers[l].target).into(),
+                    };
+                    let seen = seg.pictures.iter().filter_map(|&p| shown.get(p)?.as_ref());
+                    let reads: Vec<&Target> = seg
+                        .reads
+                        .iter()
+                        .map(|&l| &layers[l].target)
+                        .chain(seen.copied())
+                        .collect();
+                    let color = if matches!(seg.dst, Dst::Root) {
+                        clear
+                    } else {
+                        [0.0; 4]
+                    };
+                    let pass = f.pass(dst).reads(&reads);
+                    // The first root pass keeps what 3D drew there.
+                    let pass = if seg.clear && !(i == 0 && drew3d) {
+                        pass.clear(color)
+                    } else {
+                        pass.keep()
+                    };
+                    pass.record(|p| {
+                        renderer.record_pass(
+                            p.device,
+                            p.cmd,
+                            p.extent,
+                            p.frame_idx,
+                            &seg.list,
+                            offsets[base + i],
+                            &tex_sets,
+                        );
+                        Ok(())
+                    })?;
+                }
+                for (k, list) in plan.post_lists.iter().enumerate() {
+                    let src = &post[k % 2].target;
+                    let dst = if k + 1 == plan.post_lists.len() {
+                        last_att()
+                    } else {
+                        (&post[(k + 1) % 2].target).into()
+                    };
+                    let at = offsets[base + plan.segs.len() + k];
+                    f.pass(dst).reads(&[src]).clear(clear).record(|p| {
+                        renderer.record_pass(
+                            p.device,
+                            p.cmd,
+                            p.extent,
+                            p.frame_idx,
+                            list,
+                            at,
+                            &tex_sets,
+                        );
+                        Ok(())
+                    })?;
+                }
+                base += plan.segs.len() + plan.post_lists.len();
+                // Its pixels for the app: collect the copy this slot made
+                // last time round, which is whole by now, then copy again.
+                if let (Some(read), Some(picture)) = (out.read.as_deref_mut(), picture) {
+                    let slot = frame_idx % read.buffers.len();
+                    if let Some(buffer) = read.buffers[slot].as_ref() {
+                        if let Some(shows) = read.copied[slot].take() {
+                            let mut bytes = buffer.bytes(f.device())?;
+                            if bgra {
+                                for px in bytes.chunks_exact_mut(4) {
+                                    px.swap(0, 2);
+                                }
+                            }
+                            read.latest = Some((shows, bytes));
+                        }
+                        f.copy_out(&picture.target, buffer.buf);
+                        read.copied[slot] = Some(frame_no);
+                    }
+                }
             }
             Ok(())
         };
+        let shot = self.shot.take();
+        let window_shot = shot.as_ref().filter(|(_, of)| *of == SurfaceId::MAIN);
         match &self.backend {
             Backend::Wayland { .. } => {
                 self.gfx
                     .frame(|f| record(f, None))
                     .map_err(|e| format!("render failed: {e}"))?;
-                if let Some(path) = self.shot.take() {
+                if let Some((path, _)) = window_shot {
                     // The swapchain can't be read back; draw the frame again
                     // into a target that can.
                     unsafe { self.gfx.device.device_wait_idle() }.map_err(|e| e.to_string())?;
@@ -1850,7 +2246,7 @@ impl Window {
                         .gfx
                         .create_target(self.gfx.extent(), self.gfx.format())?;
                     let drawn = self.gfx.frame_offscreen(|f| record(f, Some(&target)));
-                    let saved = drawn.and_then(|_| save_png(&self.gfx, &target, &path));
+                    let saved = drawn.and_then(|_| save_png(&self.gfx, &target, path));
                     target.destroy(&self.gfx.device);
                     saved?;
                 }
@@ -1859,10 +2255,23 @@ impl Window {
                 self.gfx
                     .frame_offscreen(|f| record(f, Some(target)))
                     .map_err(|e| format!("render failed: {e}"))?;
-                if let Some(path) = self.shot.take() {
-                    save_png(&self.gfx, target, &path)?;
+                if let Some((path, _)) = window_shot {
+                    save_png(&self.gfx, target, path)?;
                 }
                 clock::advance_virtual(Duration::from_secs(1) / 60);
+            }
+        }
+        // A further surface's picture is a target already.
+        if let Some((path, of)) = shot.as_ref().filter(|(_, of)| *of != SurfaceId::MAIN) {
+            let surface = (of.0 as usize)
+                .checked_sub(1)
+                .and_then(|i| self.extra.get(i));
+            match surface.and_then(|s| s.picture.as_ref()) {
+                Some(picture) => {
+                    unsafe { self.gfx.device.device_wait_idle() }.map_err(|e| e.to_string())?;
+                    save_png(&self.gfx, &picture.target, path)?;
+                }
+                None => crate::log_w!("Render", "{}: no surface {}", path.display(), of.0),
             }
         }
         self.frames += 1;
@@ -1870,8 +2279,8 @@ impl Window {
             crate::log_d!(
                 "Render",
                 "first frame, {}x{} at scale {scale}",
-                self.size.x,
-                self.size.y,
+                self.main.size.x,
+                self.main.size.y,
             );
         }
         Ok(())
@@ -1967,8 +2376,8 @@ impl Drop for Window {
         if let Some(mut r) = self.r3d.take() {
             r.destroy(&self.gfx.device);
         }
-        if let Some(d) = self.depth.take() {
-            d.destroy(&self.gfx.device);
+        for s in self.extra.iter_mut().chain([&mut self.main]) {
+            s.release(&self.gfx);
         }
         self.textures.release(&self.gfx);
         unsafe {
@@ -1982,6 +2391,58 @@ impl Drop for Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_surface_gets_the_draws_made_while_it_was_set() {
+        let line = |y: f32| Draw::Line {
+            from: [0.0, y],
+            to: [1.0, y],
+            width: 1.0,
+            color: 0,
+            alpha: 1.0,
+        };
+        let second = SurfaceId(1);
+        let draws = [
+            line(0.0),
+            Draw::Surface(second),
+            line(1.0),
+            Draw::Surface(second),
+            line(2.0),
+            Draw::Surface(SurfaceId::MAIN),
+            line(3.0),
+        ];
+        // Each draw by its line's height, with a leave as -1.
+        let ys = |id| {
+            let got = routed(&draws, id).into_iter().map(|d| match d {
+                Some(Draw::Line { from, .. }) => from[1],
+                _ => -1.0,
+            });
+            got.collect::<Vec<_>>()
+        };
+        assert_eq!(ys(SurfaceId::MAIN), [0.0, -1.0, 3.0]);
+        assert_eq!(
+            ys(second),
+            [1.0, 2.0, -1.0],
+            "naming it again isn't leaving"
+        );
+        assert!(ys(SurfaceId(7)).is_empty(), "no such surface draws nothing");
+    }
+
+    #[test]
+    fn a_further_surface_fits_the_app_to_its_own_pixels() {
+        let s = Surface::new(
+            Fit::Letterbox,
+            (320.0, 240.0),
+            [0.0; 4],
+            Point::new(800.0, 480.0),
+            1.0,
+        );
+        let e = s.extent();
+        assert_eq!((e.width, e.height), (800, 480));
+        // Twice the size, centred: 80 pixels of letterbox each side.
+        assert_eq!((s.view.scale, s.view.x, s.view.y), (2.0, 80.0, 0.0));
+        assert_eq!(s.view.to_game(480.0, 240.0), (200.0, 120.0));
+    }
 
     #[test]
     fn a_finger_presses_where_it_lands_in_the_apps_pixels() {
