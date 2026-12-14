@@ -37,6 +37,7 @@ mod clipboard;
 mod cursor;
 mod gamepad;
 mod lock;
+mod touch;
 
 pub const BTN_LEFT: u32 = 272;
 pub const BTN_RIGHT: u32 = 273;
@@ -50,6 +51,7 @@ pub const BTN_TASK: u32 = 279;
 // can consume them without depending on Wayland. Re-exported so
 // `window::wayland::PointerState` paths resolve too.
 pub use crate::input::PointerState;
+pub use touch::TouchChange;
 
 /// A resolved key press (or repeat), or a release.
 #[derive(Clone, Debug)]
@@ -198,6 +200,8 @@ pub struct Platform {
 
     /// The seat's gamepads, when the compositor hands them out itself.
     gamepads: Option<gamepad::Pads>,
+    /// Fingers on a touch screen; see `touch.rs`.
+    touch: touch::Touch,
 
     /// Holding the pointer still for a drag; see `lock.rs`.
     lock: lock::Lock,
@@ -316,7 +320,7 @@ pub fn init(title: &str, app_id: &str, logical: (u32, u32)) -> Result<Init, Stri
     let cursor_surface = matches!(cursor_source, cursor::Source::Theme(_))
         .then(|| compositor.create_surface(&qh, ()));
     let gamepads = globals
-        .bind::<gamepad::Manager, _, _>(&qh, 1..=1, ())
+        .bind::<gamepad::Manager, _, _>(&qh, 1..=2, ())
         .ok()
         .map(|m| gamepad::Pads::new(m, &seat, &surface, &qh));
 
@@ -380,6 +384,7 @@ pub fn init(title: &str, app_id: &str, logical: (u32, u32)) -> Result<Init, Stri
         input_serial: None,
         qh: qh.clone(),
         gamepads,
+        touch: touch::Touch::default(),
     };
 
     while !platform.configured {
@@ -807,6 +812,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for Platform {
                     }
                 }
             }
+            state.follow_touch(seat, caps.contains(wl_seat::Capability::Touch), qh);
             if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
                 let pointer = seat.get_pointer(qh, ());
                 if let Some(g) = &state.gestures {

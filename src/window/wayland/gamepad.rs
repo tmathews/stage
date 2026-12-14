@@ -15,10 +15,10 @@
 //! | Input only while the window holds the pads | Leaving lets go of all of it |
 //! | Slots follow the compositor's player numbers | So every app agrees who player one is |
 
-use wayland_client::{delegate_noop, Connection, Dispatch, QueueHandle, WEnum};
+use wayland_client::{delegate_noop, Connection, Dispatch, Proxy, QueueHandle, WEnum};
 
 use super::Platform;
-use crate::input::{Axis, Button, Family, PadEvent, MAX_PADS};
+use crate::input::{Axis, Button, Family, PadEvent, Side, MAX_PADS, MAX_TOUCHES};
 
 /// The client code, generated from the XML.
 #[allow(dead_code, non_camel_case_types, unused_unsafe, unused_variables)]
@@ -81,6 +81,50 @@ struct Entry {
     pending: Vec<PadEvent>,
     /// The last gyroscope reading's time, in microseconds.
     last_gyro: Option<u64>,
+    /// The fingers on its touchpad, to lift on leave.
+    touches: Touches,
+    /// It has a pointer on some half, and the app wants them on.
+    pointer: bool,
+    cursors: bool,
+}
+
+/// Which fingers are on a pad's touchpad, a bit each.
+#[derive(Default)]
+struct Touches(u8);
+
+impl Touches {
+    /// A finger at a point on the protocol's 16-bit scale, or lifted.
+    fn set(&mut self, slot: usize, contact: u32, at: Option<(u32, u32)>, out: &mut Vec<PadEvent>) {
+        let contact = contact as usize;
+        if contact >= MAX_TOUCHES {
+            return;
+        }
+        let bit = 1 << contact;
+        if at.is_none() && self.0 & bit == 0 {
+            return;
+        }
+        self.0 = if at.is_some() {
+            self.0 | bit
+        } else {
+            self.0 & !bit
+        };
+        let at = at.map(|(x, y)| [x, y].map(|v| (v as f32 / 65535.0).clamp(0.0, 1.0)));
+        out.push(PadEvent::Touch { slot, contact, at });
+    }
+
+    fn lift_all(&mut self, slot: usize, out: &mut Vec<PadEvent>) {
+        for contact in 0..MAX_TOUCHES as u32 {
+            self.set(slot, contact, None, out);
+        }
+    }
+}
+
+fn side(s: WEnum<pad_v1::Side>) -> Option<Side> {
+    match s {
+        WEnum::Value(pad_v1::Side::Left) => Some(Side::Left),
+        WEnum::Value(pad_v1::Side::Right) => Some(Side::Right),
+        _ => None,
+    }
 }
 
 /// The seat's pads, through the protocol.
@@ -173,6 +217,16 @@ impl Entry {
         }
         self.down = 0;
         self.axes = [0.0; 6];
+        self.touches.lift_all(slot, out);
+    }
+
+    /// Asks for the pad's pointers as the app wants them. The compositor
+    /// turns them off when the window loses the pad, so this is asked again
+    /// on its return.
+    fn ask_cursors(&self) {
+        if self.held && self.pointer && self.object.version() >= 2 {
+            self.object.set_pointers(self.cursors.into());
+        }
     }
 
     fn button(&mut self, slot: usize, button: Button, down: bool) {
@@ -251,6 +305,15 @@ impl Platform {
         e.motion = on;
         if e.held && e.accel && e.gyro {
             e.object.set_sensors(on.into());
+        }
+    }
+
+    /// Turns a pad's own pointers on or off: the sensors that make half of
+    /// it a mouse.
+    pub fn pad_cursors(&mut self, slot: usize, on: bool) {
+        if let Some(e) = self.pad_entry(slot).filter(|e| e.cursors != on) {
+            e.cursors = on;
+            e.ask_cursors();
         }
     }
 
@@ -348,6 +411,9 @@ impl Dispatch<Seat, ()> for Platform {
             axes: [0.0; 6],
             pending: Vec::new(),
             last_gyro: None,
+            touches: Touches::default(),
+            pointer: false,
+            cursors: false,
         });
     }
 
@@ -397,6 +463,7 @@ impl Dispatch<Object, ()> for Platform {
                 WEnum::Value(pad_v1::Sensor::Gyroscope) => e.gyro = true,
                 _ => {}
             },
+            Event::PointerInfo { .. } => e.pointer = true,
             Event::Done => e.done = true,
             Event::Player { player } => {
                 e.player = player;
@@ -416,6 +483,9 @@ impl Dispatch<Object, ()> for Platform {
                 placing = true;
                 if e.motion && e.accel && e.gyro {
                     e.object.set_sensors(1);
+                }
+                if e.cursors {
+                    e.ask_cursors();
                 }
             }
             Event::Leave { .. } => {
@@ -477,8 +547,29 @@ impl Dispatch<Object, ()> for Platform {
                     p.events.push(ev);
                 }
             }
-            // The link, battery, touchpad and lights, which Stage has no
-            // place for yet. Buttons and axes are named as they arrive.
+            Event::TouchDown { contact, x, y } | Event::TouchMotion { contact, x, y } => {
+                if let Some(slot) = e.slot {
+                    e.touches.set(slot, contact, Some((x, y)), &mut e.pending);
+                }
+            }
+            Event::TouchUp { contact } => {
+                if let Some(slot) = e.slot {
+                    e.touches.set(slot, contact, None, &mut e.pending);
+                }
+            }
+            Event::PointerMotion { side: s, dx, dy } => {
+                if let (Some(slot), Some(side)) = (e.slot, side(s)) {
+                    e.pending.push(PadEvent::Cursor {
+                        slot,
+                        side,
+                        dx: dx as f32,
+                        dy: dy as f32,
+                    });
+                }
+            }
+            // The link, battery and lights, which Stage has no place for
+            // yet. Buttons and axes are named as they arrive, and a
+            // touchpad needs no telling of: its touches are enough.
             _ => {}
         }
         if placing {
@@ -501,6 +592,29 @@ mod tests {
         assert_eq!(scale(Axis::LeftX, 0), 0.0);
         assert_eq!(scale(Axis::RightTrigger, 65535), 1.0);
         assert_eq!(scale(Axis::RightTrigger, 0), 0.0);
+    }
+
+    #[test]
+    fn touches_scale_and_lift_on_leave() {
+        let mut t = Touches::default();
+        let mut out = Vec::new();
+        t.set(2, 0, Some((0, 65535)), &mut out);
+        t.set(2, 1, Some((32768, 0)), &mut out);
+        t.set(2, 9, Some((0, 0)), &mut out);
+        let touch = |contact, at| PadEvent::Touch {
+            slot: 2,
+            contact,
+            at,
+        };
+        assert_eq!(out[0], touch(0, Some([0.0, 1.0])));
+        assert!(
+            matches!(out[1], PadEvent::Touch { at: Some([x, _]), .. } if (x - 0.5).abs() < 1e-4)
+        );
+        assert_eq!(out.len(), 2, "a finger past the last tracked is dropped");
+        out.clear();
+        t.set(2, 1, None, &mut out);
+        t.lift_all(2, &mut out);
+        assert_eq!(out, [touch(1, None), touch(0, None)]);
     }
 
     #[test]

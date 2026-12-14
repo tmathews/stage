@@ -28,7 +28,7 @@ use crate::render2d::{DrawList, Filter, Renderer2d, Rgba, TexSets, TexSlot};
 use crate::render3d::Renderer3d;
 use crate::shape::{Spacing, TextLayout, TextLine};
 use crate::text::{IconId, TextSystem, Weight};
-use crate::window::wayland::{self, Platform};
+use crate::window::wayland::{self, Platform, TouchChange};
 use crate::{Gfx, Screen};
 
 /// Maps the app's pixels into the window: scaled to fit and centred. A
@@ -1377,6 +1377,12 @@ impl Window {
                 platform.pad_motion(slot, want);
             }
         }
+        // Pad cursors likewise; the platform asks only when it changes.
+        if let Backend::Wayland { platform, .. } = &mut self.backend {
+            for (slot, on) in stage.pad_cursors.iter().enumerate() {
+                platform.pad_cursors(slot, *on);
+            }
+        }
 
         self.take_fonts(false);
         stage.images.collect(false);
@@ -1511,6 +1517,12 @@ impl Window {
                 .apply(&InputEvent::mouse(PointerChange::Pinch {
                     scale: pointer.pinch as f32,
                 }));
+        }
+        let view = self.view;
+        for (finger, change) in platform.take_touches() {
+            for change in touch_changes(change, |x, y| view.to_game(x, y)) {
+                stage.devices.apply(&InputEvent::touch(finger, change));
+            }
         }
         platform.end_input_frame();
         true
@@ -1851,6 +1863,28 @@ impl Window {
     }
 }
 
+/// What a finger did, as changes to its pointer, with `place` mapping the
+/// window's pixels into the app's. A finger holds the left button while it
+/// touches, and is gone once it lifts.
+fn touch_changes(
+    change: TouchChange,
+    place: impl Fn(f32, f32) -> (f32, f32),
+) -> Vec<PointerChange> {
+    let button = |down| PointerChange::Button {
+        button: MouseButton::Left,
+        down,
+    };
+    let at = |x: f64, y: f64| {
+        let (x, y) = place(x as f32, y as f32);
+        PointerChange::Move { x, y }
+    };
+    match change {
+        TouchChange::Down { x, y } => vec![at(x, y), button(true)],
+        TouchChange::Move { x, y } => vec![at(x, y)],
+        TouchChange::Up => vec![button(false), PointerChange::Gone],
+    }
+}
+
 /// The mouse button changes a pointer state holds against what `held`
 /// says is down. A press and release inside one poll arrive as both.
 fn mouse_changes(p: &PointerState, held: impl Fn(MouseButton) -> bool) -> Vec<PointerChange> {
@@ -1933,6 +1967,28 @@ impl Drop for Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finger_presses_where_it_lands_in_the_apps_pixels() {
+        // A window twice the app's size, letterboxed 10 pixels in.
+        let view = View {
+            scale: 2.0,
+            x: 10.0,
+            y: 0.0,
+        };
+        let place = |x, y| view.to_game(x, y);
+        let press = |down| PointerChange::Button {
+            button: MouseButton::Left,
+            down,
+        };
+        let down = touch_changes(TouchChange::Down { x: 110.0, y: 40.0 }, place);
+        assert_eq!(
+            down,
+            [PointerChange::Move { x: 50.0, y: 20.0 }, press(true)]
+        );
+        let up = touch_changes(TouchChange::Up, place);
+        assert_eq!(up, [press(false), PointerChange::Gone]);
+    }
 
     #[test]
     fn a_click_inside_one_poll_is_a_press_and_release() {
