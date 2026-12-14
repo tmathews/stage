@@ -22,7 +22,8 @@ use crate::gpu::Target;
 use crate::image_upload::{Made, Uploader};
 use crate::images::{Image, Images};
 use crate::input::{
-    InputEvent, Key, MouseButton, PadEvent, PointerChange, PointerState, Script, Step, MAX_PADS,
+    InputEvent, Key, MouseButton, Origin, PadEvent, PointerChange, PointerState, Script, Step,
+    MAX_PADS,
 };
 use crate::render2d::{DrawList, Filter, Renderer2d, Rgba, TexSets, TexSlot};
 use crate::render3d::Renderer3d;
@@ -1346,14 +1347,28 @@ impl Window {
             platform.set_cursor(stage.cursor);
             stage.fullscreen = platform.fullscreen;
         }
-        for ev in self.pad_events.drain(..) {
+        // What moves by an amount arrives in the window's pixels.
+        let scale = self.view.scale;
+        for mut ev in self.pad_events.drain(..) {
             // A pad new to its slot starts with its sensors off.
             if let PadEvent::Connected { slot, .. } | PadEvent::Disconnected { slot } = ev {
                 if let Some(m) = self.motion_on.get_mut(slot) {
                     *m = false;
                 }
             }
+            if let PadEvent::Cursor { dx, dy, .. } = &mut ev {
+                (*dx, *dy) = (*dx / scale, *dy / scale);
+            }
             stage.devices.apply(&InputEvent::Pad(ev));
+        }
+        if let Backend::Wayland { platform, .. } = &mut self.backend {
+            for (n, mut change) in platform.take_mice() {
+                if let PointerChange::Motion { dx, dy } = &mut change {
+                    (*dx, *dy) = (*dx / scale, *dy / scale);
+                }
+                let origin = Origin::Mouse(n);
+                stage.devices.apply(&InputEvent::Pointer { origin, change });
+            }
         }
         for (slot, strong, weak, seconds) in stage.rumbles.drain(..) {
             if let Some(pads) = &mut self.pads {

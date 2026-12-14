@@ -102,6 +102,7 @@ opening the window, with its line number in the error.
 | `touch <finger> move <x> <y>` | `48 touch 0 move 140 80` | Move that finger |
 | `touch <finger> up` | `49 touch 0 up` | Lift it |
 | `pointer <n> move <x> <y>` | `50 pointer 1 move 30 30` | Move a further mouse, numbered from 1 |
+| `pointer <n> motion <dx> <dy>` | `50 pointer 1 motion 8 0` | Move it by an amount, as a real one reports |
 | `pointer <n> <Button> down\|up` | `51 pointer 1 Left down` | Press or release a button on it |
 | `pointer <n> gone` | `52 pointer 1 gone` | Unplug it |
 | `pad <n> connect [family] [motion]` | `0 pad 0 connect playstation motion` | Plug in gamepad `n` (0 to 3), with motion sensors when `motion` is given |

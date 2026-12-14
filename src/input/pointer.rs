@@ -81,6 +81,13 @@ pub enum Origin {
 impl Origin {
     /// The desktop's own pointer.
     pub const MOUSE: Origin = Origin::Mouse(0);
+
+    /// Whether Stage keeps this pointer's place: a pad's cursor and a
+    /// further mouse say only how far they moved, where the desktop's
+    /// pointer and a finger say where they are.
+    pub fn kept(self) -> bool {
+        matches!(self, Origin::Pad { .. } | Origin::Mouse(1..))
+    }
 }
 
 /// One change to a pointer.
@@ -260,8 +267,8 @@ impl Pointers {
             Some(i) => i,
             None => {
                 let mut p = Pointer::new(origin);
-                // A pad's cursor has no place of its own to start from.
-                if p.of_pad() {
+                // It reports only how far it moves, so it starts mid-app.
+                if origin.kept() {
                     (p.x, p.y) = (self.bounds.0 / 2.0, self.bounds.1 / 2.0);
                     p.placed = true;
                 }
@@ -289,12 +296,17 @@ impl Pointers {
                 (p.x, p.y, p.placed) = (x, y, true);
             }
             PointerChange::Motion { dx, dy } => {
-                let Origin::Pad { slot, .. } = origin else {
+                // The desktop's own pointer is placed by the desktop; this
+                // is its motion while held still.
+                if !origin.kept() {
                     p.motion.0 += dx;
                     p.motion.1 += dy;
                     return false;
+                }
+                let s = match origin {
+                    Origin::Pad { slot, .. } => speed.get(slot).copied().unwrap_or(1.0),
+                    _ => 1.0,
                 };
-                let s = speed.get(slot).copied().unwrap_or(1.0);
                 p.motion.0 += dx * s;
                 p.motion.1 += dy * s;
                 p.x += dx * s;
@@ -495,5 +507,32 @@ mod tests {
         assert!(p.get(cursor).unwrap().released(LEFT));
         p.end_tick();
         assert!(p.get(cursor).is_none());
+    }
+
+    #[test]
+    fn a_further_mouse_is_kept_a_place_and_can_lead() {
+        let mut p = Pointers {
+            bounds: (200.0, 100.0),
+            ..Pointers::default()
+        };
+        let second = Origin::Mouse(1);
+        p.apply(
+            second,
+            &PointerChange::Motion {
+                dx: -30.0,
+                dy: 10.0,
+            },
+        );
+        let m = *p.get(second).unwrap();
+        assert_eq!((m.x, m.y), (70.0, 60.0));
+        p.apply(second, &press(true));
+        assert_eq!(p.primary().origin, second);
+        p.apply(second, &PointerChange::Gone);
+        p.end_tick();
+        assert_eq!(p.primary().origin, Origin::MOUSE);
+        // The desktop's own never goes.
+        p.apply(Origin::MOUSE, &PointerChange::Gone);
+        p.end_tick();
+        assert_eq!(p.all().len(), 1);
     }
 }

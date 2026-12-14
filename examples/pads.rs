@@ -215,12 +215,17 @@ fn main() -> ExitCode {
         for (slot, pad) in pads.iter().enumerate() {
             draw_pad(&mut stage, slot, pad, &aims[slot]);
         }
-        // Each pad's own cursors, which the app draws: a cross per half.
-        for cursor in stage.pointers(0).iter().filter(|p| p.of_pad()) {
-            let Origin::Pad { slot, side } = cursor.origin else {
-                continue;
+        // The cursors the app draws itself: one for each half of a pad, and
+        // one for each mouse beyond the desktop's own.
+        for cursor in stage.pointers(0) {
+            let (name, color) = match cursor.origin {
+                Origin::Pad { slot, side } => (
+                    format!("{slot} {}", side.name()),
+                    [0xFFCC44, 0x88DD88][side as usize],
+                ),
+                Origin::Mouse(n) if n > 0 => (format!("mouse {n}"), 0x88CCFF),
+                _ => continue,
             };
-            let color = [0xFFCC44, 0x88DD88][side as usize];
             for (w, h) in [(17.0, 1.0), (1.0, 17.0)] {
                 stage.draw(Draw::Rect {
                     x: cursor.x - w / 2.0,
@@ -233,7 +238,7 @@ fn main() -> ExitCode {
                 });
             }
             stage.draw(Draw::Label(Label::new(
-                format!("{slot} {}", side.name()),
+                name,
                 cursor.x + 10.0,
                 cursor.y + 4.0,
                 12.0,

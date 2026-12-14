@@ -37,6 +37,7 @@ mod clipboard;
 mod cursor;
 mod gamepad;
 mod lock;
+mod pointers;
 mod touch;
 
 pub const BTN_LEFT: u32 = 272;
@@ -200,6 +201,8 @@ pub struct Platform {
 
     /// The seat's gamepads, when the compositor hands them out itself.
     gamepads: Option<gamepad::Pads>,
+    /// The seat's mice apart, when the compositor tells them apart.
+    mice: Option<pointers::Mice>,
     /// Fingers on a touch screen; see `touch.rs`.
     touch: touch::Touch,
 
@@ -323,6 +326,10 @@ pub fn init(title: &str, app_id: &str, logical: (u32, u32)) -> Result<Init, Stri
         .bind::<gamepad::Manager, _, _>(&qh, 1..=2, ())
         .ok()
         .map(|m| gamepad::Pads::new(m, &seat, &surface, &qh));
+    let mice = globals
+        .bind::<pointers::Manager, _, _>(&qh, 1..=1, ())
+        .ok()
+        .map(|m| pointers::Mice::new(m, &seat, &surface, &qh));
 
     let clipboard = {
         let manager: Option<clipboard::Manager> = globals.bind(&qh, 1..=3, ()).ok();
@@ -384,6 +391,7 @@ pub fn init(title: &str, app_id: &str, logical: (u32, u32)) -> Result<Init, Stri
         input_serial: None,
         qh: qh.clone(),
         gamepads,
+        mice,
         touch: touch::Touch::default(),
     };
 

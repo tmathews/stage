@@ -142,6 +142,10 @@ impl Script {
                             x: num(x)?,
                             y: num(y)?,
                         },
+                        ["motion", dx, dy] => PointerChange::Motion {
+                            dx: num(dx)?,
+                            dy: num(dy)?,
+                        },
                         ["gone"] => PointerChange::Gone,
                         [b, d] => button(b, d)?,
                         _ => return Err(bad()),
