@@ -1,0 +1,15 @@
+id = "r8176d9kfn7znbxm814karyje4"
+kind = "todo"
+title = "Readbacks that finish on a later frame"
+description = """
+Reading a target back waits for the GPU. Screenshots and game code ask for
+a region's pixels from inside a frame and poll for them later, so a
+readback must not stall the frame.
+
+- Record a readback of a region into a frame, and return a request id.
+- Poll the request: pending, done with the pixels copied, or failed."""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 2
+state = "open"
+created_at = "2026-12-14T15:06:21.687420801Z"
+updated_at = "2026-12-14T15:06:21.687438885Z"

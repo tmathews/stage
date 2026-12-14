@@ -1,0 +1,15 @@
+id = "amtfvqa3q94a9ahbpb65jvcag0"
+kind = "todo"
+title = "Separate colour and alpha blending, and colour write masks"
+description = """
+A pipeline has one blend shared by every colour target. A game's render
+state sets source and destination factors and the blend op separately for
+colour and alpha, and a colour write mask per draw.
+
+- Split blend factors and ops into colour and alpha.
+- Add a colour write mask, and allow a blend per target."""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 2
+state = "open"
+created_at = "2026-12-14T15:06:21.680449231Z"
+updated_at = "2026-12-14T15:06:21.680466003Z"

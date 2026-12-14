@@ -1,0 +1,16 @@
+id = "mjem66ay191khd9fpkkfcv6fsg"
+kind = "todo"
+title = "Up to four colour targets with a depth/stencil buffer"
+description = """
+A pass can write several colour targets, but only with a depth buffer.
+Some shaders write three colour targets into one pass with a depth/stencil
+buffer, and writes to targets a pass lacks must be dropped rather than
+fail validation.
+
+- Allow up to four colour targets beside a depth/stencil target.
+- Keep a pipeline valid when a pass has fewer targets than its shader writes."""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 2
+state = "open"
+created_at = "2026-12-14T15:06:21.682780909Z"
+updated_at = "2026-12-14T15:06:21.682797621Z"

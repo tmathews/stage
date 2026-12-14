@@ -1,0 +1,16 @@
+id = "tkdtm0yd155h12b1zjhzcapg48"
+kind = "todo"
+title = "Stencil test and write per draw"
+description = """
+Depth targets reject combined depth/stencil formats, and pipelines have no
+stencil state. A game's draw list sets stencil per draw: reference,
+compare, pass, fail and depth-fail ops, and read and write masks. Masked
+UI depends on it.
+
+- Accept depth/stencil formats in targets, with a stencil clear value.
+- Add stencil state to the pipeline builder, with the reference dynamic."""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 2
+state = "open"
+created_at = "2026-12-14T15:06:21.678018897Z"
+updated_at = "2026-12-14T15:06:21.678042361Z"

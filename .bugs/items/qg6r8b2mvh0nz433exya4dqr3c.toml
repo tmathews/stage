@@ -1,0 +1,14 @@
+id = "qg6r8b2mvh0nz433exya4dqr3c"
+kind = "todo"
+title = "2D array and 3D textures"
+description = """
+Textures and targets are single-layer 2D. Flipbooks load as 2D arrays,
+and some effects sample 3D textures.
+
+- Create, upload and sample 2D arrays by layer and 3D textures by slice.
+- Upload a box: a region of rows, layers or slices, at a mip level."""
+author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
+severity = 2
+state = "open"
+created_at = "2026-12-14T15:06:21.685097539Z"
+updated_at = "2026-12-14T15:06:21.685115362Z"
