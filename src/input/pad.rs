@@ -5,6 +5,8 @@
 //! Xbox pad, Cross on a PlayStation one and B on a Nintendo one. The
 //! [`Family`] says which, for showing the right prompt.
 
+use super::pointer::Side;
+
 /// The most gamepads tracked at once. Each keeps its slot while connected,
 /// so player two stays player two when player one's pad drops out.
 pub const MAX_PADS: usize = 4;
@@ -270,7 +272,13 @@ pub struct Pad {
     /// each axis: every reading in between, each over its own interval.
     /// For aiming, where the last reading alone would miss most of them.
     pub turned: [f32; 3],
+    /// Where each finger is on the pad's touchpad, from 0 at its top left
+    /// to 1 at its bottom right, or `None` while that finger is up.
+    pub touches: [Option<[f32; 2]>; MAX_TOUCHES],
 }
+
+/// The most fingers tracked on one pad's touchpad.
+pub const MAX_TOUCHES: usize = 2;
 
 impl Pad {
     /// Held, or tapped since the previous tick.
@@ -327,5 +335,22 @@ pub enum PadEvent {
         slot: usize,
         value: [f32; 3],
         seconds: f32,
+    },
+    /// A finger on the pad's touchpad: where it is, from 0 at the top left
+    /// to 1 at the bottom right, or `None` once it lifts.
+    Touch {
+        slot: usize,
+        contact: usize,
+        at: Option<[f32; 2]>,
+    },
+    /// The pad's own cursor moved, from the sensor on one half of it: how
+    /// far, in app pixels before its player's speed. Its place is in the
+    /// [`Pointers`](crate::input::Pointers), as
+    /// [`Origin::Pad`](crate::input::Origin::Pad).
+    Cursor {
+        slot: usize,
+        side: Side,
+        dx: f32,
+        dy: f32,
     },
 }

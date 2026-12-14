@@ -9,9 +9,10 @@
 use std::fmt::Write;
 use std::hash::Hash;
 
-use super::device::{DeviceState, MouseButton};
+use super::device::DeviceState;
 use super::keys::Key;
 use super::pad::{Axis, Button, MAX_PADS};
+use super::pointer::{MouseButton, Origin, Pointer};
 
 /// What an action is bound to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -61,9 +62,10 @@ impl State {
 #[derive(Clone, Debug)]
 pub struct Player<A> {
     pub keyboard: bool,
-    pub mouse: bool,
+    /// Which mice and fingers are this player's.
+    pub pointer: PointerChoice,
     /// Optional, so several players can share one keyboard, or each take a
-    /// pad.
+    /// pad. A pad's own cursors come with it.
     pub pad: PadChoice,
     /// What this player's actions are bound to: edit it to rebind, or
     /// replace it with a profile read by [`InputMap::from_text`].
@@ -76,6 +78,17 @@ pub enum PadChoice {
     /// Every connected pad: one player, any controller.
     Any,
     Slot(usize),
+}
+
+/// Which pointers on the desk a player reads: mice and fingers, but not a
+/// pad's cursors, which follow the pad.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointerChoice {
+    None,
+    /// Every mouse and every finger.
+    Any,
+    /// One mouse, numbered from 0, where the desktop tells them apart.
+    Mouse(usize),
 }
 
 impl<A> Default for Player<A> {
@@ -91,7 +104,7 @@ impl<A> Player<A> {
     pub fn new(bindings: InputMap<A>) -> Player<A> {
         Player {
             keyboard: true,
-            mouse: true,
+            pointer: PointerChoice::Any,
             pad: PadChoice::Any,
             bindings,
         }
@@ -101,10 +114,27 @@ impl<A> Player<A> {
     pub fn on_pad(slot: usize, bindings: InputMap<A>) -> Player<A> {
         Player {
             keyboard: false,
-            mouse: false,
+            pointer: PointerChoice::None,
             pad: PadChoice::Slot(slot),
             bindings,
         }
+    }
+
+    /// Whether a pointer is this player's: a mouse or finger it chose, or
+    /// the cursor of a pad it reads. Nothing is stored to say so, which is
+    /// why a pad that changes hands takes its cursors along.
+    pub fn owns(&self, origin: Origin) -> bool {
+        match (origin, self.pointer) {
+            (Origin::Pad { slot, .. }, _) => self.slots().contains(&slot),
+            (_, PointerChoice::Any) => true,
+            (Origin::Mouse(n), PointerChoice::Mouse(mine)) => n == mine,
+            _ => false,
+        }
+    }
+
+    /// This player's pointers this tick.
+    pub fn pointers<'a>(&'a self, dev: &'a DeviceState) -> impl Iterator<Item = &'a Pointer> {
+        dev.pointers.all().iter().filter(|p| self.owns(p.origin))
     }
 
     /// The pad slots this player reads.
@@ -146,6 +176,9 @@ pub struct InputMap<A> {
     pub deadzone: f32,
     /// How far an axis bound as a button must move to press it.
     pub threshold: f32,
+    /// How fast this player's pad cursors move: 2.0 is twice as far for
+    /// the same movement of the pad.
+    pub cursor_speed: f32,
 }
 
 impl<A> Default for InputMap<A> {
@@ -155,6 +188,7 @@ impl<A> Default for InputMap<A> {
             sticks: Vec::new(),
             deadzone: 0.2,
             threshold: 0.5,
+            cursor_speed: 1.0,
         }
     }
 }
@@ -243,12 +277,17 @@ impl<A: Copy + Eq + Hash> InputMap<A> {
                 let tapped = dev.key_pressed(k) && dev.key_released(k);
                 (held, before && !tapped, tapped)
             }
-            Source::Mouse(b) if player.mouse => {
-                let m = &dev.mouse;
-                let held = m.down(b) && !m.released(b);
-                let before = (held && !m.pressed(b)) || m.released(b);
-                let tapped = m.pressed(b) && m.released(b);
-                (held, before && !tapped, tapped)
+            Source::Mouse(b) => {
+                let (mut now, mut before, mut tapped) = (false, false, false);
+                // A pad's cursor has no buttons of its own: the pad's do.
+                for m in player.pointers(dev).filter(|p| !p.of_pad()) {
+                    let held = m.down(b) && !m.released(b);
+                    let tap = m.pressed(b) && m.released(b);
+                    now |= held;
+                    before |= ((held && !m.pressed(b)) || m.released(b)) && !tap;
+                    tapped |= tap;
+                }
+                (now, before, tapped)
             }
             Source::Button(b) => {
                 let (mut now, mut before, mut tapped) = (false, false, false);
@@ -351,6 +390,7 @@ impl<A: Copy + Eq + Hash> InputMap<A> {
         let mut out = String::new();
         let _ = writeln!(out, "deadzone {}", self.deadzone);
         let _ = writeln!(out, "threshold {}", self.threshold);
+        let _ = writeln!(out, "cursor_speed {}", self.cursor_speed);
         for (a, s) in &self.binds {
             let _ = match s {
                 Source::Key(k) => writeln!(out, "{} key {}", name(*a), k.name()),
@@ -400,6 +440,11 @@ impl<A: Copy + Eq + Hash> InputMap<A> {
                 }
                 ["threshold", v] => {
                     map.threshold = amount(v).ok_or_else(bad)?;
+                    continue;
+                }
+                ["cursor_speed", v] => {
+                    let speed = v.parse().ok().filter(|v| (0.05..=20.0).contains(v));
+                    map.cursor_speed = speed.ok_or_else(bad)?;
                     continue;
                 }
                 _ => {}
@@ -573,6 +618,47 @@ mod tests {
         assert!(!Player::on_pad(0, map()).down(Act::Jump, &d));
         assert!(Player::on_pad(1, map()).down(Act::Jump, &d));
         assert!(Player::on_pad(9, map()).slots().is_empty());
+    }
+
+    #[test]
+    fn a_pointer_belongs_to_whoever_reads_where_it_comes_from() {
+        use super::super::pointer::{PointerChange, Side};
+        let mut d = two_pads();
+        let cursor = |slot| Origin::Pad {
+            slot,
+            side: Side::Right,
+        };
+        let click = PointerChange::Button {
+            button: MouseButton::Left,
+            down: true,
+        };
+        for origin in [Origin::Mouse(1), Origin::Touch(4), cursor(0), cursor(1)] {
+            d.apply(&InputEvent::Pointer {
+                origin,
+                change: click,
+            });
+        }
+        let origins = |p: &Player<Act>| p.pointers(&d).map(|p| p.origin).collect::<Vec<_>>();
+        let mut desk = player();
+        desk.pad = PadChoice::None;
+        assert_eq!(
+            origins(&desk),
+            [Origin::MOUSE, Origin::Mouse(1), Origin::Touch(4)]
+        );
+        desk.pointer = PointerChoice::Mouse(1);
+        assert_eq!(origins(&desk), [Origin::Mouse(1)]);
+        assert_eq!(origins(&Player::on_pad(1, map())), [cursor(1)]);
+
+        // A mouse binding reads this player's mice, and no pad's cursor.
+        desk.bindings
+            .bind(Act::Fire, Source::Mouse(MouseButton::Left));
+        assert!(desk.down(Act::Fire, &d));
+        desk.pointer = PointerChoice::Mouse(2);
+        assert!(!desk.down(Act::Fire, &d));
+        let mut pad = Player::on_pad(1, map());
+        pad.bindings
+            .bind(Act::Jump, Source::Mouse(MouseButton::Left));
+        assert!(!pad.down(Act::Jump, &d));
     }
 
     #[test]

@@ -98,12 +98,21 @@ opening the window, with its line number in the error.
 | `scroll <dx> <dy>` | `44 scroll 0 3` | Turn the wheel, in notches: positive `dy` scrolls down |
 | `swipe <dx> <dy>` | `45 swipe 0 -40` | Move two fingers on a touchpad, in app pixels, without the scroll a real one also sends |
 | `pinch <scale>` | `46 pinch 1.25` | Pinch a touchpad: 1.25 grows a quarter, 0.8 shrinks |
+| `touch <finger> down <x> <y>` | `47 touch 0 down 120 80` | Put a finger on the screen, in app pixels |
+| `touch <finger> move <x> <y>` | `48 touch 0 move 140 80` | Move that finger |
+| `touch <finger> up` | `49 touch 0 up` | Lift it |
+| `pointer <n> move <x> <y>` | `50 pointer 1 move 30 30` | Move a further mouse, numbered from 1 |
+| `pointer <n> <Button> down\|up` | `51 pointer 1 Left down` | Press or release a button on it |
+| `pointer <n> gone` | `52 pointer 1 gone` | Unplug it |
 | `pad <n> connect [family] [motion]` | `0 pad 0 connect playstation motion` | Plug in gamepad `n` (0 to 3), with motion sensors when `motion` is given |
 | `pad <n> disconnect` | `90 pad 0 disconnect` | Unplug gamepad `n` |
 | `pad <n> <Button> down\|up` | `32 pad 0 South down` | Press or release a pad button |
 | `pad <n> axis <Axis> <value>` | `34 pad 0 axis LeftX -1` | Move a stick or trigger |
 | `pad <n> gyro <x> <y> <z>` | `35 pad 0 gyro 0 1.5 0` | Turn the pad, in radians a second, for one frame |
 | `pad <n> accel <x> <y> <z>` | `36 pad 0 accel 0 9.8 0` | Set the accelerometer reading, in m/s² |
+| `pad <n> touch <finger> <x> <y>` | `37 pad 0 touch 0 0.5 0.5` | Put or move a finger on the pad's touchpad, 0 to 1 each way |
+| `pad <n> touch <finger> up` | `38 pad 0 touch 0 up` | Lift it |
+| `pad <n> cursor left\|right <dx> <dy>` | `39 pad 0 cursor right 12 -4` | Move the cursor on that half of the pad |
 | `shot <path>` | `60 shot out/frame.png` | Save this frame as a PNG |
 | `quit` | `61 quit` | End the run |
 

@@ -12,6 +12,9 @@ their own bindings.
 | Player | A position at the game: its devices and its bindings |
 | Profile | A player's bindings saved as text |
 | Slot | A pad's place, 0 to 3 (see [Gamepads](gamepads.md)) |
+| Pointer | Anything with a position: a mouse, a finger, a pad's cursor |
+| Origin | Where a pointer comes from, which is also its identity |
+| Primary | The one pointer a menu follows |
 
 ## Players
 
@@ -21,7 +24,7 @@ and holds that position's bindings.
 | A Player Has | Meaning |
 | --- | --- |
 | Keyboard | Whether its actions read the keyboard |
-| Mouse | Whether its actions read the mouse's buttons |
+| Pointer | No mouse or finger, all of them, or one mouse |
 | Pad | No pad, every pad, or the pad in one slot |
 | Bindings | What its actions are bound to |
 
@@ -46,6 +49,61 @@ How far a stick must move before it counts, and how far a trigger must travel
 to press, are part of the bindings for the same reason. A player who needs a
 larger deadzone or a lighter trigger sets it without changing anyone else's.
 
+## Pointers
+
+A mouse, a finger on a touch screen and a gamepad's own cursor all point, so
+Stage treats all three as pointers. What tells them apart is where each
+comes from:
+
+| Origin | Is | Lasts |
+| --- | --- | --- |
+| Mouse, by number | A mouse on the desk; number 0 is the desktop's own | Always, for number 0 |
+| Touch, by finger | A finger on a touch screen | While it touches |
+| Pad, by slot and side | The cursor from a sensor on half a gamepad | While the pad is connected |
+
+A finger holds the left button while it touches, so code written for a
+click works for a tap.
+
+### The Primary Pointer
+
+One pointer is the primary: the mouse or finger that pressed last. An app
+that asks for "the pointer" gets that one, which is why menus and tools work
+by touch with nothing written for it.
+
+A second finger does not take over while the first still holds, so a drag is
+never stolen. When the primary finger lifts, the desktop's mouse leads again.
+
+A pad's cursor is never the primary. A game reads it on purpose, and it must
+not move a menu that someone else is using with a mouse.
+
+### Whose Pointer It Is
+
+Nothing stores an owner. A pointer belongs to whichever player reads where
+it comes from:
+
+| Pointer | Belongs To |
+| --- | --- |
+| A mouse or finger | Players whose pointer choice covers it |
+| A pad's cursor | The player who reads that pad's slot |
+
+A pad that changes hands therefore takes its cursors with it. A pad held as
+two halves has a cursor on each, and both belong to the same player, told
+apart by side.
+
+### Pad Cursors
+
+A pad's cursor reports only how far it moved. Stage keeps its position, holds
+it inside the app's space, and starts it at the centre. The app draws it,
+since only the app knows what each player's cursor looks like, and may place
+it, such as at the start of a turn.
+
+Pad cursors are off until the app asks for them, like motion sensors,
+because a sensor that is always on costs battery. A pad cursor has no
+buttons of its own: the pad's buttons are bound as actions like any other.
+
+How fast a cursor moves is part of its player's bindings, so it saves with
+their profile.
+
 ## Profiles
 
 Bindings save to text and load from it, a line per binding:
@@ -53,6 +111,7 @@ Bindings save to text and load from it, a line per binding:
 ```text
 deadzone 0.2
 threshold 0.5
+cursor_speed 1
 jump key Space
 jump pad South
 fire axis+ RightTrigger
@@ -67,9 +126,10 @@ player's profile replaces their bindings, and can happen at any time.
 | --- | --- |
 | `deadzone <0 to 1>` | How far a stick moves before it counts |
 | `threshold <0 to 1>` | How far an axis bound as a button moves to press |
+| `cursor_speed <0.05 to 20>` | How far a pad's cursor moves: 2 is twice as far |
 | `<action> key <Key>` | A key, named by its position |
 | `<action> pad <Button>` | A pad button, named by its position |
-| `<action> mouse <Button>` | A mouse button |
+| `<action> mouse <Button>` | A button on the player's mice, or `Left` for a touch |
 | `<action> axis+ <Axis>` | An axis pushed right, down or in |
 | `<action> axis- <Axis>` | An axis pushed left or up |
 | `<action> stick <Left, Right or Dpad>` | A pad stick, as a 2D action |

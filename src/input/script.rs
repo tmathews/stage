@@ -16,15 +16,18 @@
 //! 40  mouse 120 80
 //! 41  click Left down
 //! 42  text hello
+//! 43  touch 0 down 200 90
+//! 44  touch 0 up
 //! 60  shot out/jump.png
 //! 61  quit
 //! ```
 
 use std::path::PathBuf;
 
-use super::device::{InputEvent, MouseButton};
+use super::device::InputEvent;
 use super::keys::Key;
-use super::pad::{Axis, Button, Family, PadEvent, MAX_PADS};
+use super::pad::{Axis, Button, Family, PadEvent, MAX_PADS, MAX_TOUCHES};
+use super::pointer::{MouseButton, Origin, PointerChange, Side};
 
 /// One thing a script does.
 #[derive(Clone, Debug, PartialEq)]
@@ -67,6 +70,41 @@ impl Script {
                     .ok_or_else(bad)
             };
             let num = |w: &str| w.parse::<f32>().map_err(|_| bad());
+            let mouse = |change| Step::Input(InputEvent::mouse(change));
+            let button = |b: &str, d: &str| {
+                Ok::<_, String>(PointerChange::Button {
+                    button: MouseButton::from_name(b).ok_or_else(bad)?,
+                    down: down(d)?,
+                })
+            };
+            // A finger is two changes coming down and two going up, as a
+            // touch screen reports it.
+            if let ["touch", finger, what, at @ ..] = rest.as_slice() {
+                let finger: u32 = finger.parse().map_err(|_| bad())?;
+                let press = |down| PointerChange::Button {
+                    button: MouseButton::Left,
+                    down,
+                };
+                let changes = match (*what, at) {
+                    ("down", [x, y]) => vec![
+                        PointerChange::Move {
+                            x: num(x)?,
+                            y: num(y)?,
+                        },
+                        press(true),
+                    ],
+                    ("move", [x, y]) => vec![PointerChange::Move {
+                        x: num(x)?,
+                        y: num(y)?,
+                    }],
+                    ("up", []) => vec![press(false), PointerChange::Gone],
+                    _ => return Err(bad()),
+                };
+                for change in changes {
+                    steps.push((frame, Step::Input(InputEvent::touch(finger, change))));
+                }
+                continue;
+            }
             let step = match rest.as_slice() {
                 ["key", k, d] => Step::Input(InputEvent::Key {
                     key: Key::from_name(k).ok_or_else(bad)?,
@@ -77,7 +115,7 @@ impl Script {
                     let at = line.find("text").unwrap_or(0) + 4;
                     Step::Input(InputEvent::Text(line[at..].trim_start().to_string()))
                 }
-                ["mouse", x, y] => Step::Input(InputEvent::MouseMove {
+                ["mouse", x, y] => mouse(PointerChange::Move {
                     x: num(x)?,
                     y: num(y)?,
                 }),
@@ -86,19 +124,30 @@ impl Script {
                     let at = line.find("paste").unwrap_or(0) + 5;
                     Step::Input(InputEvent::Paste(line[at..].trim_start().to_string()))
                 }
-                ["scroll", dx, dy] => Step::Input(InputEvent::Scroll {
+                ["scroll", dx, dy] => mouse(PointerChange::Scroll {
                     dx: num(dx)?,
                     dy: num(dy)?,
                 }),
-                ["swipe", dx, dy] => Step::Input(InputEvent::Swipe {
+                ["swipe", dx, dy] => mouse(PointerChange::Swipe {
                     dx: num(dx)?,
                     dy: num(dy)?,
                 }),
-                ["pinch", scale] => Step::Input(InputEvent::Pinch { scale: num(scale)? }),
-                ["click", b, d] => Step::Input(InputEvent::MouseButton {
-                    button: MouseButton::from_name(b).ok_or_else(bad)?,
-                    down: down(d)?,
-                }),
+                ["pinch", scale] => mouse(PointerChange::Pinch { scale: num(scale)? }),
+                ["click", b, d] => mouse(button(b, d)?),
+                // A further mouse, where the desktop tells its mice apart.
+                ["pointer", n, what @ ..] => {
+                    let origin = Origin::Mouse(n.parse().map_err(|_| bad())?);
+                    let change = match what {
+                        ["move", x, y] => PointerChange::Move {
+                            x: num(x)?,
+                            y: num(y)?,
+                        },
+                        ["gone"] => PointerChange::Gone,
+                        [b, d] => button(b, d)?,
+                        _ => return Err(bad()),
+                    };
+                    Step::Input(InputEvent::Pointer { origin, change })
+                }
                 ["pad", s, "connect", more @ ..] => {
                     // Either word may come, in this order: a family, then
                     // "motion" for a pad with sensors.
@@ -144,6 +193,28 @@ impl Script {
                     value: [num(x)?, num(y)?, num(z)?],
                     seconds: 1.0 / 60.0,
                 })),
+                ["pad", s, "cursor", side, dx, dy] => {
+                    Step::Input(InputEvent::Pad(PadEvent::Cursor {
+                        slot: slot(s)?,
+                        side: Side::from_name(side).ok_or_else(bad)?,
+                        dx: num(dx)?,
+                        dy: num(dy)?,
+                    }))
+                }
+                // Where a finger is on the pad's touchpad, 0 to 1 each way.
+                ["pad", s, "touch", c, at @ ..] => {
+                    let at = match at {
+                        ["up"] => None,
+                        [x, y] => Some([num(x)?.clamp(0.0, 1.0), num(y)?.clamp(0.0, 1.0)]),
+                        _ => return Err(bad()),
+                    };
+                    let contact = c.parse().ok().filter(|c| *c < MAX_TOUCHES);
+                    Step::Input(InputEvent::Pad(PadEvent::Touch {
+                        slot: slot(s)?,
+                        contact: contact.ok_or_else(bad)?,
+                        at,
+                    }))
+                }
                 ["pad", s, b, d] => Step::Input(InputEvent::Pad(PadEvent::Button {
                     slot: slot(s)?,
                     button: Button::from_name(b).ok_or_else(bad)?,
@@ -194,10 +265,79 @@ mod tests {
         assert_eq!(
             due,
             [
-                Step::Input(InputEvent::Swipe { dx: 4.0, dy: -8.0 }),
-                Step::Input(InputEvent::Pinch { scale: 1.25 }),
+                Step::Input(InputEvent::mouse(PointerChange::Swipe {
+                    dx: 4.0,
+                    dy: -8.0
+                })),
+                Step::Input(InputEvent::mouse(PointerChange::Pinch { scale: 1.25 })),
             ]
         );
+    }
+
+    #[test]
+    fn a_touch_comes_down_moves_and_lifts() {
+        let mut s = Script::parse("1 touch 2 down 10 20\n2 touch 2 move 30 20\n3 touch 2 up\n");
+        let s = s.as_mut().unwrap();
+        let press = |down| PointerChange::Button {
+            button: MouseButton::Left,
+            down,
+        };
+        let due: Vec<Step> = s.due(3).iter().map(|(_, step)| step.clone()).collect();
+        let touch = |change| Step::Input(InputEvent::touch(2, change));
+        assert_eq!(
+            due,
+            [
+                touch(PointerChange::Move { x: 10.0, y: 20.0 }),
+                touch(press(true)),
+                touch(PointerChange::Move { x: 30.0, y: 20.0 }),
+                touch(press(false)),
+                touch(PointerChange::Gone),
+            ]
+        );
+        assert!(Script::parse("1 touch 2 down 10").is_err());
+    }
+
+    #[test]
+    fn pad_cursors_touches_and_further_mice_play() {
+        let text = "1 pad 1 cursor right 3 -2\n1 pad 1 touch 0 0.5 2\n1 pad 1 touch 0 up\n\
+                    1 pointer 1 move 5 6\n1 pointer 1 Right down\n";
+        let mut s = Script::parse(text).unwrap();
+        let due: Vec<Step> = s.due(1).iter().map(|(_, step)| step.clone()).collect();
+        let pad = |ev| Step::Input(InputEvent::Pad(ev));
+        let second = |change| {
+            Step::Input(InputEvent::Pointer {
+                origin: Origin::Mouse(1),
+                change,
+            })
+        };
+        assert_eq!(
+            due,
+            [
+                pad(PadEvent::Cursor {
+                    slot: 1,
+                    side: Side::Right,
+                    dx: 3.0,
+                    dy: -2.0,
+                }),
+                pad(PadEvent::Touch {
+                    slot: 1,
+                    contact: 0,
+                    at: Some([0.5, 1.0]),
+                }),
+                pad(PadEvent::Touch {
+                    slot: 1,
+                    contact: 0,
+                    at: None,
+                }),
+                second(PointerChange::Move { x: 5.0, y: 6.0 }),
+                second(PointerChange::Button {
+                    button: MouseButton::Right,
+                    down: true,
+                }),
+            ]
+        );
+        assert!(Script::parse("1 pad 1 touch 9 0 0").is_err());
+        assert!(Script::parse("1 pad 1 cursor up 0 0").is_err());
     }
 
     #[test]
@@ -205,7 +345,10 @@ mod tests {
         let mut s = Script::parse("3 scroll 0 -2.5\n").unwrap();
         assert_eq!(
             s.due(3)[0].1,
-            Step::Input(InputEvent::Scroll { dx: 0.0, dy: -2.5 })
+            Step::Input(InputEvent::mouse(PointerChange::Scroll {
+                dx: 0.0,
+                dy: -2.5
+            }))
         );
     }
 

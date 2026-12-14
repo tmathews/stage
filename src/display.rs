@@ -21,7 +21,9 @@ use crate::gpu::upload::{self, Texture};
 use crate::gpu::Target;
 use crate::image_upload::{Made, Uploader};
 use crate::images::{Image, Images};
-use crate::input::{InputEvent, Key, MouseButton, PadEvent, PointerState, Script, Step, MAX_PADS};
+use crate::input::{
+    InputEvent, Key, MouseButton, PadEvent, PointerChange, PointerState, Script, Step, MAX_PADS,
+};
 use crate::render2d::{DrawList, Filter, Renderer2d, Rgba, TexSets, TexSlot};
 use crate::render3d::Renderer3d;
 use crate::shape::{Spacing, TextLayout, TextLine};
@@ -1473,8 +1475,10 @@ impl Window {
         }
         let pointer = platform.pointer_state;
         let (x, y) = self.view.to_game(pointer.x as f32, pointer.y as f32);
-        if (x, y) != (stage.devices.mouse.x, stage.devices.mouse.y) {
-            stage.devices.apply(&InputEvent::MouseMove { x, y });
+        let mouse = *stage.devices.pointers.mouse();
+        if (x, y) != (mouse.x, mouse.y) {
+            let moved = PointerChange::Move { x, y };
+            stage.devices.apply(&InputEvent::mouse(moved));
         }
         if let Some(text) = platform.take_pasted() {
             stage.devices.apply(&InputEvent::Paste(text));
@@ -1482,25 +1486,31 @@ impl Window {
         // Held still, the pointer doesn't move; its motion comes this way.
         if platform.pointer_locked() && (pointer.rel_dx, pointer.rel_dy) != (0.0, 0.0) {
             let s = self.view.scale;
-            stage.devices.apply(&InputEvent::MouseMotion {
-                dx: pointer.rel_dx as f32 / s,
-                dy: pointer.rel_dy as f32 / s,
-            });
+            stage
+                .devices
+                .apply(&InputEvent::mouse(PointerChange::Motion {
+                    dx: pointer.rel_dx as f32 / s,
+                    dy: pointer.rel_dy as f32 / s,
+                }));
         }
-        for ev in mouse_events(&pointer, |b| stage.devices.mouse.down(b)) {
-            stage.devices.apply(&ev);
+        for change in mouse_changes(&pointer, |b| mouse.down(b)) {
+            stage.devices.apply(&InputEvent::mouse(change));
         }
         if pointer.scroll_finger && (pointer.scroll_dx, pointer.scroll_dy) != (0.0, 0.0) {
             let s = self.view.scale;
-            stage.devices.apply(&InputEvent::Swipe {
-                dx: pointer.scroll_dx as f32 / s,
-                dy: pointer.scroll_dy as f32 / s,
-            });
+            stage
+                .devices
+                .apply(&InputEvent::mouse(PointerChange::Swipe {
+                    dx: pointer.scroll_dx as f32 / s,
+                    dy: pointer.scroll_dy as f32 / s,
+                }));
         }
         if pointer.pinch > 0.0 {
-            stage.devices.apply(&InputEvent::Pinch {
-                scale: pointer.pinch as f32,
-            });
+            stage
+                .devices
+                .apply(&InputEvent::mouse(PointerChange::Pinch {
+                    scale: pointer.pinch as f32,
+                }));
         }
         platform.end_input_frame();
         true
@@ -1843,7 +1853,7 @@ impl Window {
 
 /// The mouse button changes a pointer state holds against what `held`
 /// says is down. A press and release inside one poll arrive as both.
-fn mouse_events(p: &PointerState, held: impl Fn(MouseButton) -> bool) -> Vec<InputEvent> {
+fn mouse_changes(p: &PointerState, held: impl Fn(MouseButton) -> bool) -> Vec<PointerChange> {
     let buttons = [
         (MouseButton::Left, p.is_down, p.pressed),
         (MouseButton::Right, p.right_down, p.right_pressed),
@@ -1853,7 +1863,7 @@ fn mouse_events(p: &PointerState, held: impl Fn(MouseButton) -> bool) -> Vec<Inp
     ];
     let mut out = Vec::new();
     for (button, down, pressed) in buttons {
-        let ev = |down| InputEvent::MouseButton { button, down };
+        let ev = |down| PointerChange::Button { button, down };
         if pressed && !down {
             out.extend([ev(true), ev(false)]);
         } else if down != held(button) || (pressed && held(button)) {
@@ -1865,7 +1875,7 @@ fn mouse_events(p: &PointerState, held: impl Fn(MouseButton) -> bool) -> Vec<Inp
     }
     if p.scroll_dx != 0.0 || p.scroll_dy != 0.0 {
         // A wheel notch is about ten units; report notches.
-        out.push(InputEvent::Scroll {
+        out.push(PointerChange::Scroll {
             dx: (p.scroll_dx / 10.0) as f32,
             dy: (p.scroll_dy / 10.0) as f32,
         });
@@ -1931,15 +1941,15 @@ mod tests {
             released: true,
             ..Default::default()
         };
-        let evs = mouse_events(&p, |_| false);
+        let evs = mouse_changes(&p, |_| false);
         assert_eq!(
             evs,
             vec![
-                InputEvent::MouseButton {
+                PointerChange::Button {
                     button: MouseButton::Left,
                     down: true
                 },
-                InputEvent::MouseButton {
+                PointerChange::Button {
                     button: MouseButton::Left,
                     down: false
                 }
@@ -1949,8 +1959,8 @@ mod tests {
             is_down: true,
             ..Default::default()
         };
-        assert!(mouse_events(&held, |b| b == MouseButton::Left).is_empty());
-        assert_eq!(mouse_events(&held, |_| false).len(), 1);
+        assert!(mouse_changes(&held, |b| b == MouseButton::Left).is_empty());
+        assert_eq!(mouse_changes(&held, |_| false).len(), 1);
     }
 
     fn config(fit: Fit) -> Config<u8> {

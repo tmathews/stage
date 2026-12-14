@@ -654,7 +654,10 @@ fn main() -> ExitCode {
         f.finish();
         // Keep the layout once a change is done, not every frame of a drag.
         let layout = areas.to_text();
-        let dragging = stage.devices().mouse.down(stage::input::MouseButton::Left);
+        let dragging = stage
+            .devices()
+            .primary()
+            .down(stage::input::MouseButton::Left);
         if layout != saved && !dragging {
             if let Some(path) = &settings_path {
                 settings.set("layout", &layout);

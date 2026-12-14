@@ -128,7 +128,7 @@ struct Input {
 impl Input {
     fn read<A>(e: &dyn Engine<A>) -> Input {
         let d = e.devices();
-        let m = &d.mouse;
+        let m = d.primary();
         Input {
             x: m.x,
             y: m.y,
@@ -2057,7 +2057,7 @@ fn caret_at<A>(p: &mut Painter<A>, r: Rect, text: &str, scroll: f32, x: f32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stage::input::InputEvent;
+    use stage::input::{InputEvent, PointerChange};
     use stage::{Config, Filter, Fit, Stage, Vfs};
 
     const CONFIG: Config<u8> = Config {
@@ -2133,14 +2133,14 @@ mod tests {
     }
 
     fn to(x: f32, y: f32) -> InputEvent {
-        InputEvent::MouseMove { x, y }
+        InputEvent::mouse(PointerChange::Move { x, y })
     }
 
     fn button(down: bool) -> InputEvent {
-        InputEvent::MouseButton {
+        InputEvent::mouse(PointerChange::Button {
             button: MouseButton::Left,
             down,
-        }
+        })
     }
 
     fn key(key: Key) -> [InputEvent; 2] {
@@ -2287,9 +2287,9 @@ mod tests {
         assert!(seen[0].pressed && seen[0].held && seen[0].hover);
         assert!(seen[1].held && (seen[1].x, seen[1].y) == (400.0, 300.0));
         assert!(seen[2].released && !seen[2].held);
-        let pinch = InputEvent::Pinch { scale: 1.5 };
-        let swipe = InputEvent::Swipe { dx: 3.0, dy: 4.0 };
-        let wheel = InputEvent::Scroll { dx: 0.0, dy: 2.0 };
+        let pinch = InputEvent::mouse(PointerChange::Pinch { scale: 1.5 });
+        let swipe = InputEvent::mouse(PointerChange::Swipe { dx: 3.0, dy: 4.0 });
+        let wheel = InputEvent::mouse(PointerChange::Scroll { dx: 0.0, dy: 2.0 });
         let over = run(&mut stage, &[to(50.0, 50.0), pinch, swipe, wheel]);
         assert_eq!(
             (over.pinch, over.swipe, over.scroll),
@@ -2297,7 +2297,10 @@ mod tests {
         );
         let away = run(
             &mut stage,
-            &[to(50.0, 300.0), InputEvent::Pinch { scale: 2.0 }],
+            &[
+                to(50.0, 300.0),
+                InputEvent::mouse(PointerChange::Pinch { scale: 2.0 }),
+            ],
         );
         assert_eq!(away.pinch, 0.0);
     }
@@ -2462,7 +2465,7 @@ mod tests {
         );
         // The pointer stays put; only motion arrives, far past the window.
         for _ in 0..10 {
-            let far = InputEvent::MouseMotion { dx: 100.0, dy: 0.0 };
+            let far = InputEvent::mouse(PointerChange::Motion { dx: 100.0, dy: 0.0 });
             run(&mut stage, &mut ui, &[far], &mut v);
         }
         assert!((v - 10.0).abs() < 1e-3, "{v}");
@@ -2669,9 +2672,11 @@ mod tests {
         let mut areas = crate::Areas::area(0);
         let kinds = ["View", "Log"];
         let screen = Rect::new(0.0, 0.0, 400.0, 300.0);
-        let right = |down: bool| InputEvent::MouseButton {
-            button: MouseButton::Right,
-            down,
+        let right = |down: bool| {
+            InputEvent::mouse(PointerChange::Button {
+                button: MouseButton::Right,
+                down,
+            })
         };
         let run = |stage: &mut Stage<u8>, ui: &mut Ui, ev: &[InputEvent], a: &mut crate::Areas| {
             for e in ev {
@@ -2951,7 +2956,7 @@ mod tests {
             stage.end_tick();
             stage.clear_draws();
         };
-        let scroll = |dy: f32| InputEvent::Scroll { dx: 0.0, dy };
+        let scroll = |dy: f32| InputEvent::mouse(PointerChange::Scroll { dx: 0.0, dy });
         run(&mut stage, &mut ui, &[], &mut hits);
         run(
             &mut stage,

@@ -6,50 +6,17 @@
 //! never lost on a slow frame.
 
 use super::keys::Key;
-use super::pad::{Axis, Button, Pad, PadEvent, MAX_PADS};
+use super::pad::{Axis, Button, Pad, PadEvent, MAX_PADS, MAX_TOUCHES};
+use super::pointer::{Origin, Pointer, PointerChange, Pointers};
 
-/// A mouse button.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum MouseButton {
-    Left,
-    Right,
-    Middle,
-    Back,
-    Forward,
-}
-
-pub const ALL_MOUSE_BUTTONS: &[MouseButton] = &[
-    MouseButton::Left,
-    MouseButton::Right,
-    MouseButton::Middle,
-    MouseButton::Back,
-    MouseButton::Forward,
-];
-
-impl MouseButton {
-    fn bit(self) -> u8 {
-        1 << self as u8
-    }
-
-    pub fn name(self) -> String {
-        format!("{self:?}")
-    }
-
-    pub fn from_name(name: &str) -> Option<MouseButton> {
-        ALL_MOUSE_BUTTONS
-            .iter()
-            .copied()
-            .find(|b| b.name().eq_ignore_ascii_case(name))
-    }
-}
-
-/// Which device the player touched last: for showing keyboard or gamepad
-/// prompts.
+/// Which device the player touched last: for showing keyboard, touch or
+/// gamepad prompts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Device {
     #[default]
     Keyboard,
     Mouse,
+    Touch,
     Pad(usize),
 }
 
@@ -65,77 +32,29 @@ pub enum InputEvent {
     /// Text from the clipboard, arriving after
     /// [`Engine::paste`](crate::Engine::paste) asked for it.
     Paste(String),
-    /// The mouse moved to a point in app pixels.
-    MouseMove {
-        x: f32,
-        y: f32,
-    },
-    /// The mouse moved by this much, in app pixels, while its pointer is
-    /// held still (see [`Engine::lock_pointer`](crate::Engine::lock_pointer)).
-    MouseMotion {
-        dx: f32,
-        dy: f32,
-    },
-    MouseButton {
-        button: MouseButton,
-        down: bool,
-    },
-    /// Positive `dy` scrolls down, positive `dx` right.
-    Scroll {
-        dx: f32,
-        dy: f32,
-    },
-    /// Two fingers moved on a touchpad, in app pixels. The same movement
-    /// also arrives as a [`Scroll`](Self::Scroll), for what scrolls
-    /// either way.
-    Swipe {
-        dx: f32,
-        dy: f32,
-    },
-    /// A touchpad pinch: `scale` is how much it grew, 1.1 being a tenth
-    /// larger.
-    Pinch {
-        scale: f32,
+    /// A mouse, a finger or a pad's cursor changed: which one, and how.
+    Pointer {
+        origin: Origin,
+        change: PointerChange,
     },
     Pad(PadEvent),
 }
 
-/// The mouse, in app pixels, y down.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Mouse {
-    pub x: f32,
-    pub y: f32,
-    held: u8,
-    pressed: u8,
-    released: u8,
-    /// Scrolled this tick.
-    pub scroll: (f32, f32),
-    /// Two fingers moved on a touchpad this tick, in app pixels: a pan in
-    /// an editor. Zero for a wheel, whose turns are only in `scroll`.
-    pub swipe: (f32, f32),
-    /// How much a touchpad pinch grew this tick, less one: 0.1 is a tenth
-    /// larger, and 0 no pinch.
-    pub pinch: f32,
-    /// Moved this tick, in app pixels: what a drag follows, since it keeps
-    /// counting while the pointer is held still.
-    pub motion: (f32, f32),
-    /// Whether a position has arrived yet, so the first isn't a leap from
-    /// the corner.
-    placed: bool,
-}
-
-impl Mouse {
-    /// Held, or clicked since the previous tick.
-    pub fn down(&self, b: MouseButton) -> bool {
-        (self.held | self.pressed) & b.bit() != 0
+impl InputEvent {
+    /// A change to the desktop's own pointer.
+    pub fn mouse(change: PointerChange) -> InputEvent {
+        InputEvent::Pointer {
+            origin: Origin::MOUSE,
+            change,
+        }
     }
 
-    pub fn pressed(&self, b: MouseButton) -> bool {
-        self.pressed & b.bit() != 0
-    }
-
-    pub fn released(&self, b: MouseButton) -> bool {
-        self.released & b.bit() != 0
+    /// A change to a finger on a touch screen.
+    pub fn touch(finger: u32, change: PointerChange) -> InputEvent {
+        InputEvent::Pointer {
+            origin: Origin::Touch(finger),
+            change,
+        }
     }
 }
 
@@ -152,7 +71,8 @@ pub struct DeviceState {
     /// them, in order: for editing text, where a held Backspace or arrow
     /// key acts again at the desktop's repeat rate.
     pub repeats: Vec<Key>,
-    pub mouse: Mouse,
+    /// Every mouse, finger and pad cursor.
+    pub pointers: Pointers,
     pub pads: [Pad; MAX_PADS],
     /// Each pad's axes at the previous tick, to tell when an axis used as a
     /// button crosses its threshold.
@@ -182,6 +102,11 @@ impl DeviceState {
         self.keys_released & key_bit(k) != 0
     }
 
+    /// The pointer a menu follows: the mouse or finger that pressed last.
+    pub fn primary(&self) -> &Pointer {
+        self.pointers.primary()
+    }
+
     /// A pad's axis at the previous tick.
     pub fn prev_axis(&self, slot: usize, a: Axis) -> f32 {
         self.prev_axes[slot][a as usize]
@@ -207,42 +132,14 @@ impl DeviceState {
             }
             InputEvent::Text(t) => self.text.push_str(t),
             InputEvent::Paste(t) => self.pasted = Some(t.clone()),
-            InputEvent::MouseMove { x, y } => {
-                if self.mouse.placed {
-                    self.mouse.motion.0 += x - self.mouse.x;
-                    self.mouse.motion.1 += y - self.mouse.y;
+            InputEvent::Pointer { origin, change } => {
+                if self.pointers.apply(*origin, change) {
+                    self.last = match origin {
+                        Origin::Mouse(_) => Device::Mouse,
+                        Origin::Touch(_) => Device::Touch,
+                        Origin::Pad { slot, .. } => Device::Pad(*slot),
+                    };
                 }
-                self.mouse.x = *x;
-                self.mouse.y = *y;
-                self.mouse.placed = true;
-            }
-            InputEvent::MouseMotion { dx, dy } => {
-                self.mouse.motion.0 += dx;
-                self.mouse.motion.1 += dy;
-            }
-            InputEvent::MouseButton { button, down } => {
-                let bit = button.bit();
-                if *down {
-                    if self.mouse.held & bit == 0 {
-                        self.mouse.pressed |= bit;
-                    }
-                    self.mouse.held |= bit;
-                } else if self.mouse.held & bit != 0 {
-                    self.mouse.held &= !bit;
-                    self.mouse.released |= bit;
-                }
-                self.last = Device::Mouse;
-            }
-            InputEvent::Scroll { dx, dy } => {
-                self.mouse.scroll.0 += dx;
-                self.mouse.scroll.1 += dy;
-            }
-            InputEvent::Swipe { dx, dy } => {
-                self.mouse.swipe.0 += dx;
-                self.mouse.swipe.1 += dy;
-            }
-            InputEvent::Pinch { scale } => {
-                self.mouse.pinch = (1.0 + self.mouse.pinch) * scale - 1.0;
             }
             InputEvent::Pad(p) => self.apply_pad(p),
         }
@@ -281,7 +178,25 @@ impl DeviceState {
                     pad.held = 0;
                     pad.axes = [0.0; 6];
                     pad.gyro = [0.0; 3];
+                    pad.touches = [None; MAX_TOUCHES];
                     pad.connected = false;
+                }
+                self.pointers.drop_pad(*slot);
+            }
+            PadEvent::Touch { slot, contact, at } => {
+                let finger = self.pads.get_mut(*slot);
+                if let Some(finger) = finger.and_then(|p| p.touches.get_mut(*contact)) {
+                    *finger = *at;
+                }
+            }
+            PadEvent::Cursor { slot, side, dx, dy } => {
+                if *slot < MAX_PADS {
+                    let origin = Origin::Pad {
+                        slot: *slot,
+                        side: *side,
+                    };
+                    let change = PointerChange::Motion { dx: *dx, dy: *dy };
+                    self.pointers.apply(origin, &change);
                 }
             }
             PadEvent::Button { slot, button, down } => {
@@ -345,12 +260,7 @@ impl DeviceState {
         self.keys_released = 0;
         self.presses.clear();
         self.repeats.clear();
-        self.mouse.pressed = 0;
-        self.mouse.released = 0;
-        self.mouse.scroll = (0.0, 0.0);
-        self.mouse.swipe = (0.0, 0.0);
-        self.mouse.pinch = 0.0;
-        self.mouse.motion = (0.0, 0.0);
+        self.pointers.end_tick();
         self.text.clear();
         self.pasted = None;
         for (slot, pad) in self.pads.iter_mut().enumerate() {
@@ -366,8 +276,7 @@ impl DeviceState {
     pub fn release_keys(&mut self) {
         self.keys_released |= self.keys_held;
         self.keys_held = 0;
-        self.mouse.released |= self.mouse.held;
-        self.mouse.held = 0;
+        self.pointers.let_go();
     }
 
     /// Whether any pad holds `b`.
@@ -385,15 +294,62 @@ mod tests {
     }
 
     #[test]
-    fn motion_counts_moves_and_held_still_motion() {
+    fn the_last_device_follows_presses_not_moves() {
+        use super::super::pointer::MouseButton;
         let mut d = DeviceState::default();
-        d.apply(&InputEvent::MouseMove { x: 100.0, y: 50.0 });
-        assert_eq!(d.mouse.motion, (0.0, 0.0), "the first place isn't a move");
-        d.apply(&InputEvent::MouseMove { x: 110.0, y: 45.0 });
-        d.apply(&InputEvent::MouseMotion { dx: 3.0, dy: 1.0 });
-        assert_eq!(d.mouse.motion, (13.0, -4.0));
+        let press = PointerChange::Button {
+            button: MouseButton::Left,
+            down: true,
+        };
+        d.apply(&InputEvent::mouse(PointerChange::Move { x: 1.0, y: 1.0 }));
+        assert_eq!(d.last, Device::Keyboard);
+        d.apply(&InputEvent::mouse(press));
+        assert_eq!(d.last, Device::Mouse);
+        d.apply(&InputEvent::touch(0, press));
+        assert_eq!(d.last, Device::Touch);
+    }
+
+    #[test]
+    fn a_pads_touches_and_cursor_leave_with_it() {
+        use super::super::pointer::Side;
+        let mut d = DeviceState::default();
+        let pad = |d: &mut DeviceState, ev| d.apply(&InputEvent::Pad(ev));
+        pad(
+            &mut d,
+            PadEvent::Connected {
+                slot: 1,
+                name: "pad".into(),
+                family: Default::default(),
+                motion: false,
+            },
+        );
+        pad(
+            &mut d,
+            PadEvent::Touch {
+                slot: 1,
+                contact: 0,
+                at: Some([0.25, 0.5]),
+            },
+        );
+        pad(
+            &mut d,
+            PadEvent::Cursor {
+                slot: 1,
+                side: Side::Left,
+                dx: 4.0,
+                dy: 0.0,
+            },
+        );
+        let cursor = Origin::Pad {
+            slot: 1,
+            side: Side::Left,
+        };
+        assert_eq!(d.pads[1].touches[0], Some([0.25, 0.5]));
+        assert_eq!(d.pointers.get(cursor).unwrap().motion, (4.0, 0.0));
+        pad(&mut d, PadEvent::Disconnected { slot: 1 });
         d.end_tick();
-        assert_eq!(d.mouse.motion, (0.0, 0.0));
+        assert_eq!(d.pads[1].touches, [None; MAX_TOUCHES]);
+        assert!(d.pointers.get(cursor).is_none());
     }
 
     #[test]
@@ -409,20 +365,6 @@ mod tests {
         assert_eq!(d.repeats, vec![Key::Backspace, Key::Backspace]);
         d.end_tick();
         assert!(d.repeats.is_empty());
-    }
-
-    #[test]
-    fn pinches_multiply_and_swipes_add_until_the_tick_ends() {
-        let mut d = DeviceState::default();
-        d.apply(&InputEvent::Pinch { scale: 1.25 });
-        d.apply(&InputEvent::Pinch { scale: 1.2 });
-        d.apply(&InputEvent::Swipe { dx: 3.0, dy: 1.0 });
-        d.apply(&InputEvent::Swipe { dx: 2.0, dy: -4.0 });
-        assert!((d.mouse.pinch - 0.5).abs() < 1e-6);
-        assert_eq!(d.mouse.swipe, (5.0, -3.0));
-        assert_eq!(d.mouse.scroll, (0.0, 0.0));
-        d.end_tick();
-        assert_eq!((d.mouse.pinch, d.mouse.swipe), (0.0, (0.0, 0.0)));
     }
 
     #[test]

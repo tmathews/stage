@@ -42,7 +42,7 @@
 //!
 //! | Portable Module | What It Holds |
 //! | --- | --- |
-//! | [`input`] | Keys, pads and mouse; actions and bindings; input scripts |
+//! | [`input`] | Keys, pads and pointers; players and their bindings; input scripts |
 //! | [`clock`] | Frame time, fixed ticks and a pausable game clock |
 //! | [`vfs`] | Folders and packs, read by file name |
 //! | [`save`] | Per-user folders, safe writes, settings |
@@ -106,14 +106,17 @@ pub mod window;
 
 pub use app::{
     Align, BlendMode, Config, Corners, Draw, Engine, Filter, Fit, Group, Icon, Label, Material,
-    Mesh2d, MeshVertex, Pointer, RoundRect, Ruby, Shade, Sprite, Stage, Status, View2d,
-    MATERIAL_PARAMS, MAX_UI_SCALE, MIN_UI_SCALE,
+    Mesh2d, MeshVertex, RoundRect, Ruby, Shade, Sprite, Stage, Status, View2d, MATERIAL_PARAMS,
+    MAX_UI_SCALE, MIN_UI_SCALE,
 };
 pub use audio::{Audio, Bus, Mixer, Play, SoundHandle, SoundSource};
 pub use clock::{Clock, FixedStep, GameClock};
 pub use cursor::Cursor;
 pub use images::{Alpha, AlphaMask, Bitmap, Image, ImageOptions, ImageStats, Images};
-pub use input::{Axis, Button, InputMap, Key, PadChoice, Player, Source, Stick};
+pub use input::{
+    Axis, Button, InputMap, Key, MouseButton, Origin, PadChoice, Player, Pointer, PointerChoice,
+    Side, Source, Stick,
+};
 pub use shape::{FontId, FontMetrics, TextLayout, TextLine};
 pub use vfs::Vfs;
 

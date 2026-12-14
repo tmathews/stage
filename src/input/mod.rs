@@ -12,14 +12,16 @@ mod map;
 pub mod mapping;
 mod motion;
 mod pad;
+mod pointer;
 mod script;
 
-pub use device::{Device, DeviceState, InputEvent, Mouse, MouseButton, ALL_MOUSE_BUTTONS};
+pub use device::{Device, DeviceState, InputEvent};
 pub use keys::{Key, ALL_KEYS};
-pub use map::{InputMap, PadChoice, Player, Source, State, Stick};
+pub use map::{InputMap, PadChoice, Player, PointerChoice, Source, State, Stick};
 pub use mapping::add_mappings;
 pub use motion::Calibration;
-pub use pad::{Axis, Button, Family, Pad, PadEvent, ALL_AXES, ALL_BUTTONS, MAX_PADS};
+pub use pad::{Axis, Button, Family, Pad, PadEvent, ALL_AXES, ALL_BUTTONS, MAX_PADS, MAX_TOUCHES};
+pub use pointer::{MouseButton, Origin, Pointer, PointerChange, Pointers, Side, ALL_MOUSE_BUTTONS};
 pub use script::{Script, Step};
 
 /// Pointer state accumulated over one event-loop iteration.

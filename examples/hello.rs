@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use stage::input::{Button, InputMap, Key, Stick};
+use stage::input::{Button, InputMap, Key, MouseButton, Stick};
 use stage::{Clock, Config, Draw, Engine, Filter, Fit, Stage, Vfs, Window};
 
 /// What the player can do.
@@ -66,8 +66,9 @@ impl Hello {
             self.y -= 16.0;
             engine.rumble(0, 0.4, 0.2, 0.1);
         }
+        // A click or a tap: a finger holds the left button while it touches.
         let pointer = engine.pointer();
-        if pointer.released {
+        if pointer.released(MouseButton::Left) {
             self.x = pointer.x;
             self.y = pointer.y;
         }

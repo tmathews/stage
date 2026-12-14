@@ -1,5 +1,6 @@
 //! Shows every connected pad: the buttons held, the sticks and triggers,
-//! and the motion sensors, with a dot the pad's turning steers. The bottom
+//! the fingers on its touchpad, its own cursors, and the motion sensors,
+//! with a dot the pad's turning steers. The bottom
 //! face button rumbles the pad, the top one recentres the dot, and the left
 //! one measures the gyroscope's error afresh: set the pad down for a second.
 //! Escape quits.
@@ -10,7 +11,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use stage::input::{Axis, Button, InputMap, Key, Pad, ALL_BUTTONS, MAX_PADS};
+use stage::input::{Axis, Button, InputMap, Key, Origin, Pad, ALL_BUTTONS, MAX_PADS};
 use stage::{Clock, Config, Draw, Engine, Filter, Fit, Label, Stage, Vfs, Window};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -95,6 +96,24 @@ fn draw_pad(engine: &mut impl Engine<Action>, slot: usize, pad: &Pad, aim: &Aim)
         ),
         0xCCCCCC,
     );
+    // The touchpad, with a dot under each finger on it.
+    let (tx, ty, tw, th) = (x, 446.0, 120.0, 48.0);
+    draw(Draw::Outline {
+        x: tx,
+        y: ty,
+        w: tw,
+        h: th,
+        color: 0x445566,
+    });
+    for [fx, fy] in pad.touches.iter().flatten() {
+        draw(Draw::Outline {
+            x: tx + fx * tw - 3.0,
+            y: ty + fy * th - 3.0,
+            w: 6.0,
+            h: 6.0,
+            color: 0x88CCFF,
+        });
+    }
     if !pad.motion {
         line(&mut draw, 6.0, "no motion sensors".into(), 0x666666);
         return;
@@ -162,6 +181,7 @@ fn main() -> ExitCode {
     let mut clock = Clock::new();
     // Every pad, for the one player.
     stage.motion(0, true);
+    stage.pad_cursors(0, true);
     while window.poll(&mut stage) {
         clock.dt();
         let pads = stage.devices().pads.clone();
@@ -194,6 +214,31 @@ fn main() -> ExitCode {
         stage.clear_draws();
         for (slot, pad) in pads.iter().enumerate() {
             draw_pad(&mut stage, slot, pad, &aims[slot]);
+        }
+        // Each pad's own cursors, which the app draws: a cross per half.
+        for cursor in stage.pointers(0).iter().filter(|p| p.of_pad()) {
+            let Origin::Pad { slot, side } = cursor.origin else {
+                continue;
+            };
+            let color = [0xFFCC44, 0x88DD88][side as usize];
+            for (w, h) in [(17.0, 1.0), (1.0, 17.0)] {
+                stage.draw(Draw::Rect {
+                    x: cursor.x - w / 2.0,
+                    y: cursor.y - h / 2.0,
+                    w,
+                    h,
+                    color,
+                    alpha: 1.0,
+                    radius: 0.0,
+                });
+            }
+            stage.draw(Draw::Label(Label::new(
+                format!("{slot} {}", side.name()),
+                cursor.x + 10.0,
+                cursor.y + 4.0,
+                12.0,
+                color,
+            )));
         }
         // Along the bottom of the window, whatever its size.
         let (w, h) = stage.size();

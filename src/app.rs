@@ -12,7 +12,9 @@ use std::time::Duration;
 use crate::audio::{Audio, Bus, Play, SoundHandle, SoundSource};
 use crate::clock::{self, GameClock};
 use crate::images::{AlphaMask, Bitmap, Image, ImageOptions, ImageStats, Images};
-use crate::input::{DeviceState, InputMap, Key, MouseButton, PadChoice, Player, State};
+use crate::input::{
+    DeviceState, InputMap, Key, Origin, PadChoice, Player, Pointer, PointerChoice, State,
+};
 use crate::model::Model;
 use crate::scene::{Instance, ModelId, Scene3d};
 use crate::shape::{FontId, FontMetrics, Shaper, TextLayout, Weight};
@@ -89,16 +91,23 @@ pub trait Engine<A> {
     fn released(&self, action: A) -> bool {
         self.action(0, action) == State::Release
     }
-    /// The mouse in app pixels.
-    fn pointer(&self) -> Pointer {
-        let m = &self.devices().mouse;
-        Pointer {
-            x: m.x,
-            y: m.y,
-            down: m.down(MouseButton::Left),
-            released: m.released(MouseButton::Left),
-        }
+    /// The pointer a menu follows, in app pixels: the mouse or finger that
+    /// pressed last. A finger holds the left button while it touches.
+    fn pointer(&self) -> &Pointer {
+        self.devices().primary()
     }
+    /// A player's pointers this tick: the mice and fingers it reads, and
+    /// the cursors of its pads. Each says where it comes from, which tells
+    /// two cursors on one pad apart.
+    fn pointers(&self, player: usize) -> Vec<Pointer>;
+    /// Put a pointer somewhere, such as a pad's cursor at the start of a
+    /// turn. A pad's cursor has no place but the one Stage keeps for it,
+    /// and the app draws it.
+    fn place_pointer(&mut self, origin: Origin, x: f32, y: f32);
+    /// Turn the cursors of a player's pads on or off: the sensors that make
+    /// half a pad a mouse. Off until asked, like motion; a pad that
+    /// connects later follows what was asked.
+    fn pad_cursors(&mut self, player: usize, on: bool);
 
     /// Shake a player's pads: `strong` is the low, heavy motor and `weak`
     /// the high, light one, each 0 to 1.
@@ -293,6 +302,8 @@ pub struct Stage<A> {
     pub(crate) rumbles: Vec<(usize, f32, f32, f32)>,
     /// Which slots the app wants motion from.
     pub(crate) motion: [bool; crate::input::MAX_PADS],
+    /// Which slots the app wants cursors from.
+    pub(crate) pad_cursors: [bool; crate::input::MAX_PADS],
     pub(crate) status: Option<Status>,
     pub(crate) quit: bool,
     /// Fullscreen as asked for and not yet passed on, and as it is.
@@ -370,6 +381,7 @@ impl<A: Copy + Eq + Hash> Stage<A> {
             draws3d: Vec::new(),
             rumbles: Vec::new(),
             motion: [false; crate::input::MAX_PADS],
+            pad_cursors: [false; crate::input::MAX_PADS],
             status: None,
             quit: false,
             fullscreen_request: None,
@@ -433,15 +445,23 @@ impl<A: Copy + Eq + Hash> Stage<A> {
     /// app's loop calls it after every tick.
     pub fn end_tick(&mut self) {
         self.devices.end_tick();
+        // Each pad's cursors move at the speed of the player who reads it,
+        // inside the app's space.
+        let pointers = &mut self.devices.pointers;
+        pointers.bounds = self.size;
+        for (slot, speed) in pointers.pad_speed.iter_mut().enumerate() {
+            let reader = self.players.iter().find(|p| p.slots().contains(&slot));
+            *speed = reader.map_or(1.0, |p| p.bindings.cursor_speed);
+        }
     }
 
-    /// Add a player reading `pad` and neither the keyboard nor the mouse,
+    /// Add a player reading `pad` and neither the keyboard nor a mouse,
     /// with the config's bindings. Returns its number, for
     /// [`Engine::action`].
     pub fn add_player(&mut self, pad: PadChoice) -> usize {
         self.players.push(Player {
             keyboard: false,
-            mouse: false,
+            pointer: PointerChoice::None,
             pad,
             bindings: self.defaults.clone(),
         });
@@ -519,6 +539,23 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
         for slot in self.slots(player) {
             if let Some(m) = self.motion.get_mut(slot) {
                 *m = on;
+            }
+        }
+    }
+
+    fn pointers(&self, player: usize) -> Vec<Pointer> {
+        let player = self.players.get(player);
+        player.map_or_else(Vec::new, |p| p.pointers(&self.devices).copied().collect())
+    }
+
+    fn place_pointer(&mut self, origin: Origin, x: f32, y: f32) {
+        self.devices.pointers.place(origin, x, y);
+    }
+
+    fn pad_cursors(&mut self, player: usize, on: bool) {
+        for slot in self.slots(player) {
+            if let Some(c) = self.pad_cursors.get_mut(slot) {
+                *c = on;
             }
         }
     }
@@ -866,16 +903,6 @@ pub enum BlendMode {
     Multiply,
     /// Brightens without blowing out: haze, soft light.
     Screen,
-}
-
-/// The mouse in app pixels, y down. `released`: the left button came up
-/// this tick.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Pointer {
-    pub x: f32,
-    pub y: f32,
-    pub down: bool,
-    pub released: bool,
 }
 
 /// An icon the app added with [`Engine::icon`].
