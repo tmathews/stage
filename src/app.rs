@@ -235,7 +235,7 @@ pub trait Engine<A> {
     fn set_cursor(&mut self, cursor: crate::Cursor);
     /// Hold the pointer still and hide it, or let it go back to where it
     /// was held. While held, the mouse's
-    /// [`motion`](crate::input::Mouse::motion) keeps counting however far
+    /// [`motion`](crate::input::Pointer::motion) keeps counting however far
     /// it goes: for dragging a value as far as the user likes. A desktop
     /// that can't hold it lets the drag stop at the screen's edge.
     fn lock_pointer(&mut self, on: bool);
