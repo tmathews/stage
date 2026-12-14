@@ -22,7 +22,7 @@ That opens a window with a box that the arrow keys, WASD or a gamepad move.
 | `showcase2d` | Sprites, materials, layers, labels and a following camera |
 | `showcase3d` | Lit, skinned and blended models under a 2D HUD |
 | `pads` | Every pad's buttons, sticks, touches, cursors and motion, with rumble |
-| `surfaces` | A second surface drawn offscreen, shown in the window and read back |
+| `surfaces` | A second surface in a window of its own, also shown in the main one and read back |
 
 The 3D example also shows a glTF model named after `--`, animated by its own
 clips or those in a second file named after it.
@@ -32,7 +32,7 @@ clips or those in a second file named after it.
 | Area | Provides |
 | --- | --- |
 | Window | A fixed resolution letterboxed, or the whole window at a UI scale; cursor shapes, a held pointer, the clipboard |
-| Surfaces | Further surfaces drawn in the same frame, shown inside the window or read back as pixels |
+| Surfaces | Further surfaces drawn in the same frame: a second window, a picture inside the window, or pixels read back |
 | Input | Keys by position, gamepads with motion, mice, touch and pad cursors; actions each player binds and saves as text |
 | 2D | Sprites, meshes, shapes, gradients, SVG icons, nine-patch, clips, materials, blend modes, layers, post effects |
 | Images | Loading in the background without hitches, mipmaps, BC7 textures, freeing |

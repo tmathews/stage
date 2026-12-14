@@ -1860,6 +1860,16 @@ impl Gfx {
     /// from the same loop — where blocking would deadlock. Pair it with
     /// `Fixed(MAILBOX)` ([`Window::set_present`]) so the present cannot
     /// block either.
+    /// [`frame_in`](Self::frame_in) that never waits: for a further window,
+    /// which must not hold up the main one when the compositor has no image
+    /// free for it, such as while it is covered.
+    pub fn try_frame_in<F>(&self, w: &mut Window, record: F) -> Result<Presented, String>
+    where
+        F: FnOnce(&mut Frame<'_>) -> Result<(), String>,
+    {
+        unsafe { self.frame_inner(w, 0, record) }
+    }
+
     pub fn try_frame<F>(&mut self, record: F) -> Result<Presented, String>
     where
         F: FnOnce(&mut Frame<'_>) -> Result<(), String>,

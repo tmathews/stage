@@ -8,6 +8,8 @@ pub struct Swapchain {
     pub extent: vk::Extent2D,
     /// The present mode it was made with (the one asked for, or FIFO).
     pub mode: vk::PresentModeKHR,
+    /// Whether a target can be copied into its images ([`Frame::show`](super::Frame::show)).
+    pub copy_into: bool,
 }
 
 impl Swapchain {
@@ -20,6 +22,7 @@ impl Swapchain {
             format: vk::Format::UNDEFINED,
             extent: vk::Extent2D::default(),
             mode: vk::PresentModeKHR::FIFO,
+            copy_into: false,
         }
     }
 
@@ -137,6 +140,9 @@ impl Swapchain {
             vk::CompositeAlphaFlagsKHR::INHERIT
         };
 
+        // Lets a finished picture be copied straight in, where the surface
+        // allows: how a further window is shown.
+        let copy_into = caps.supported_usage_flags & vk::ImageUsageFlags::TRANSFER_DST;
         let info = vk::SwapchainCreateInfoKHR::default()
             .surface(surface)
             .min_image_count(image_count)
@@ -144,7 +150,7 @@ impl Swapchain {
             .image_color_space(format.color_space)
             .image_extent(extent)
             .image_array_layers(1)
-            .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+            .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | copy_into)
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(vk::SurfaceTransformFlagsKHR::IDENTITY)
             .composite_alpha(composite_alpha)
@@ -184,6 +190,7 @@ impl Swapchain {
             format: format.format,
             extent,
             mode,
+            copy_into: !copy_into.is_empty(),
         })
     }
 

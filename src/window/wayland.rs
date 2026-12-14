@@ -35,6 +35,7 @@ use xkbcommon::xkb;
 
 mod clipboard;
 mod cursor;
+mod extra;
 mod gamepad;
 mod lock;
 mod pointers;
@@ -52,6 +53,7 @@ pub const BTN_TASK: u32 = 279;
 // can consume them without depending on Wayland. Re-exported so
 // `window::wayland::PointerState` paths resolve too.
 pub use crate::input::PointerState;
+pub use extra::Extra;
 pub use touch::TouchChange;
 
 /// A resolved key press (or repeat), or a release.
@@ -203,6 +205,12 @@ pub struct Platform {
     gamepads: Option<gamepad::Pads>,
     /// The seat's mice apart, when the compositor tells them apart.
     mice: Option<pointers::Mice>,
+    /// What makes another window, the further windows made, and which of
+    /// them the pointer is over; see `extra.rs`.
+    shell: extra::Shell,
+    extras: Vec<extra::Extra>,
+    pointer_on: Option<usize>,
+    app_id: String,
     /// Fingers on a touch screen; see `touch.rs`.
     touch: touch::Touch,
 
@@ -303,7 +311,7 @@ pub fn init(title: &str, app_id: &str, logical: (u32, u32)) -> Result<Init, Stri
     let toplevel = xdg_surface.get_toplevel(&qh, ());
     toplevel.set_title(title.to_string());
     toplevel.set_app_id(app_id.to_string());
-    let decoration = deco_mgr.map(|m| {
+    let decoration = deco_mgr.as_ref().map(|m| {
         let d = m.get_toplevel_decoration(&toplevel, &qh, ());
         d.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
         d
@@ -392,6 +400,16 @@ pub fn init(title: &str, app_id: &str, logical: (u32, u32)) -> Result<Init, Stri
         qh: qh.clone(),
         gamepads,
         mice,
+        shell: extra::Shell {
+            compositor: compositor.clone(),
+            wm_base: wm_base.clone(),
+            decorations: deco_mgr,
+            fractional: fs_mgr,
+            viewporter,
+        },
+        extras: Vec::new(),
+        pointer_on: None,
+        app_id: app_id.to_string(),
         touch: touch::Touch::default(),
     };
 
@@ -979,10 +997,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Platform {
         match event {
             wl_pointer::Event::Enter {
                 serial,
+                surface,
                 surface_x,
                 surface_y,
-                ..
             } => {
+                // Its place is in the window it entered.
+                state.pointer_on = state.extra_of(&surface);
                 state.pointer_state.x = surface_x;
                 state.pointer_state.y = surface_y;
                 state.cursor_serial = Some(serial);

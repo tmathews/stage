@@ -1,0 +1,12 @@
+id = "028vastfhs2vbb0wzxpwn6tp8r"
+kind = "todo"
+title = "Further windows: fullscreen, cursor shapes, post effects"
+description = """
+A further window follows its size and scale and shares the seat, and that is all. It cannot be made fullscreen, the cursor shape is the main window's, and post effects and the status line apply to the main window only.
+
+Each needs the per-window state that the main window keeps for itself to be kept per window."""
+author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
+severity = 4
+state = "open"
+created_at = "2026-12-14T14:25:21.114590808Z"
+updated_at = "2026-12-14T14:25:21.114611548Z"

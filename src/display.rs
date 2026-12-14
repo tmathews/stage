@@ -169,6 +169,24 @@ struct Surface {
     picture: Option<Layer>,
     /// Its pixels, read back for the app when asked.
     read: Option<Readback>,
+    /// A further surface that is a window of its own: its picture is
+    /// copied there each frame.
+    shown: Option<Shown>,
+}
+
+/// A further surface's own window. Its frame only copies the picture the
+/// main frame drew, so it needs none of the renderers' per-frame buffers,
+/// which the main frame may still be using.
+struct Shown {
+    /// The platform's number for the window.
+    index: usize,
+    /// Where it presents; `None` once closed, and across a move between
+    /// GPUs.
+    gpu: Option<crate::gpu::Window>,
+    /// Frames it has shown.
+    frames: u64,
+    /// The window's Wayland surface, to present to again after such a move.
+    ptr: *mut std::ffi::c_void,
 }
 
 /// A surface's pixels on their way back to the app. Each frame copies the
@@ -196,7 +214,29 @@ impl Surface {
             post: Vec::new(),
             picture: None,
             read: None,
+            shown: None,
         }
+    }
+
+    /// Take a new size in logical pixels and scale, as a window is given
+    /// them: its picture is made again to match. The caller has waited for
+    /// the GPU to be idle.
+    fn resize(
+        &mut self,
+        size: Point,
+        scale: f32,
+        gfx: &Gfx,
+        renderer: &Renderer2d,
+    ) -> Result<(), String> {
+        (self.size, self.scale) = (size, scale);
+        if self.fit == Fit::Window {
+            self.game_size = (size.x, size.y);
+        }
+        self.view = View::new(self.game_size, size.x, size.y);
+        if let Some(old) = self.picture.take() {
+            old.destroy(&gfx.device, renderer);
+        }
+        self.make_picture(gfx, renderer)
     }
 
     /// Its size in physical pixels.
@@ -222,6 +262,9 @@ impl Surface {
                 gfx.destroy_read_buffer(b);
             }
             read.copied.fill(None);
+        }
+        if let Some(w) = self.shown.as_mut().and_then(|s| s.gpu.take()) {
+            gfx.close_window(w);
         }
     }
 
@@ -461,6 +504,10 @@ impl crate::GpuState for GpuState<'_> {
             .register_texture(&gfx.device, &self.ts.icon_texture)?;
         for s in self.extra.iter_mut() {
             s.make_picture(gfx, self.renderer)?;
+            let extent = s.extent();
+            if let Some(shown) = s.shown.as_mut() {
+                shown.gpu = Some(gfx.open_window(shown.ptr, (extent.width, extent.height))?);
+            }
         }
         // The window has the images load again from their files.
         Ok(())
@@ -1508,6 +1555,123 @@ impl Window {
         Ok(SurfaceId(self.extra.len() as u32))
     }
 
+    /// Add a surface that is a window of its own, such as a second screen:
+    /// `desc`'s size is the window's in logical pixels, which the desktop
+    /// may then change. It shares the main window's keyboard, pointer and
+    /// pads; a pointer says which surface it is on. Offscreen, where there
+    /// are no windows, it is a surface like any other.
+    pub fn add_window<A>(
+        &mut self,
+        title: &str,
+        desc: SurfaceDesc,
+        stage: &mut Stage<A>,
+    ) -> Result<SurfaceId, String> {
+        let Backend::Wayland { platform, .. } = &mut self.backend else {
+            return self.add_surface(desc, stage);
+        };
+        let index = platform.open_extra(title, desc.pixels);
+        // The compositor answers with the size it gives the window.
+        while !self
+            .platform()
+            .and_then(|p| p.extra(index))
+            .is_some_and(|e| e.configured)
+        {
+            if !self.pump(Duration::from_millis(100)) {
+                return Err("the display went away".into());
+            }
+        }
+        let Backend::Wayland { platform, .. } = &mut self.backend else {
+            unreachable!("a window's backend doesn't change");
+        };
+        let extra = platform.extra_mut(index).expect("just opened");
+        extra.take_changed();
+        let (w, h) = extra.logical_size;
+        let scale = extra.scale() as f32;
+        let ptr = extra.surface.id().as_ptr() as *mut std::ffi::c_void;
+        let size = Point::new(w as f32, h as f32);
+        let game_size = match desc.fit {
+            Fit::Letterbox => (desc.size.0.max(1.0), desc.size.1.max(1.0)),
+            Fit::Window => (size.x, size.y),
+        };
+        let mut surface = Surface::new(desc.fit, game_size, desc.clear, size, scale);
+        surface.make_picture(&self.gfx, &self.renderer)?;
+        let extent = surface.extent();
+        let gpu = self.gfx.open_window(ptr, (extent.width, extent.height))?;
+        if !gpu.swapchain.copy_into {
+            crate::log_w!("Render", "this display can't show a further window");
+        }
+        surface.shown = Some(Shown {
+            index,
+            gpu: Some(gpu),
+            frames: 0,
+            ptr,
+        });
+        self.extra.push(surface);
+        stage.surface_sizes.push(game_size);
+        Ok(SurfaceId(self.extra.len() as u32))
+    }
+
+    /// Whether a surface is still there to be seen: false once the user
+    /// closes a further window. It can still be drawn to, shown as a
+    /// picture and read back.
+    pub fn surface_open(&self, surface: SurfaceId) -> bool {
+        match (surface.0 as usize).checked_sub(1) {
+            None => true,
+            Some(i) => self.extra.get(i).is_some_and(|s| match &s.shown {
+                Some(shown) => shown.gpu.is_some(),
+                None => true,
+            }),
+        }
+    }
+
+    /// Keep each further window's surface matching the window: its size
+    /// and scale as the desktop changes them, and gone once it is closed.
+    fn follow_windows<A>(&mut self, stage: &mut Stage<A>) -> Result<(), String> {
+        let Backend::Wayland { platform, .. } = &mut self.backend else {
+            return Ok(());
+        };
+        for (i, surface) in self.extra.iter_mut().enumerate() {
+            let index = surface.shown.as_ref().map(|s| s.index);
+            let Some(extra) = index.and_then(|i| platform.extra_mut(i)) else {
+                continue;
+            };
+            // Its place to present, set aside while the surface changes.
+            let gpu = surface.shown.as_mut().and_then(|s| s.gpu.take());
+            let Some(mut gpu) = gpu else {
+                continue;
+            };
+            if extra.closed {
+                self.gfx.close_window(gpu);
+                extra.destroy();
+                continue;
+            }
+            let changed = extra.take_changed();
+            let mut fit = Ok(());
+            if changed || gpu.stale {
+                let (w, h) = extra.logical_size;
+                let size = Point::new(w as f32, h as f32);
+                unsafe { self.gfx.device.device_wait_idle().ok() };
+                if changed {
+                    let scale = extra.scale() as f32;
+                    fit = surface.resize(size, scale, &self.gfx, &self.renderer);
+                    if let Some(s) = stage.surface_sizes.get_mut(i) {
+                        *s = surface.game_size;
+                    }
+                }
+                let e = surface.extent();
+                let sized = self
+                    .gfx
+                    .recreate_swapchain_in(&mut gpu, (e.width, e.height));
+                fit = fit.and(sized);
+            }
+            if let Some(shown) = surface.shown.as_mut() {
+                shown.gpu = Some(gpu);
+            }
+            fit?;
+        }
+        Ok(())
+    }
+
     /// Start or stop reading a further surface's pixels back, for sending
     /// them elsewhere. Off until asked, since each frame then copies them.
     pub fn read_surface(&mut self, surface: SurfaceId, on: bool) {
@@ -1722,6 +1886,10 @@ impl Window {
                 audio.resume();
             }
         }
+        if let Err(e) = self.follow_windows(stage) {
+            crate::log_e!("Render", "a further window failed: {e}");
+            return false;
+        }
         let Backend::Wayland { platform, .. } = &mut self.backend else {
             return true;
         };
@@ -1781,10 +1949,22 @@ impl Window {
                 stage.devices.apply(&InputEvent::Key { key, down: false });
             }
         }
+        // A pointer or finger is in the pixels of the window it is on: the
+        // main one, or a further surface's own.
+        let (main, extra) = (&self.main, &self.extra);
+        let window_view = |window: Option<usize>| {
+            let of = |s: &Surface| s.shown.as_ref().map(|shown| shown.index);
+            match window.and_then(|w| extra.iter().position(|s| of(s) == Some(w))) {
+                Some(i) => (extra[i].view, SurfaceId(i as u32 + 1)),
+                None => (main.view, SurfaceId::MAIN),
+            }
+        };
         let pointer = platform.pointer_state;
-        let (x, y) = self.main.view.to_game(pointer.x as f32, pointer.y as f32);
+        let (pointer_view, on) = window_view(platform.pointer_window());
+        let (x, y) = pointer_view.to_game(pointer.x as f32, pointer.y as f32);
         let mouse = *stage.devices.pointers.mouse();
-        if (x, y) != (mouse.x, mouse.y) {
+        if (x, y, on) != (mouse.x, mouse.y, mouse.surface) {
+            stage.devices.pointers.put_on(Origin::MOUSE, on);
             let moved = PointerChange::Move { x, y };
             stage.devices.apply(&InputEvent::mouse(moved));
         }
@@ -1793,7 +1973,7 @@ impl Window {
         }
         // Held still, the pointer doesn't move; its motion comes this way.
         if platform.pointer_locked() && (pointer.rel_dx, pointer.rel_dy) != (0.0, 0.0) {
-            let s = self.main.view.scale;
+            let s = pointer_view.scale;
             stage
                 .devices
                 .apply(&InputEvent::mouse(PointerChange::Motion {
@@ -1805,7 +1985,7 @@ impl Window {
             stage.devices.apply(&InputEvent::mouse(change));
         }
         if pointer.scroll_finger && (pointer.scroll_dx, pointer.scroll_dy) != (0.0, 0.0) {
-            let s = self.main.view.scale;
+            let s = pointer_view.scale;
             stage
                 .devices
                 .apply(&InputEvent::mouse(PointerChange::Swipe {
@@ -1820,8 +2000,11 @@ impl Window {
                     scale: pointer.pinch as f32,
                 }));
         }
-        let view = self.main.view;
-        for (finger, change) in platform.take_touches() {
+        for (finger, window, change) in platform.take_touches() {
+            let (view, on) = window_view(window);
+            if matches!(change, TouchChange::Down { .. }) {
+                stage.devices.pointers.put_on(Origin::Touch(finger), on);
+            }
             for change in touch_changes(change, |x, y| view.to_game(x, y)) {
                 stage.devices.apply(&InputEvent::touch(finger, change));
             }
@@ -2259,6 +2442,41 @@ impl Window {
                     save_png(&self.gfx, target, path)?;
                 }
                 clock::advance_virtual(Duration::from_secs(1) / 60);
+            }
+        }
+        // Each further window shows the picture this frame drew for it. A
+        // window with no image free, such as a covered one, misses a frame
+        // sooner than hold up the main window.
+        let hidden = |index: usize| match &self.backend {
+            Backend::Wayland { platform, .. } => platform.extra(index).is_none_or(|e| e.suspended),
+            Backend::Headless { .. } => true,
+        };
+        for surface in &mut self.extra {
+            let (Some(shown), Some(picture)) = (surface.shown.as_mut(), &surface.picture) else {
+                continue;
+            };
+            let index = shown.index;
+            let Some(gpu) = shown.gpu.as_mut().filter(|g| g.swapchain.copy_into) else {
+                continue;
+            };
+            if hidden(index) {
+                continue;
+            }
+            let presented = self
+                .gfx
+                .try_frame_in(gpu, |f| f.show(&picture.target))
+                .map_err(|e| format!("render failed: {e}"))?;
+            if presented == crate::gpu::Presented::Shown {
+                shown.frames += 1;
+                if shown.frames == 1 {
+                    let e = picture.target.extent;
+                    crate::log_d!(
+                        "Render",
+                        "further window {index}: first frame, {}x{}",
+                        e.width,
+                        e.height
+                    );
+                }
             }
         }
         // A further surface's picture is a target already.

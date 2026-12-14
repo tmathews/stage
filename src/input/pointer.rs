@@ -136,6 +136,8 @@ pub enum PointerChange {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pointer {
     pub origin: Origin,
+    /// The surface it is on: its place is in that surface's app pixels.
+    pub surface: crate::SurfaceId,
     pub x: f32,
     pub y: f32,
     held: u8,
@@ -163,6 +165,7 @@ impl Pointer {
     fn new(origin: Origin) -> Pointer {
         Pointer {
             origin,
+            surface: crate::SurfaceId::MAIN,
             x: 0.0,
             y: 0.0,
             held: 0,
@@ -260,6 +263,12 @@ impl Pointers {
     pub fn place(&mut self, origin: Origin, x: f32, y: f32) {
         let p = self.entry(origin);
         (p.x, p.y, p.placed) = (x, y, true);
+    }
+
+    /// Say which surface a pointer is on, as it enters a window or a
+    /// finger lands: what it reports next is in that surface's pixels.
+    pub fn put_on(&mut self, origin: Origin, surface: crate::SurfaceId) {
+        self.entry(origin).surface = surface;
     }
 
     fn entry(&mut self, origin: Origin) -> &mut Pointer {

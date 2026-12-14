@@ -15,7 +15,7 @@ surface, shown in the window's corner.
 | --- | --- |
 | Surface | Somewhere a frame is drawn, with its own size and fit |
 | Main surface | The window, where draws go unless told otherwise |
-| Further surface | One the app added, drawn offscreen each frame |
+| Further surface | One the app added: offscreen, or a window of its own |
 | Picture | A further surface shown inside another surface |
 | Readback | A further surface's pixels, handed back to the app |
 
@@ -71,12 +71,34 @@ rows of red, green, blue and alpha, with the frame they show.
 
 Reading back is off until asked, because every frame then copies the surface.
 
+## A Window of Its Own
+
+A further surface can be a second window, for a second screen on the same
+machine. It is drawn like any other further surface, and its window then
+shows that picture.
+
+| A Further Window | Behaviour |
+| --- | --- |
+| Keyboard, pointer and pads | Shared with the main window: the same seat drives both |
+| Size and scale | Follow the window as the desktop changes them |
+| Closed by the user | The surface stays, and is no longer seen; the app can ask whether it is open |
+| Hidden or covered | Misses frames, so it never holds up the main window |
+| In a headless run | An offscreen surface, so scripts and screenshots work the same |
+
+Showing the picture is a plain copy, with no drawing of its own. That is
+what lets a second window share the main window's frame without each
+waiting on the other.
+
 ## Input on a Further Surface
 
-A further surface is drawn offscreen, so no pointer lands on it by itself.
-An app that shows one as a picture maps a press on the picture into the
-surface's own pixels: the position inside the box, as a fraction, times the
-surface's size. The example does this.
+Every pointer says which surface it is on, and its position is in that
+surface's own app pixels. A press in a further window, or a finger on it,
+therefore reads like one on the main window, on a different surface.
+
+A surface drawn offscreen has no pointer of its own. An app that shows one
+as a picture maps a press on the picture into the surface's pixels: the
+position inside the box, as a fraction, times the surface's size. The
+example does this.
 
 Input from the device that shows a streamed surface arrives however the app
 receives it, and is applied like any other input event, so a remote pad or
@@ -86,6 +108,8 @@ touch reads the same as a local one.
 
 | Limit | Workaround |
 | --- | --- |
-| A further surface is offscreen: there is no second window yet | Show it as a picture, or send its pixels to another device |
-| Post effects apply to the window only | Draw a further surface's effect as a group with a material |
+| Post effects apply to the main window only | Draw a further surface's effect as a group with a material |
 | Readback copies through main memory | Fine for a stream at modest size; a large one costs a copy each frame |
+| A further window cannot be made fullscreen or given a cursor shape of its own | Use the main window for what needs them |
+| A further window on a display that cannot take copies shows nothing | Its surface still draws; show it as a picture |
+| Touch on a further window and a move between GPUs are checked by tests and reading, not yet on hardware | Report what misbehaves |

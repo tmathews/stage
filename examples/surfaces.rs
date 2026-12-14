@@ -184,7 +184,9 @@ fn main() -> ExitCode {
     let mut stage = Stage::new(&CONFIG, Vfs::dir(assets), !opts.mute);
     let opened = Window::with_options(&CONFIG, &stage, &opts);
     let added = opened.and_then(|mut window| {
-        let second = window.add_surface(SECOND, &mut stage)?;
+        // A window of its own where there are windows, as a second screen
+        // would be; offscreen otherwise.
+        let second = window.add_window("Stage Surfaces: Second", SECOND, &mut stage)?;
         // As a sender would: its pixels come back a frame or two behind.
         window.read_surface(second, true);
         Ok((window, second))

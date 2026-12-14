@@ -426,6 +426,42 @@ impl<'g> Frame<'g> {
         self.device.cmd_begin_rendering(self.cmd, &info);
     }
 
+    /// Copy a finished colour target onto the screen, scaled to fit it: the
+    /// whole of a frame that only shows what another frame drew. It needs no
+    /// pipeline or buffers, so it can't disturb those a frame in flight is
+    /// still reading. The swapchain must allow copies into its images
+    /// ([`Swapchain::copy_into`](super::swapchain::Swapchain)).
+    pub fn show(&mut self, t: &Target) -> Result<(), String> {
+        let _ = self.screen()?;
+        self.transition(Attachment::Target(t), vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        self.transition(Attachment::Screen, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        let layers = vk::ImageSubresourceLayers::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .layer_count(1);
+        let corner = |e: vk::Extent2D| vk::Offset3D {
+            x: e.width as i32,
+            y: e.height as i32,
+            z: 1,
+        };
+        let region = vk::ImageBlit::default()
+            .src_subresource(layers)
+            .src_offsets([vk::Offset3D::default(), corner(t.extent)])
+            .dst_subresource(layers)
+            .dst_offsets([vk::Offset3D::default(), corner(self.screen_extent)]);
+        unsafe {
+            self.device.cmd_blit_image(
+                self.cmd,
+                t.image(),
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                self.screen_image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+                vk::Filter::LINEAR,
+            );
+        }
+        Ok(())
+    }
+
     /// Copy a colour target into a buffer as this frame's last word on it,
     /// to read back once the frame's work is done; see
     /// [`Gfx::read_buffer`](super::Gfx::read_buffer). Outside any pass.

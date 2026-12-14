@@ -1,0 +1,12 @@
+id = "82hxw65p413yz5zj47xqwdnb0g"
+kind = "todo"
+title = "Hand a surface to a video encoder without a copy"
+description = """
+A further surface's pixels reach the app by a copy through main memory each frame, a few frames behind. That is enough to stream a view at modest size.
+
+A large or fast stream wants the surface's image handed to a hardware encoder directly, as a dmabuf, with a fence to say when it is ready. The GPU layer can already import dmabufs; exporting a target is the missing half."""
+author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
+severity = 4
+state = "open"
+created_at = "2026-12-14T14:25:21.101142199Z"
+updated_at = "2026-12-14T14:25:21.101164772Z"
