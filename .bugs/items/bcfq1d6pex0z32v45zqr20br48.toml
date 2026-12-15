@@ -1,0 +1,12 @@
+id = "bcfq1d6pex0z32v45zqr20br48"
+kind = "todo"
+title = "Read surfaces back through the GPU layer's own readbacks"
+description = """
+The GPU layer gained readbacks that never stall a frame, recorded in a frame and collected later. Surfaces were built beside that work and bring a second way to do the same thing, with a host buffer per frame slot.
+
+One is enough. Move a surface's readback onto the GPU layer's, then remove the surface's own buffers and copy."""
+author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
+severity = 3
+state = "open"
+created_at = "2026-12-15T03:40:03.683676704Z"
+updated_at = "2026-12-15T03:40:03.683723251Z"
