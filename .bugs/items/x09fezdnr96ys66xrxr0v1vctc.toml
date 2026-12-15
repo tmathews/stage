@@ -1,0 +1,15 @@
+id = "x09fezdnr96ys66xrxr0v1vctc"
+kind = "todo"
+title = "Show and read back the window when it draws to a target of its own"
+description = """
+A window set to draw every frame into a target of its own has its frame somewhere that can be sampled and copied. Two things that were impossible are within reach and not yet wired up.
+
+- Show the window as a picture inside a further surface, such as a second screen that mirrors the main one.
+- Hand the window's pixels back to the app, as a further surface's are.
+
+Both stay unavailable while the window draws straight to the screen, so each needs to say what happens with the setting off."""
+author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
+severity = 4
+state = "open"
+created_at = "2026-12-15T17:26:03.900945406Z"
+updated_at = "2026-12-15T17:26:03.900962158Z"

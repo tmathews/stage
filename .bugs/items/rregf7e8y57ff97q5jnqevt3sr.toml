@@ -1,0 +1,12 @@
+id = "rregf7e8y57ff97q5jnqevt3sr"
+kind = "todo"
+title = "A picture of a further surface waits for the GPU"
+description = """
+A screenshot of a further surface waits for the GPU to go idle and then reads its target with a blocking read, in a real window and a headless run alike. That holds up the frame loop for a moment.
+
+A picture of the window is now copied on the frame it shows and saved when the GPU hands it back. A further surface's picture can take the same path, since its target is already there to copy from."""
+author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
+severity = 4
+state = "open"
+created_at = "2026-12-15T17:26:03.898226355Z"
+updated_at = "2026-12-15T17:26:03.898252935Z"
