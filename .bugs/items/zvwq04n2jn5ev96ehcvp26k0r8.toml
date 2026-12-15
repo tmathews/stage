@@ -1,0 +1,15 @@
+id = "zvwq04n2jn5ev96ehcvp26k0r8"
+kind = "todo"
+title = "Readbacks from a window's frame are untested"
+description = """
+A readback recorded in a frame that presents is ready once that frame's
+slot is waited on again, or its fence signals. The tests are headless, so
+only offscreen frames cover it.
+
+- Record a readback in a windowed frame and poll it over later frames.
+- Reading the swapchain image needs it made as a copy source."""
+author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
+severity = 3
+state = "open"
+created_at = "2026-12-15T03:34:31.162814512Z"
+updated_at = "2026-12-15T03:34:31.162837605Z"

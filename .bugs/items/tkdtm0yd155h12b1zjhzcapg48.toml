@@ -11,6 +11,7 @@ UI depends on it.
 - Add stencil state to the pipeline builder, with the reference dynamic."""
 author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 severity = 2
-state = "open"
+state = "closed"
+resolution = "done"
 created_at = "2026-12-14T15:06:21.678018897Z"
-updated_at = "2026-12-14T15:06:21.678042361Z"
+updated_at = "2026-12-15T03:34:26.912822997Z"

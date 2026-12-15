@@ -11,6 +11,7 @@ fail validation.
 - Keep a pipeline valid when a pass has fewer targets than its shader writes."""
 author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 severity = 2
-state = "open"
+state = "closed"
+resolution = "done"
 created_at = "2026-12-14T15:06:21.682780909Z"
-updated_at = "2026-12-14T15:06:21.682797621Z"
+updated_at = "2026-12-15T03:34:26.918400698Z"

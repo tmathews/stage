@@ -9,6 +9,7 @@ and some effects sample 3D textures.
 - Upload a box: a region of rows, layers or slices, at a mip level."""
 author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 severity = 2
-state = "open"
+state = "closed"
+resolution = "done"
 created_at = "2026-12-14T15:06:21.685097539Z"
-updated_at = "2026-12-14T15:06:21.685115362Z"
+updated_at = "2026-12-15T03:34:26.920772800Z"

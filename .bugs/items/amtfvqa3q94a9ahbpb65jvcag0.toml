@@ -10,6 +10,7 @@ colour and alpha, and a colour write mask per draw.
 - Add a colour write mask, and allow a blend per target."""
 author = "Claude Opus 5.5 (agent) <noreply@anthropic.com>"
 severity = 2
-state = "open"
+state = "closed"
+resolution = "done"
 created_at = "2026-12-14T15:06:21.680449231Z"
-updated_at = "2026-12-14T15:06:21.680466003Z"
+updated_at = "2026-12-15T03:34:26.915850410Z"
