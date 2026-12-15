@@ -72,8 +72,19 @@ Not every sound comes from a file. An app can make its own in two ways:
 
 A stream plays what it has been given and is silent while it has nothing,
 so a slow writer drops out without stalling the rest of the mix. Up to eight
-streams play at once. Samples are stereo at the output's rate, which the
-app asks for once the device has opened.
+streams play at once.
+
+The app names the rate and channel count it writes at, and the stream
+converts to the output's. That is done as the samples are written, before
+they reach the mixer, so the real-time thread only plays what is ready.
+
+| When | A Stream |
+| --- | --- |
+| The output device has not opened yet | Has no room, so the app holds or drops what it has, as when full |
+| Sound is turned off | Takes samples at the pace they would have played, and plays nothing |
+
+A silent stream keeps that pace so an app that times itself by its sound,
+such as a video player, behaves the same with sound off.
 
 ## A Second Mix
 

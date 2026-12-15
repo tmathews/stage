@@ -25,6 +25,7 @@ mod tests;
 
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+use std::time::Instant;
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -93,6 +94,10 @@ impl Rate {
     fn set(&self, rate: u32) {
         *self.0 .0.lock().unwrap() = Some(rate);
         self.0 .1.notify_all();
+    }
+
+    fn get(&self) -> Option<u32> {
+        *self.0 .0.lock().unwrap()
     }
 
     fn wait(&self) -> u32 {
@@ -185,31 +190,146 @@ struct Placed {
 /// voice from the network, a video's sound. What it writes plays on the
 /// stream's bus. Dropping it ends the stream once what was written has
 /// played.
+///
+/// The app writes at the rate and channel count it named, and the writer
+/// turns that into the output's here, on the app's thread, so the mixer
+/// only ever plays what is ready for it.
 pub struct SoundWriter {
-    ring: Producer<f32>,
+    to: Sink,
+    /// The app's samples: frames a second, and one channel or two.
+    from: u32,
+    channels: usize,
+    /// The last frame taken and how far past it the output has got, as a
+    /// part of the way to the next: what joins one write to the following.
+    prev: Option<[f32; 2]>,
+    t: f64,
 }
 
+/// Where a writer's samples go.
+enum Sink {
+    /// To the mixer, at the output's rate once that is known.
+    Mixer { ring: Producer<f32>, rate: Rate },
+    /// Nowhere, with sound off: taken at the pace they would have played,
+    /// so an app that keeps time by its sound behaves the same.
+    Silent { queued: f64, since: Instant },
+}
+
+/// How much sound a silent writer holds before it is full, in seconds.
+const SILENT_QUEUE: f64 = 1.0;
+
 impl SoundWriter {
-    /// Queue interleaved stereo samples at the output's rate
-    /// ([`Audio::rate`]), and return how many were taken: all of them,
-    /// unless the queue is full. A stream written too slowly goes silent
-    /// until more arrives, and never stalls the rest of the mix.
-    pub fn write(&mut self, stereo: &[f32]) -> usize {
-        // Whole frames only, so the channels never swap.
-        let even = self.ring.slots().min(stereo.len()) & !1;
-        let (taken, _) = self.ring.push_partial_slice(&stereo[..even]);
-        taken.len()
+    /// A writer that plays nothing: what a stream is with sound off.
+    pub fn silent(rate: u32, channels: u16) -> SoundWriter {
+        let to = Sink::Silent {
+            queued: 0.0,
+            since: Instant::now(),
+        };
+        SoundWriter::new(to, rate, channels)
     }
 
-    /// How many samples can be written now without any being left over.
+    fn new(to: Sink, rate: u32, channels: u16) -> SoundWriter {
+        SoundWriter {
+            to,
+            from: rate.max(1),
+            channels: channels.clamp(1, 2) as usize,
+            prev: None,
+            t: 0.0,
+        }
+    }
+
+    /// Queue interleaved samples, and return how many were taken: all of
+    /// them, unless the queue is full or the output has not opened yet. A
+    /// part of a frame left over is not taken. A stream written too slowly
+    /// goes silent until more arrives, and never stalls the rest of the mix.
+    pub fn write(&mut self, samples: &[f32]) -> usize {
+        let channels = self.channels;
+        let room = self.space() / channels;
+        let frames = samples.chunks_exact(channels);
+        let (ring, out) = match &mut self.to {
+            Sink::Silent { queued, since } => {
+                // What has played since the last write is no longer held.
+                let played = since.elapsed().as_secs_f64() * self.from as f64;
+                let take = room.min(frames.len());
+                *queued = (*queued - played).max(0.0) + take as f64;
+                *since = Instant::now();
+                return take * channels;
+            }
+            Sink::Mixer { ring, rate } => match rate.get() {
+                Some(out) => (ring, out),
+                None => return 0,
+            },
+        };
+        let stereo = |f: &[f32]| [f[0], f[f.len() - 1]];
+        let mut free = ring.slots() / 2;
+        let push = |ring: &mut Producer<f32>, f: [f32; 2]| {
+            // Room for both was counted, so neither can fail.
+            let _ = ring.push(f[0]);
+            let _ = ring.push(f[1]);
+        };
+        let mut taken = 0;
+        if out == self.from {
+            for f in frames.take(free) {
+                push(ring, stereo(f));
+                taken += 1;
+            }
+            return taken * channels;
+        }
+        // Each output frame is a point on the line between two of the
+        // app's; a frame is taken once the output has passed it.
+        let step = self.from as f64 / out as f64;
+        for f in frames {
+            let cur = stereo(f);
+            let Some(prev) = self.prev else {
+                self.prev = Some(cur);
+                taken += 1;
+                continue;
+            };
+            while self.t < 1.0 {
+                if free == 0 {
+                    return taken * channels;
+                }
+                let t = self.t as f32;
+                let mix = |i: usize| prev[i] + (cur[i] - prev[i]) * t;
+                push(ring, [mix(0), mix(1)]);
+                free -= 1;
+                self.t += step;
+            }
+            self.t -= 1.0;
+            self.prev = Some(cur);
+            taken += 1;
+        }
+        taken * channels
+    }
+
+    /// How many samples can be written now with none left over: none until
+    /// the output has opened.
     pub fn space(&self) -> usize {
-        self.ring.slots() & !1
+        let frames = match &self.to {
+            Sink::Silent { queued, since } => {
+                let rate = self.from as f64;
+                let left = (queued - since.elapsed().as_secs_f64() * rate).max(0.0);
+                (SILENT_QUEUE * rate - left).max(0.0) as usize
+            }
+            Sink::Mixer { ring, rate } => match rate.get() {
+                Some(out) if out == self.from => ring.slots() / 2,
+                // One frame short, for the frame the output is part way to.
+                Some(out) => {
+                    let free = (ring.slots() / 2) as u64 * self.from as u64 / out as u64;
+                    (free as usize).saturating_sub(1)
+                }
+                None => 0,
+            },
+        };
+        frames * self.channels
     }
 
     /// Whether the mixer has let go of the stream: it was stopped, or
     /// there were too many at once.
     pub fn ended(&self) -> bool {
-        self.ring.is_abandoned()
+        match &self.to {
+            Sink::Mixer { ring, .. } => ring.is_abandoned(),
+            Sink::Silent { .. } => false,
+        }
     }
 }
 
@@ -446,9 +566,10 @@ impl Audio {
     }
 
     /// Start a stream of samples the app makes itself, on `bus`: write
-    /// them to what this returns. Its handle stops it or changes its
-    /// volume like any sound's.
-    pub fn stream(&mut self, bus: Bus, volume: f32) -> (SoundHandle, SoundWriter) {
+    /// them to what this returns, `channels` interleaved (1 or 2) at `rate`
+    /// a second. Its handle stops it or changes its volume like any
+    /// sound's.
+    pub fn stream(&mut self, bus: Bus, rate: u32, channels: u16) -> (SoundHandle, SoundWriter) {
         let (ring, ring_out) = RingBuffer::new(MUSIC_RING);
         self.next_id += 1;
         let id = self.next_id;
@@ -456,9 +577,13 @@ impl Audio {
             id,
             ring: ring_out,
             bus,
-            volume,
+            volume: 1.0,
         });
-        (SoundHandle(id), SoundWriter { ring })
+        let to = Sink::Mixer {
+            ring,
+            rate: self.rate.clone(),
+        };
+        (SoundHandle(id), SoundWriter::new(to, rate, channels))
     }
 
     /// Make a sound from samples the app generated, to play by `name` like
@@ -476,10 +601,9 @@ impl Audio {
         );
     }
 
-    /// The output's rate in frames a second, once the device has opened:
-    /// what a [`SoundWriter`]'s samples are played at.
+    /// The output's rate in frames a second, once the device has opened.
     pub fn rate(&self) -> Option<u32> {
-        *self.rate.0 .0.lock().unwrap()
+        self.rate.get()
     }
 
     /// Stop a sound, fading it out over `fade` seconds.

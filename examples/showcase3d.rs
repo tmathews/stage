@@ -172,9 +172,7 @@ impl Scene {
             orbit,
             time: 0.0,
             hum: {
-                if let Some(audio) = &mut engine.audio {
-                    audio.load_samples("hum", 22050, 1, &hum());
-                }
+                engine.make_sound("hum", 22050, 1, &hum());
                 let looped = Play {
                     looped: true,
                     volume: 0.6,

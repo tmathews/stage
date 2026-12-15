@@ -478,7 +478,7 @@ fn a_placed_sound_that_ends_is_forgotten() {
 fn a_fed_stream_plays_what_it_is_given_and_is_silent_when_starved() {
     let (mut audio, mut mixer) = Audio::offline(RATE, 1.0);
     assert_eq!(audio.rate(), Some(RATE));
-    let (sound, mut writer) = audio.stream(Bus::Effects, 1.0);
+    let (sound, mut writer) = audio.stream(Bus::Effects, RATE, 2);
     let (l, _) = render_stereo(&mut mixer, 240);
     assert!(l.iter().all(|&s| s == 0.0), "nothing fed, yet it sounded");
     // A hundred frames, the left ear only; an odd sample is left over.
@@ -503,7 +503,7 @@ fn a_fed_stream_plays_what_it_is_given_and_is_silent_when_starved() {
     assert!(writer.ended());
     // Its place is free for another.
     for _ in 0..mixer::FEEDS {
-        let (_, mut w) = audio.stream(Bus::Master, 1.0);
+        let (_, mut w) = audio.stream(Bus::Master, RATE, 2);
         assert_eq!(w.write(&[0.5, 0.5]), 2);
         let (l, _) = render_stereo(&mut mixer, 4);
         assert!(close(l[0], 0.5));
@@ -521,4 +521,59 @@ fn samples_an_app_made_play_like_a_file() {
     assert!(l[100..4700].iter().all(|&s| close(s, 0.5)), "not resampled");
     assert!(close(r[2400], 0.5), "one channel reaches both ears");
     assert!(l[4900..].iter().all(|&s| s == 0.0), "it ran on");
+}
+
+#[test]
+fn a_stream_at_its_own_rate_plays_at_the_right_speed() {
+    let (mut audio, mut mixer) = Audio::offline(RATE, 1.0);
+    // One channel at half the output's rate: a line climbing a step a frame.
+    let (_, mut writer) = audio.stream(Bus::Effects, RATE / 2, 1);
+    let line: Vec<f32> = (0..1000).map(|i| i as f32 / 1000.0).collect();
+    // Written in uneven pieces, as a network would deliver them.
+    let mut at = 0;
+    for piece in [1, 7, 300, 692] {
+        assert_eq!(writer.write(&line[at..at + piece]), piece);
+        at += piece;
+    }
+    let (l, r) = render_stereo(&mut mixer, 2400);
+    // Two output frames to each of the app's, on the line between them.
+    assert!(close(l[1000], 0.5), "{}", l[1000]);
+    assert!(close(l[1001], 0.5005), "{}", l[1001]);
+    assert!(
+        max_step(&l[..1990]) < 0.00051,
+        "a join between writes shows"
+    );
+    assert_eq!(l[..1990], r[..1990], "one channel reaches both ears");
+    assert!(l[2000..].iter().all(|&s| s == 0.0), "it ran on");
+}
+
+#[test]
+fn a_full_stream_takes_what_fits_and_the_rest_later() {
+    let (mut audio, mut mixer) = Audio::offline(RATE, 1.0);
+    // Three times the output's rate, so the queue fills on the output side.
+    let (_, mut writer) = audio.stream(Bus::Effects, RATE * 3, 2);
+    let room = writer.space();
+    assert!(room > 0 && room % 2 == 0);
+    let sound = vec![0.25; room + 4000];
+    let first = writer.write(&sound);
+    assert!(first >= room && first < sound.len(), "{first} of {room}");
+    assert!(writer.space() <= 6);
+    render_stereo(&mut mixer, 4800);
+    let more = writer.write(&sound[first..]);
+    assert!(more > 0, "nothing more fitted once some had played");
+    let (l, _) = render_stereo(&mut mixer, 4800);
+    assert!(l.iter().all(|&s| close(s, 0.25)), "the join was heard");
+}
+
+#[test]
+fn a_silent_stream_takes_sound_at_the_pace_it_would_play() {
+    let mut writer = SoundWriter::silent(1000, 2);
+    assert!(!writer.ended());
+    // A second's worth is held, and no more.
+    assert_eq!(writer.write(&vec![0.0; 5001]), 2000);
+    assert!(writer.space() < 100);
+    std::thread::sleep(Duration::from_millis(60));
+    let room = writer.space();
+    assert!((80..1000).contains(&room), "{room}");
+    assert_eq!(writer.write(&[0.0; 40]), 40);
 }

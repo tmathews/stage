@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::audio::{Audio, Bus, Emitter, Listener, Play, SoundHandle, SoundSource};
+use crate::audio::{Audio, Bus, Emitter, Listener, Play, SoundHandle, SoundSource, SoundWriter};
 use crate::clock::{self, GameClock};
 use crate::images::{AlphaMask, Bitmap, Image, ImageOptions, ImageStats, Images};
 use crate::input::{
@@ -182,6 +182,15 @@ pub trait Engine<A> {
     /// and its pitch as it moves follow where it and the listener are; its
     /// options' pan is ignored.
     fn play_at(&mut self, name: &str, opts: Play, emitter: Emitter) -> Result<SoundHandle, String>;
+    /// Make a sound from samples the app generated, to play by `name` like
+    /// one from a file: `channels` interleaved (1 or 2) at `rate` a second.
+    /// Replaces a sound already known by the name.
+    fn make_sound(&mut self, name: &str, rate: u32, channels: u16, samples: &[f32]);
+    /// Start a stream of sound the app makes as it goes, on `bus`: write
+    /// samples to what this returns, `channels` interleaved (1 or 2) at
+    /// `rate` a second. The handle stops it or changes its volume. With
+    /// sound off the writer takes what it is given and plays nothing.
+    fn stream(&mut self, bus: Bus, rate: u32, channels: u16) -> (SoundHandle, SoundWriter);
     /// Move a placed sound: where it is now, and how fast it is moving,
     /// which is what shifts its pitch.
     fn move_sound(&mut self, sound: SoundHandle, position: Vec3, velocity: Vec3);
@@ -757,6 +766,19 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
             (Some(audio), Some(source)) => audio.play_at(name, source, opts, emitter),
             _ => SoundHandle::default(),
         })
+    }
+
+    fn make_sound(&mut self, name: &str, rate: u32, channels: u16, samples: &[f32]) {
+        if let Some(audio) = &mut self.audio {
+            audio.load_samples(name, rate, channels, samples);
+        }
+    }
+
+    fn stream(&mut self, bus: Bus, rate: u32, channels: u16) -> (SoundHandle, SoundWriter) {
+        match &mut self.audio {
+            Some(audio) => audio.stream(bus, rate, channels),
+            None => (SoundHandle::default(), SoundWriter::silent(rate, channels)),
+        }
     }
 
     fn move_sound(&mut self, sound: SoundHandle, position: Vec3, velocity: Vec3) {
