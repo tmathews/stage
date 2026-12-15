@@ -36,9 +36,9 @@ pub struct Extra {
     pub surface: wl_surface::WlSurface,
     _xdg_surface: xdg_surface::XdgSurface,
     toplevel: xdg_toplevel::XdgToplevel,
-    _decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
+    decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
     viewport: Option<wp_viewport::WpViewport>,
-    _fractional: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
+    fractional: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
     /// Its size in logical pixels, and one waiting for its configure.
     pub logical_size: (u32, u32),
     pending_size: Option<(u32, u32)>,
@@ -119,9 +119,9 @@ impl Platform {
             surface,
             _xdg_surface: xdg_surface,
             toplevel,
-            _decoration: decoration,
+            decoration,
             viewport,
-            _fractional: fractional,
+            fractional,
             logical_size: (size.0.max(1), size.1.max(1)),
             pending_size: None,
             scale: 1.0,
@@ -154,8 +154,19 @@ impl Platform {
 }
 
 impl Extra {
-    /// Take the window off the screen for good.
+    /// Take the window off the screen for good. What hangs off the window
+    /// goes first: a compositor ends the connection over a decoration
+    /// left without its window.
     pub fn destroy(&self) {
+        if let Some(d) = &self.decoration {
+            d.destroy();
+        }
+        if let Some(f) = &self.fractional {
+            f.destroy();
+        }
+        if let Some(v) = &self.viewport {
+            v.destroy();
+        }
         self.toplevel.destroy();
         self._xdg_surface.destroy();
         self.surface.destroy();
