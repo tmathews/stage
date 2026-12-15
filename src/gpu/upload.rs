@@ -443,8 +443,10 @@ pub fn bytes_per_pixel(format: vk::Format) -> Option<u32> {
         vk::Format::R8G8B8A8_UNORM
         | vk::Format::R8G8B8A8_SRGB
         | vk::Format::B8G8R8A8_UNORM
-        | vk::Format::B8G8R8A8_SRGB => 4,
-        vk::Format::R16G16B16A16_SFLOAT => 8,
+        | vk::Format::B8G8R8A8_SRGB
+        | vk::Format::A2B10G10R10_UNORM_PACK32
+        | vk::Format::A2R10G10B10_UNORM_PACK32 => 4,
+        vk::Format::R16G16B16A16_SFLOAT | vk::Format::R16G16B16A16_UNORM => 8,
         vk::Format::R32G32B32A32_SFLOAT => 16,
         _ => return None,
     })

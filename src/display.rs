@@ -167,7 +167,8 @@ struct Surface {
     /// The scene and its ping-pong partner, while post effects run.
     post: Vec<Layer>,
     /// What a further surface draws into, which other surfaces can show.
-    /// The window has none: its frames go to the screen.
+    /// The window has one only while its frames go to a target of its own
+    /// and not straight to the screen.
     picture: Option<Layer>,
     /// Its pixels, read back for the app when asked.
     read: Option<Readback>,
@@ -1260,6 +1261,15 @@ struct Out<'a> {
     read: Option<&'a mut Readback>,
 }
 
+/// A picture of the window copied on the frame it shows, to save once the
+/// GPU hands it back.
+struct WindowShot {
+    path: PathBuf,
+    handle: ReadbackHandle,
+    size: (u32, u32),
+    format: vk::Format,
+}
+
 /// A further surface for a window to draw each frame, offscreen: a second
 /// screen, a view sent elsewhere, or a picture shown inside the window.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1324,6 +1334,12 @@ pub struct Window {
     script_start: u64,
     /// A picture asked for this frame, saved once it's drawn.
     shots: std::collections::VecDeque<(PathBuf, SurfaceId)>,
+    /// Pictures of the window on their way back from the GPU, oldest first.
+    window_shots: VecDeque<WindowShot>,
+    /// Whether every frame of the window goes to a target of its own.
+    own_frame: bool,
+    /// The last frame drawn into the window's own target.
+    own_frame_used: u64,
     frames: u64,
     /// Gamepads, for a real window; a headless run's come from its script.
     pads: Option<crate::gamepad::Pads>,
@@ -1531,6 +1547,9 @@ impl Window {
             script: None,
             script_start: 0,
             shots: Default::default(),
+            window_shots: VecDeque::new(),
+            own_frame: false,
+            own_frame_used: 0,
             frames: 0,
             pads: None,
             fonts: Some(crate::text::spawn_fallback_loader()),
@@ -1647,6 +1666,62 @@ impl Window {
         self.extra.push(surface);
         stage.surface_sizes.push(Some(game_size));
         Ok(SurfaceId(self.extra.len() as u32))
+    }
+
+    /// Draw the window's frame into a target of its own and copy that to
+    /// the screen, when `on`, in place of drawing straight to the screen.
+    /// Off by default, since the copy costs a little every frame.
+    ///
+    /// A picture of the window is always taken from such a target, so
+    /// with this off the one frame that takes a picture is drawn this way.
+    /// A display that cannot take copies keeps drawing straight to the
+    /// screen whatever is asked.
+    pub fn set_own_frame(&mut self, on: bool) {
+        self.own_frame = on;
+    }
+
+    /// Keep the window's own target as this frame needs it: made at the
+    /// window's size when `want`, and let go once no frame or picture in
+    /// flight can still be using it.
+    fn fit_own_frame(&mut self, want: bool, extent: vk::Extent2D) -> Result<(), String> {
+        let stale = |l: &Layer| l.target.extent != extent;
+        if want {
+            if let Some(old) = self.main.picture.take_if(|l| stale(l)) {
+                unsafe { self.gfx.device.device_wait_idle() }.map_err(|e| e.to_string())?;
+                old.destroy(&self.gfx.device, &self.renderer);
+            }
+            if self.main.picture.is_none() {
+                let made = Layer::new(&self.gfx, &self.renderer, PICTURE, extent)?;
+                self.main.picture = Some(made);
+            }
+            self.own_frame_used = self.frames;
+            return Ok(());
+        }
+        let idle =
+            self.window_shots.is_empty() && self.frames >= self.own_frame_used + RETIRE_FRAMES;
+        if let Some(old) = self.main.picture.take_if(|_| idle) {
+            old.destroy(&self.gfx.device, &self.renderer);
+        }
+        Ok(())
+    }
+
+    /// Save the pictures of the window the GPU has handed back, in order.
+    fn save_window_shots(&mut self) -> Result<(), String> {
+        while let Some(shot) = self.window_shots.pop_front() {
+            match self.gfx.poll_readback(&shot.handle) {
+                crate::gpu::Readback::Pending => {
+                    self.window_shots.push_front(shot);
+                    break;
+                }
+                crate::gpu::Readback::Done(bytes) => {
+                    save_pixels(&shot.path, shot.format, shot.size, &bytes)?;
+                }
+                crate::gpu::Readback::Failed(e) => {
+                    crate::log_w!("Render", "{}: {e}", shot.path.display());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Remove a further surface for good, with its targets and any window
@@ -2172,6 +2247,15 @@ impl Window {
 
         // Texture slots: the images, each further surface's picture, then
         // each surface's layers in the order the surfaces draw.
+        self.save_window_shots()?;
+        // The window's frame goes to a target of its own when the app asks
+        // for that, and on a frame whose picture is to be saved.
+        let shot_due = matches!(self.shots.front(), Some((_, SurfaceId::MAIN)));
+        let own_frame = matches!(self.backend, Backend::Wayland { .. })
+            && self.gfx.swapchain.copy_into
+            && (self.own_frame || shot_due);
+        self.fit_own_frame(own_frame, main_extent)?;
+
         let images = stage.images.len() as u32;
         let pictures = self.extra.len();
         let mut layer_base = images + pictures as u32;
@@ -2370,8 +2454,13 @@ impl Window {
                 read: s.read.as_mut(),
             })
             .collect();
+        // An own target kept from an earlier frame is not this frame's.
+        if let Some(window) = outs.last_mut().filter(|_| !own_frame) {
+            window.picture = None;
+        }
         let shown: Vec<Option<&Target>> =
             outs.iter().map(|o| o.picture.map(|l| &l.target)).collect();
+        let own_target = shown.last().copied().flatten();
         let r3d = &mut self.r3d;
         let renderer = &mut self.renderer;
         // Draws every surface's passes; the window's last pass goes to
@@ -2496,12 +2585,39 @@ impl Window {
         let window_shot = shot.as_ref().filter(|(_, of)| *of == SurfaceId::MAIN);
         match &self.backend {
             Backend::Wayland { .. } => {
+                let mut recorded = false;
+                let mut copied = None;
                 self.gfx
-                    .frame(|f| record(f, None))
+                    .frame(|f| {
+                        recorded = true;
+                        record(f, None)?;
+                        let Some(own) = own_target else {
+                            return Ok(());
+                        };
+                        // The picture is this frame's, copied as it is shown.
+                        if window_shot.is_some() {
+                            copied = Some(f.read_back(own, own.extent.into())?);
+                        }
+                        f.show(own)
+                    })
                     .map_err(|e| format!("render failed: {e}"))?;
-                if let Some((path, _)) = window_shot {
-                    // The swapchain can't be read back; draw the frame again
-                    // into a target that can.
+                if let (Some((path, _)), Some(own)) = (window_shot, own_target) {
+                    match copied {
+                        Some(handle) => self.window_shots.push_back(WindowShot {
+                            path: path.clone(),
+                            handle,
+                            size: (own.extent.width, own.extent.height),
+                            format: own.format,
+                        }),
+                        // The display wanted a new size first, and nothing
+                        // was drawn: the next frame takes the picture.
+                        None if !recorded => self.shots.push_front((path.clone(), SurfaceId::MAIN)),
+                        None => {}
+                    }
+                } else if let Some((path, _)) = window_shot {
+                    // This display can't take the copy an own target needs,
+                    // and the screen can't be read back; draw the frame
+                    // again into a target that can.
                     unsafe { self.gfx.device.device_wait_idle() }.map_err(|e| e.to_string())?;
                     let target = self
                         .gfx
@@ -2637,27 +2753,115 @@ fn mouse_changes(p: &PointerState, held: impl Fn(MouseButton) -> bool) -> Vec<Po
     out
 }
 
-/// Save a colour target as an opaque PNG.
+/// Save a colour target as an opaque PNG. It waits for the GPU.
 fn save_png(gfx: &Gfx, target: &Target, path: &Path) -> Result<(), String> {
-    let mut pixels = gfx.read_target(target)?;
-    let bgra = matches!(
-        target.format,
-        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
-    );
-    for px in pixels.chunks_exact_mut(4) {
-        if bgra {
-            px.swap(0, 2);
-        }
-        px[3] = 255;
-    }
+    let pixels = gfx.read_target(target)?;
+    let size = (target.extent.width, target.extent.height);
+    save_pixels(path, target.format, size, &pixels)
+}
+
+/// Save pixels read back from a target of `format` as an opaque PNG.
+fn save_pixels(
+    path: &Path,
+    format: vk::Format,
+    (w, h): (u32, u32),
+    bytes: &[u8],
+) -> Result<(), String> {
+    let (pixels, depth) =
+        png_pixels(format, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    let (w, h) = (target.extent.width, target.extent.height);
-    image::save_buffer(path, &pixels, w, h, image::ColorType::Rgba8)
+    image::save_buffer(path, &pixels, w, h, depth)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     crate::log_i!("Render", "saved {}", path.display());
     Ok(())
+}
+
+/// Turn a target's pixels into what a PNG holds: red, green, blue and a
+/// full alpha, at eight bits a channel for an 8-bit format and sixteen for
+/// a deeper one, so a 10-bit or HDR frame keeps its steps.
+///
+/// A PNG has no brighter than white. A floating-point frame is taken as
+/// linear light, clipped at white and given the sRGB curve. A 10-bit frame
+/// is saved as it is encoded, whatever curve the display asked for.
+fn png_pixels(format: vk::Format, bytes: &[u8]) -> Result<(Vec<u8>, image::ColorType), String> {
+    use vk::Format as F;
+    // Sixteen-bit samples are written in the machine's byte order.
+    let deep = |px: &mut dyn Iterator<Item = [u16; 3]>| {
+        let mut out = Vec::with_capacity(bytes.len() * 2);
+        for [r, g, b] in px {
+            for v in [r, g, b, u16::MAX] {
+                out.extend_from_slice(&v.to_ne_bytes());
+            }
+        }
+        (out, image::ColorType::Rgba16)
+    };
+    let word = |c: &[u8]| u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+    // Ten bits spread over sixteen, so full stays full.
+    let ten = |v: u32| {
+        let v = (v & 0x3FF) as u16;
+        v << 6 | v >> 4
+    };
+    let half = |c: &[u8]| {
+        let linear = half_to_f32(u16::from_le_bytes([c[0], c[1]]));
+        let linear = if linear.is_nan() {
+            0.0
+        } else {
+            linear.clamp(0.0, 1.0)
+        };
+        let curved = if linear <= 0.003_130_8 {
+            linear * 12.92
+        } else {
+            1.055 * linear.powf(1.0 / 2.4) - 0.055
+        };
+        (curved * 65535.0).round() as u16
+    };
+    Ok(match format {
+        F::R8G8B8A8_UNORM | F::R8G8B8A8_SRGB | F::B8G8R8A8_UNORM | F::B8G8R8A8_SRGB => {
+            let bgra = matches!(format, F::B8G8R8A8_UNORM | F::B8G8R8A8_SRGB);
+            let mut out = bytes.to_vec();
+            for px in out.chunks_exact_mut(4) {
+                if bgra {
+                    px.swap(0, 2);
+                }
+                px[3] = 255;
+            }
+            (out, image::ColorType::Rgba8)
+        }
+        // Red in the low bits.
+        F::A2B10G10R10_UNORM_PACK32 => deep(&mut bytes.chunks_exact(4).map(|c| {
+            let w = word(c);
+            [ten(w), ten(w >> 10), ten(w >> 20)]
+        })),
+        // Blue in the low bits.
+        F::A2R10G10B10_UNORM_PACK32 => deep(&mut bytes.chunks_exact(4).map(|c| {
+            let w = word(c);
+            [ten(w >> 20), ten(w >> 10), ten(w)]
+        })),
+        F::R16G16B16A16_UNORM => deep(&mut bytes.chunks_exact(8).map(|c| {
+            let at = |i: usize| u16::from_le_bytes([c[i], c[i + 1]]);
+            [at(0), at(2), at(4)]
+        })),
+        F::R16G16B16A16_SFLOAT => deep(
+            &mut bytes
+                .chunks_exact(8)
+                .map(|c| [half(&c[0..]), half(&c[2..]), half(&c[4..])]),
+        ),
+        other => return Err(format!("no way to save a {other:?} frame as a PNG")),
+    })
+}
+
+/// A 16-bit float's value.
+fn half_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let (exp, frac) = (i32::from(h >> 10 & 0x1F), f32::from(h & 0x3FF));
+    sign * match exp {
+        0 => frac * 2f32.powi(-24),
+        31 if frac == 0.0 => f32::INFINITY,
+        31 => f32::NAN,
+        _ => (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
+    }
 }
 
 impl Drop for Window {
@@ -2665,6 +2869,10 @@ impl Drop for Window {
         crate::log_d!("Render", "{} frames", self.frames);
         unsafe {
             self.gfx.device.device_wait_idle().ok();
+        }
+        // Pictures taken on the last frames are ready now the GPU is idle.
+        if let Err(e) = self.save_window_shots() {
+            crate::log_w!("Render", "{e}");
         }
         if let Backend::Headless { target } = &self.backend {
             target.destroy(&self.gfx.device);
@@ -2868,5 +3076,52 @@ mod tests {
         );
         assert_eq!(stage.size(), (640.0, 480.0));
         assert_eq!((view.scale, view.x, view.y), (1.5, 160.0, 0.0));
+    }
+
+    #[test]
+    fn frames_of_any_depth_become_png_pixels() {
+        use ash::vk::Format as F;
+        use image::ColorType::{Rgba16, Rgba8};
+        let deep = |v: [u16; 4]| v.iter().flat_map(|c| c.to_ne_bytes()).collect::<Vec<u8>>();
+
+        // Eight bits: blue first where the format says so, alpha made full.
+        let (px, depth) = png_pixels(F::B8G8R8A8_UNORM, &[1, 2, 3, 0]).unwrap();
+        assert_eq!((px, depth), (vec![3, 2, 1, 255], Rgba8));
+        let (px, _) = png_pixels(F::R8G8B8A8_SRGB, &[1, 2, 3, 0]).unwrap();
+        assert_eq!(px, [1, 2, 3, 255]);
+
+        // Ten bits: full red, half green, no blue, in either packing.
+        let (red, green) = (0x3FFu32, 0x200u32);
+        let (px, depth) = png_pixels(
+            F::A2B10G10R10_UNORM_PACK32,
+            &(red | green << 10).to_le_bytes(),
+        )
+        .unwrap();
+        assert_eq!((px, depth), (deep([65535, 0x8020, 0, 65535]), Rgba16));
+        let (px, _) = png_pixels(
+            F::A2R10G10B10_UNORM_PACK32,
+            &(red << 20 | green << 10).to_le_bytes(),
+        )
+        .unwrap();
+        assert_eq!(px, deep([65535, 0x8020, 0, 65535]));
+
+        // Sixteen bits pass through.
+        let words = [7u16, 300, 65535, 9];
+        let bytes: Vec<u8> = words.iter().flat_map(|c| c.to_le_bytes()).collect();
+        let (px, _) = png_pixels(F::R16G16B16A16_UNORM, &bytes).unwrap();
+        assert_eq!(px, deep([7, 300, 65535, 65535]));
+
+        // Floats are linear light: white and brighter are white, black and
+        // darker black, and the middle takes the sRGB curve.
+        let halves = [0x4000u16, 0xBC00, 0x3400, 0]; // 2.0, -1.0, 0.25
+        let bytes: Vec<u8> = halves.iter().flat_map(|c| c.to_le_bytes()).collect();
+        let (px, depth) = png_pixels(F::R16G16B16A16_SFLOAT, &bytes).unwrap();
+        let quarter = ((1.055 * 0.25f32.powf(1.0 / 2.4) - 0.055) * 65535.0).round() as u16;
+        assert_eq!((px, depth), (deep([65535, 0, quarter, 65535]), Rgba16));
+
+        assert!(png_pixels(F::D32_SFLOAT, &[0; 4]).is_err());
+        assert_eq!(half_to_f32(0x3C00), 1.0);
+        assert_eq!(half_to_f32(0x0001), 2f32.powi(-24));
+        assert!(half_to_f32(0x7E00).is_nan());
     }
 }

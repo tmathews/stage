@@ -6,7 +6,23 @@ A readback copies from a target, and the window's image is not one. A window scr
 
 The window's image needs making as a copy source where the display allows it, and a readback needs to accept the screen. A screenshot of the window could then ride the frame it shows, without the wait or the second draw."""
 author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
-severity = 4
-state = "open"
+severity = 3
+state = "closed"
+resolution = "done"
 created_at = "2026-12-15T15:32:08.572755325Z"
-updated_at = "2026-12-15T15:32:08.572772828Z"
+updated_at = "2026-12-15T17:22:02.134369307Z"
+
+[[notes]]
+timestamp = "2026-12-15T17:07:29.055688999Z"
+author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
+body = "Decided with Thomas on 2026-12-15. The value is higher than first filed: games and apps offer screenshots to players, not only scripted runs, so severity is raised to 3. The readback must handle every format a window's image can have, HDR and 10-bit included, not only 8-bit. A shot may be saved a frame or two after it was asked for, and scripts are to be changed to fit that."
+
+[[notes]]
+timestamp = "2026-12-15T17:18:46.480131311Z"
+author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
+body = "Design agreed with Thomas on 2026-12-15. The window gains a setting, off by default: draw its frame into a target of its own and copy that to the screen, instead of drawing straight to the screen. A window screenshot always goes through that target. With the setting on it is there every frame, and with it off the one frame that takes the shot is drawn that way. The shot then rides its frame, with no wait and no second draw, and does not need the display to let its images be read."
+
+[[notes]]
+timestamp = "2026-12-15T17:22:02.131949268Z"
+author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
+body = "Done as designed. A picture of a real window is copied on the frame it shows and saved when the GPU hands it back, or as the window closes. The window has a setting to draw every frame into a target of its own. Frames of 10 and 16 bits a channel and floating-point ones save as 16-bit PNGs. Checked against a live compositor in both modes; the deeper formats are checked by a unit test only, since the window still asks for an 8-bit format first. A display that cannot take copies keeps the wait and the second draw."

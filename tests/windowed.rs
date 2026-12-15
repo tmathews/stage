@@ -177,3 +177,81 @@ fn windowed_surface_with_a_window_of_its_own_is_removed() {
     assert!(p.frame >= 20, "the pixels are from before the removal");
     assert_eq!(p.rgba[..4], RED);
 }
+
+/// A blue window with a red square in its top left corner, for `frames`
+/// frames, playing `script`.
+fn shots(own_frame: bool, script: &str, frames: usize) {
+    let mut stage = Stage::new(&CONFIG, Vfs::new(), false);
+    let mut window = Window::open(&CONFIG, &stage).expect("no window");
+    window.run_hidden = true;
+    window.set_own_frame(own_frame);
+    window.play(stage::input::Script::parse(script).unwrap());
+    for _ in 0..frames {
+        assert!(window.poll(&mut stage), "the window closed");
+        stage.clear_draws();
+        let (w, h) = stage.size();
+        let rect = |x, y, w, h, color| Draw::Rect {
+            x,
+            y,
+            w,
+            h,
+            color,
+            alpha: 1.0,
+            radius: 0.0,
+        };
+        stage.draw(rect(0.0, 0.0, w, h, 0x0000FF));
+        stage.draw(rect(0.0, 0.0, w / 4.0, h / 4.0, 0xFF0000));
+        window.present(&stage).unwrap();
+    }
+}
+
+/// Check a saved picture of that window, and remove it.
+fn check_shot(path: &std::path::Path) {
+    let shot = image::open(path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .to_rgba8();
+    let (w, h) = shot.dimensions();
+    assert!(
+        w >= 160 && h >= 120,
+        "a {w}x{h} picture of a 160x120 window"
+    );
+    assert_eq!(shot.get_pixel(w / 8, h / 8).0, RED, "the corner");
+    assert_eq!(shot.get_pixel(w / 2, h / 2).0, BLUE, "the middle");
+    assert_eq!(shot.get_pixel(w - 2, h - 2).0, BLUE, "the far corner");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[ignore = "opens windows; needs a Wayland compositor"]
+fn windowed_pictures_of_the_window_ride_the_frame_they_show() {
+    let _alone = alone();
+    let dir = std::env::temp_dir().join(format!("stage-windowed-{}", std::process::id()));
+    let at = |name: &str| dir.join(name);
+    let script = |names: &[(u32, &str)]| -> String {
+        let line = |(frame, name): &(u32, &str)| format!("{frame} shot {}\n", at(name).display());
+        names.iter().map(line).collect()
+    };
+
+    // Drawing straight to the screen: each picture's frame alone goes by
+    // way of a target, with frames straight to the screen between them.
+    shots(
+        false,
+        &script(&[(2, "a.png"), (3, "b.png"), (20, "c.png")]),
+        30,
+    );
+    for name in ["a.png", "b.png", "c.png"] {
+        check_shot(&at(name));
+    }
+
+    // Every frame in a target of its own.
+    shots(true, &script(&[(2, "d.png"), (10, "e.png")]), 20);
+    check_shot(&at("d.png"));
+    check_shot(&at("e.png"));
+
+    // A picture taken on the last frame is saved as the window closes.
+    shots(false, &script(&[(4, "f.png")]), 5);
+    check_shot(&at("f.png"));
+    shots(true, &script(&[(4, "g.png")]), 5);
+    check_shot(&at("g.png"));
+    std::fs::remove_dir(&dir).unwrap();
+}

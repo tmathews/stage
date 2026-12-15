@@ -101,6 +101,29 @@ waiting on the other.
 > given no frames at all, so the main window would stall behind it. The
 > copy was chosen to keep the windows independent.
 
+## The Window's Own Frame
+
+By default the window's last pass draws straight to the screen, which is
+the cheapest way to show a frame. The screen cannot be read back, so a
+picture of the window needs the frame somewhere it can be.
+
+A window can be told to draw every frame into a target of its own and copy
+that to the screen. It is off by default.
+
+| | Straight to the Screen | A Target of Its Own |
+| --- | --- | --- |
+| Cost each frame | None | One copy of the window |
+| A picture of the window | That one frame is drawn by way of a target | Copied from the target, like any frame |
+| Suits | Most games | Apps that take pictures often |
+
+Either way a picture rides the frame it shows: nothing waits for the GPU,
+and nothing is drawn twice.
+
+> [!NOTE]
+> A display that cannot take copies into its window keeps drawing straight
+> to the screen whatever is asked. A picture there waits for the GPU and
+> draws the frame a second time.
+
 ## Removing a Surface
 
 A further surface that is no longer needed can be removed, such as a

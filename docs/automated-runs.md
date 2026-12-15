@@ -138,6 +138,32 @@ Scripted input takes the same path as a player's, through that player's
 bindings. A script that presses `Enter` triggers whatever action `Enter`
 is bound to, which is what makes it a test of the game as played.
 
+## Screenshots in a Real Window
+
+A shot of a real window is copied on the frame it shows and saved a frame
+or two later, once the GPU hands the pixels back. Waiting for them would
+stall the frame. A shot still on its way when the window closes is saved
+then, so a script that quits right after a shot keeps its picture.
+
+| When | What to expect |
+| --- | --- |
+| A headless run | The file exists as soon as the frame is presented |
+| A real window | The file appears a few frames later, or as the window closes |
+| A step that reads a shot back | Leave a few frames between the shot and the read |
+
+The frame that takes a shot is drawn into a target of the window's own and
+copied to the screen, because the screen itself cannot be read. An app can
+ask for every frame to be drawn that way, as [Surfaces](surfaces.md)
+describes.
+
+| Window format | Saved as |
+| --- | --- |
+| 8 bits a channel | An 8-bit PNG |
+| 10 or 16 bits a channel | A 16-bit PNG, as the frame is encoded |
+| Floating point (HDR) | A 16-bit PNG: brighter than white is clipped |
+
+A PNG is always opaque.
+
 ## Checking Screenshots
 
 A screenshot is a plain PNG, so any image tool can compare it with a known
