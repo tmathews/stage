@@ -27,8 +27,7 @@ pub mod upload;
 mod tests;
 
 pub use context::{
-    drivers_without_internal_gpu, Features, Gfx, Presented, ReadBuffer, Readback, Submission,
-    Submitted, Window,
+    drivers_without_internal_gpu, Features, Gfx, Presented, Readback, Submission, Submitted, Window,
 };
 pub use effect::Effect;
 pub use follow::{GpuState, Settled};

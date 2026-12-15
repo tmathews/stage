@@ -138,22 +138,43 @@ pub struct Frame<'g> {
     screen_layout: vk::ImageLayout,
     /// Readbacks recorded so far, for the context to track once it submits.
     readbacks: Vec<RecordedRead>,
+    /// Buffers of finished readbacks, to use again; see [`take_spare`].
+    spare: &'g SpareReads,
+}
+
+/// Host buffers that finished readbacks leave behind. A readback asked for
+/// every frame, as a streamed view asks, would otherwise allocate and free
+/// one each time.
+pub(crate) type SpareReads = std::cell::RefCell<Vec<Buffer>>;
+
+/// The most spare buffers kept. The oldest goes first, so buffers of a
+/// size no longer asked for drain away.
+pub(crate) const SPARE_READS: usize = 8;
+
+/// A spare buffer of exactly `len` bytes, if one is kept.
+fn take_spare(spare: &SpareReads, len: usize) -> Option<Buffer> {
+    let mut spare = spare.borrow_mut();
+    let at = spare.iter().position(|b| b.size == len as u64)?;
+    Some(spare.remove(at))
 }
 
 impl<'g> Frame<'g> {
+    /// `screen` is the swapchain image, its view and size, all null and
+    /// empty for a frame drawn offscreen.
     pub(crate) fn new(
         device: &'g ash::Device,
         mem_props: &'g vk::PhysicalDeviceMemoryProperties,
         cmd: vk::CommandBuffer,
         frame_idx: usize,
-        screen_image: vk::Image,
-        screen_view: vk::ImageView,
-        screen_extent: vk::Extent2D,
+        screen: (vk::Image, vk::ImageView, vk::Extent2D),
+        spare: &'g SpareReads,
     ) -> Frame<'g> {
+        let (screen_image, screen_view, screen_extent) = screen;
         Frame {
             device,
             mem_props,
             readbacks: Vec::new(),
+            spare,
             cmd,
             frame_idx,
             screen_image,
@@ -246,12 +267,15 @@ impl<'g> Frame<'g> {
             ),
         };
         let len = w as usize * h as usize * bpp as usize;
-        let buf = upload::create_host_buffer(
-            self.device,
-            self.mem_props,
-            len as u64,
-            vk::BufferUsageFlags::TRANSFER_DST,
-        )?;
+        let buf = match take_spare(self.spare, len) {
+            Some(buf) => buf,
+            None => upload::create_host_buffer(
+                self.device,
+                self.mem_props,
+                len as u64,
+                vk::BufferUsageFlags::TRANSFER_DST,
+            )?,
+        };
         self.transition(
             Attachment::Target(src),
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
@@ -460,33 +484,6 @@ impl<'g> Frame<'g> {
             );
         }
         Ok(())
-    }
-
-    /// Copy a colour target into a buffer as this frame's last word on it,
-    /// to read back once the frame's work is done; see
-    /// [`Gfx::read_buffer`](super::Gfx::read_buffer). Outside any pass.
-    pub fn copy_out(&mut self, t: &Target, buf: vk::Buffer) {
-        self.transition(Attachment::Target(t), vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-        let region = vk::BufferImageCopy::default()
-            .image_subresource(
-                vk::ImageSubresourceLayers::default()
-                    .aspect_mask(vk::ImageAspectFlags::COLOR)
-                    .layer_count(1),
-            )
-            .image_extent(vk::Extent3D {
-                width: t.extent.width,
-                height: t.extent.height,
-                depth: 1,
-            });
-        unsafe {
-            self.device.cmd_copy_image_to_buffer(
-                self.cmd,
-                t.image(),
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                buf,
-                &[region],
-            );
-        }
     }
 
     /// Put the swapchain image into presentable layout. Called by the context

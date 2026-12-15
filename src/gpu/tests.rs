@@ -652,6 +652,24 @@ fn a_readback_hands_over_its_region_once_its_frame_has_run() {
         other => panic!("readback: {other:?}"),
     }
 
+    // A finished readback's buffer serves the next of its size, so one
+    // asked for every frame allocates once.
+    assert_eq!(g.spare_reads.borrow().len(), 3);
+    let kept = g.spare_reads.borrow()[2].buf;
+    let mut again = None;
+    g.frame_offscreen(|f| {
+        again = Some(f.read_back(&color, WHOLE)?);
+        f.read_back(&color, rect(0, 0, 3, 3)).map(|_| ())
+    })
+    .unwrap();
+    let spare: Vec<_> = g.spare_reads.borrow().iter().map(|b| b.buf).collect();
+    assert!(!spare.contains(&kept) && spare.len() == 2, "not used again");
+    match g.poll_readback(again.unwrap()) {
+        Readback::Done(all) => assert_eq!(px(&all, 3, 3), [0, 0, 255, 255]),
+        other => panic!("readback: {other:?}"),
+    }
+    assert!(g.spare_reads.borrow().iter().any(|b| b.buf == kept));
+
     // One never polled is freed with the context.
     g.frame_offscreen(|f| f.read_back(&color, WHOLE).map(|_| ()))
         .unwrap();

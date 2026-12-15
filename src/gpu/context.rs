@@ -125,28 +125,6 @@ const DMABUF_EXTS: [&CStr; 3] = [
 ];
 const TIMED_OUT: &str = "GPU fence wait timed out";
 
-/// Host memory a target is copied into; see [`Gfx::read_buffer`].
-pub struct ReadBuffer {
-    pub buf: vk::Buffer,
-    mem: vk::DeviceMemory,
-    size: u64,
-}
-
-impl ReadBuffer {
-    /// The bytes last copied into it, tightly packed. Whole once the frame
-    /// that copied them is done.
-    pub fn bytes(&self, device: &ash::Device) -> Result<Vec<u8>, String> {
-        unsafe {
-            let p = device
-                .map_memory(self.mem, 0, self.size.max(1), vk::MemoryMapFlags::empty())
-                .map_err(|e| format!("map: {e}"))?;
-            let bytes = std::slice::from_raw_parts(p.cast::<u8>(), self.size as usize).to_vec();
-            device.unmap_memory(self.mem);
-            Ok(bytes)
-        }
-    }
-}
-
 pub struct Gfx {
     pub _entry: ash::Entry,
     pub instance: ash::Instance,
@@ -178,6 +156,8 @@ pub struct Gfx {
     features: Features,
     /// Readbacks frames recorded, until they are polled to an end.
     readbacks: std::cell::RefCell<Vec<PendingRead>>,
+    /// Buffers of finished readbacks, kept for the next.
+    pub(super) spare_reads: super::frame::SpareReads,
     /// Transient pool for [`Gfx::submit_now`]. Separate from the per-frame
     /// pools, which belong to a [`Window`] and are reset under the frame
     /// fence; a load-time copy must not touch those.
@@ -456,6 +436,7 @@ impl Gfx {
             depth_stencil_format,
             features,
             readbacks: Default::default(),
+            spare_reads: Default::default(),
             upload_pool,
             primary,
             dead: false,
@@ -764,6 +745,7 @@ impl Gfx {
             depth_stencil_format,
             features,
             readbacks: Default::default(),
+            spare_reads: Default::default(),
             upload_pool,
             primary,
             dead: false,
@@ -1204,26 +1186,6 @@ impl Gfx {
         extra: vk::ImageUsageFlags,
     ) -> Result<Target, String> {
         Target::from_dmabuf_with(&self.instance, &self.device, d, extra)
-    }
-
-    /// A buffer to copy a target into inside a frame
-    /// ([`Frame::copy_out`](super::Frame::copy_out)), for reading it back
-    /// without stalling the queue: its bytes are the target's once that
-    /// frame's work is done, which the next frame in its slot waits for.
-    pub fn read_buffer(&self, t: &Target) -> Result<ReadBuffer, String> {
-        let bpp = u64::from(upload::bytes_per_pixel(t.format).unwrap_or(4));
-        let size = u64::from(t.extent.width) * u64::from(t.extent.height) * bpp;
-        let (buf, mem) = self.host_buffer(size.max(1), vk::BufferUsageFlags::TRANSFER_DST)?;
-        Ok(ReadBuffer { buf, mem, size })
-    }
-
-    /// Free a read buffer. The caller has waited for the frames that copy
-    /// into it.
-    pub fn destroy_read_buffer(&self, b: ReadBuffer) {
-        unsafe {
-            self.device.destroy_buffer(b.buf, None);
-            super::ledger::free(&self.device, b.mem);
-        }
     }
 
     /// A host-visible, coherent buffer of `size` bytes.
@@ -1684,7 +1646,13 @@ impl Gfx {
         }
         let done = reads.swap_remove(at).read;
         let pixels = unsafe { std::slice::from_raw_parts(done.buf.mapped, done.len) }.to_vec();
-        unsafe { upload::destroy_buffer(&self.device, &done.buf) };
+        // Kept for the next readback of its size; the oldest makes room.
+        let mut spare = self.spare_reads.borrow_mut();
+        if spare.len() == super::frame::SPARE_READS {
+            let old = spare.remove(0);
+            unsafe { upload::destroy_buffer(&self.device, &old) };
+        }
+        spare.push(done.buf);
         Readback::Done(pixels)
     }
 
@@ -1963,9 +1931,8 @@ impl Gfx {
             &self.mem_props,
             cmd,
             frame_idx,
-            image,
-            view,
-            extent,
+            (image, view, extent),
+            &self.spare_reads,
         );
         let result = record(&mut frame);
         frame.finish();
@@ -2042,9 +2009,8 @@ impl Gfx {
                 &self.mem_props,
                 cmd,
                 0,
-                vk::Image::null(),
-                vk::ImageView::null(),
-                vk::Extent2D::default(),
+                Default::default(),
+                &self.spare_reads,
             );
             result = record(&mut frame);
             frame.finish();
@@ -2118,9 +2084,8 @@ impl Gfx {
                     &self.mem_props,
                     cmd,
                     frame_idx,
-                    vk::Image::null(),
-                    vk::ImageView::null(),
-                    vk::Extent2D::default(),
+                    Default::default(),
+                    &self.spare_reads,
                 );
                 let recorded = record(&mut frame);
                 frame.finish();
@@ -2172,6 +2137,9 @@ impl Gfx {
             self.device.device_wait_idle().ok();
             for r in self.readbacks.borrow_mut().drain(..) {
                 upload::destroy_buffer(&self.device, &r.read.buf);
+            }
+            for b in self.spare_reads.borrow_mut().drain(..) {
+                upload::destroy_buffer(&self.device, &b);
             }
             let mut w = std::mem::replace(&mut self.primary, Window::husk());
             Self::destroy_window_parts(&self.device, &self.swapchain_loader, &mut w);

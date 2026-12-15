@@ -18,7 +18,9 @@ use crate::app::{Config, Draw, Fit, Stage, SurfaceId};
 use crate::clock;
 use crate::geom::{Point, Rect};
 use crate::gpu::upload::{self, Texture};
-use crate::gpu::{ReadBuffer, Target};
+use std::collections::VecDeque;
+
+use crate::gpu::{ReadbackId, Target};
 use crate::image_upload::{Made, Uploader};
 use crate::images::{Image, Images};
 use crate::input::{
@@ -189,15 +191,48 @@ struct Shown {
     ptr: *mut std::ffi::c_void,
 }
 
-/// A surface's pixels on their way back to the app. Each frame copies the
-/// surface into the buffer of its frame slot, and the copy is whole by the
-/// time that slot comes round again, so nothing waits on the GPU.
+/// A surface's pixels on their way back to the app. Each frame asks for a
+/// copy of the surface, and the copy is collected on a later frame once the
+/// GPU has made it, so nothing waits.
+#[derive(Default)]
 struct Readback {
-    buffers: Vec<Option<ReadBuffer>>,
-    /// The frame each slot's buffer was copied on, while it waits.
-    copied: Vec<Option<u64>>,
-    /// The newest pixels collected, and the frame they show.
-    latest: Option<(u64, Vec<u8>)>,
+    /// Copies asked for and not yet collected, oldest first.
+    waiting: VecDeque<Copied>,
+    /// The newest pixels collected, with their frame and size.
+    latest: Option<(Copied, Vec<u8>)>,
+}
+
+/// One frame's copy of a surface.
+#[derive(Clone, Copy)]
+struct Copied {
+    id: ReadbackId,
+    /// The frame it shows.
+    frame: u64,
+    /// The surface's size in pixels on that frame.
+    size: (u32, u32),
+    /// Blue comes first in what the GPU hands back.
+    bgra: bool,
+}
+
+impl Readback {
+    /// Take in every copy the GPU has finished, keeping the newest.
+    fn collect(&mut self, gfx: &Gfx) {
+        while let Some(&next) = self.waiting.front() {
+            match gfx.poll_readback(next.id) {
+                crate::gpu::Readback::Pending => break,
+                crate::gpu::Readback::Done(mut bytes) => {
+                    if next.bgra {
+                        for px in bytes.chunks_exact_mut(4) {
+                            px.swap(0, 2);
+                        }
+                    }
+                    self.latest = Some((next, bytes));
+                }
+                crate::gpu::Readback::Failed(e) => crate::log_w!("Render", "readback: {e}"),
+            }
+            self.waiting.pop_front();
+        }
+    }
 }
 
 impl Surface {
@@ -256,12 +291,6 @@ impl Surface {
         let layers = self.layers.drain(..).chain(self.post.drain(..));
         for layer in layers.chain(self.picture.take()) {
             layer.target.destroy(&gfx.device);
-        }
-        if let Some(read) = self.read.as_mut() {
-            for b in read.buffers.iter_mut().filter_map(Option::take) {
-                gfx.destroy_read_buffer(b);
-            }
-            read.copied.fill(None);
         }
         if let Some(w) = self.shown.as_mut().and_then(|s| s.gpu.take()) {
             gfx.close_window(w);
@@ -1679,17 +1708,13 @@ impl Window {
             return;
         };
         if on && s.read.is_none() {
-            s.read = Some(Readback {
-                buffers: (0..crate::FRAMES_IN_FLIGHT).map(|_| None).collect(),
-                copied: vec![None; crate::FRAMES_IN_FLIGHT],
-                latest: None,
-            });
+            s.read = Some(Readback::default());
         } else if !on {
             if let Some(mut read) = s.read.take() {
+                // Collect what is still on its way, so nothing is left
+                // waiting with the GPU.
                 unsafe { self.gfx.device.device_wait_idle().ok() };
-                for b in read.buffers.iter_mut().filter_map(Option::take) {
-                    self.gfx.destroy_read_buffer(b);
-                }
+                read.collect(&self.gfx);
             }
         }
     }
@@ -1701,12 +1726,11 @@ impl Window {
     pub fn pixels(&self, surface: SurfaceId) -> Option<SurfacePixels<'_>> {
         let i = (surface.0 as usize).checked_sub(1)?;
         let s = self.extra.get(i)?;
-        let (frame, rgba) = s.read.as_ref()?.latest.as_ref()?;
-        let extent = s.extent();
+        let (copied, rgba) = s.read.as_ref()?.latest.as_ref()?;
         Some(SurfacePixels {
-            width: extent.width,
-            height: extent.height,
-            frame: *frame,
+            width: copied.size.0,
+            height: copied.size.1,
+            frame: copied.frame,
             rgba,
         })
     }
@@ -2235,11 +2259,9 @@ impl Window {
                 }
                 surface.depth = Some(self.gfx.create_depth_target(extent)?);
             }
-            // A buffer for each frame slot, if the app reads its pixels.
-            if let (Some(read), Some(picture)) = (surface.read.as_mut(), &surface.picture) {
-                for b in read.buffers.iter_mut().filter(|b| b.is_none()) {
-                    *b = Some(self.gfx.read_buffer(&picture.target)?);
-                }
+            // The copies of it the GPU has finished since last frame.
+            if let Some(read) = surface.read.as_mut() {
+                read.collect(&self.gfx);
             }
             layer_base += (surface.layers.len() + surface.post.len()) as u32;
             plans.push(Plan {
@@ -2396,23 +2418,16 @@ impl Window {
                     })?;
                 }
                 base += plan.segs.len() + plan.post_lists.len();
-                // Its pixels for the app: collect the copy this slot made
-                // last time round, which is whole by now, then copy again.
+                // Its pixels for the app, as of here in the frame.
                 if let (Some(read), Some(picture)) = (out.read.as_deref_mut(), picture) {
-                    let slot = frame_idx % read.buffers.len();
-                    if let Some(buffer) = read.buffers[slot].as_ref() {
-                        if let Some(shows) = read.copied[slot].take() {
-                            let mut bytes = buffer.bytes(f.device())?;
-                            if bgra {
-                                for px in bytes.chunks_exact_mut(4) {
-                                    px.swap(0, 2);
-                                }
-                            }
-                            read.latest = Some((shows, bytes));
-                        }
-                        f.copy_out(&picture.target, buffer.buf);
-                        read.copied[slot] = Some(frame_no);
-                    }
+                    let extent = picture.target.extent;
+                    let id = f.read_back(&picture.target, extent.into())?;
+                    read.waiting.push_back(Copied {
+                        id,
+                        frame: frame_no,
+                        size: (extent.width, extent.height),
+                        bgra,
+                    });
                 }
             }
             Ok(())
