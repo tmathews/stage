@@ -134,6 +134,7 @@ impl Slab {
             mem: vk::DeviceMemory::null(),
             view,
             mip_levels: 1,
+            kind: super::upload::TextureKind::Flat,
         };
         Ok(Target::from_texture(
             texture,

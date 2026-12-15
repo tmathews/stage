@@ -19,11 +19,38 @@
 //!     f.pass(Screen).clear(CLEAR).reads(&[&scene, &blur_a]).record(|p| { .. })
 //! })
 //! ```
+//!
+//! A pass draws into up to [`MAX_COLOR_TARGETS`] colour targets at once
+//! ([`PassBuilder::also`]), and its depth target brings a stencil buffer when
+//! its format carries one.
+//!
+//! A frame can also copy pixels back to the host without waiting for them:
+//! [`Frame::read_back`] records the copy and
+//! [`Gfx::poll_readback`](super::Gfx::poll_readback) hands the pixels over
+//! once the GPU has run the frame.
 
 use ash::vk;
 
 use super::effect::Effect;
 use super::target::Target;
+use super::upload::{self, Buffer};
+
+/// The most colour targets one pass draws into.
+pub const MAX_COLOR_TARGETS: usize = 4;
+
+/// Names a readback recorded with [`Frame::read_back`], to ask
+/// [`Gfx::poll_readback`](super::Gfx::poll_readback) for its pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ReadbackId(pub(crate) u64);
+
+static NEXT_READBACK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A readback a frame recorded: the host buffer its copy lands in.
+pub(crate) struct RecordedRead {
+    pub id: ReadbackId,
+    pub buf: Buffer,
+    pub len: usize,
+}
 
 /// Where a pass renders to. Use [`Screen`] for the swapchain image, or pass a
 /// `&Target` for an offscreen one.
@@ -57,6 +84,15 @@ enum Load {
     Discard,
 }
 
+/// A pass's depth target on entry: `Some(v)` clears to `v`, `None` keeps
+/// what is there. `stencil` is `None` for a target without one.
+#[derive(Clone, Copy)]
+struct DepthAttach {
+    view: vk::ImageView,
+    depth: Option<f32>,
+    stencil: Option<Option<u32>>,
+}
+
 /// Handed to a compute pass's record closure: bind a compute pipeline and
 /// its sets, push, dispatch.
 pub struct Compute<'a> {
@@ -75,19 +111,39 @@ pub struct Pass<'a> {
     pub frame_idx: usize,
 }
 
+impl Pass<'_> {
+    /// The value draws compare the stencil buffer with and write to it, for
+    /// both faces. Set it after binding a pipeline built with a
+    /// [`Stencil`](super::pipeline::Stencil), and before its first draw:
+    /// binding a pipeline without one forgets the value.
+    pub fn stencil_reference(&self, reference: u32) {
+        unsafe {
+            self.device.cmd_set_stencil_reference(
+                self.cmd,
+                vk::StencilFaceFlags::FRONT_AND_BACK,
+                reference,
+            )
+        };
+    }
+}
+
 pub struct Frame<'g> {
     device: &'g ash::Device,
+    mem_props: &'g vk::PhysicalDeviceMemoryProperties,
     cmd: vk::CommandBuffer,
     frame_idx: usize,
     screen_image: vk::Image,
     screen_view: vk::ImageView,
     screen_extent: vk::Extent2D,
     screen_layout: vk::ImageLayout,
+    /// Readbacks recorded so far, for the context to track once it submits.
+    readbacks: Vec<RecordedRead>,
 }
 
 impl<'g> Frame<'g> {
     pub(crate) fn new(
         device: &'g ash::Device,
+        mem_props: &'g vk::PhysicalDeviceMemoryProperties,
         cmd: vk::CommandBuffer,
         frame_idx: usize,
         screen_image: vk::Image,
@@ -96,6 +152,8 @@ impl<'g> Frame<'g> {
     ) -> Frame<'g> {
         Frame {
             device,
+            mem_props,
+            readbacks: Vec::new(),
             cmd,
             frame_idx,
             screen_image,
@@ -151,8 +209,82 @@ impl<'g> Frame<'g> {
             frame: self,
             dst: dst.into(),
             load: Load::Clear([0.0; 4]),
+            extra: Vec::new(),
             depth: None,
+            stencil: None,
         }
+    }
+
+    /// Copy `region` of `src` back to the host, as of this point in the
+    /// frame, without waiting for it. The pixels come from
+    /// [`Gfx::poll_readback`](super::Gfx::poll_readback) once the GPU has
+    /// run the frame, usually a frame or two later, so a screenshot or a
+    /// picked pixel never stalls the frame that asked.
+    ///
+    /// `src` is a colour target, or a depth target for its depth. Call this
+    /// between passes: Vulkan forbids a copy inside one.
+    pub fn read_back(&mut self, src: &Target, region: vk::Rect2D) -> Result<ReadbackId, String> {
+        let (x, y) = (region.offset.x, region.offset.y);
+        let (w, h) = (region.extent.width, region.extent.height);
+        let inside = x >= 0
+            && y >= 0
+            && w > 0
+            && h > 0
+            && (x as u32).checked_add(w) <= Some(src.extent.width)
+            && (y as u32).checked_add(h) <= Some(src.extent.height);
+        if !inside {
+            return Err(format!(
+                "readback of {w}x{h} at ({x}, {y}) is outside a {}x{} target",
+                src.extent.width, src.extent.height
+            ));
+        }
+        let (aspect, bpp) = match src.is_depth() {
+            true => (vk::ImageAspectFlags::DEPTH, depth_bytes(src.format)),
+            false => (
+                vk::ImageAspectFlags::COLOR,
+                upload::bytes_per_pixel(src.format).unwrap_or(4),
+            ),
+        };
+        let len = w as usize * h as usize * bpp as usize;
+        let buf = upload::create_host_buffer(
+            self.device,
+            self.mem_props,
+            len as u64,
+            vk::BufferUsageFlags::TRANSFER_DST,
+        )?;
+        self.transition(
+            Attachment::Target(src),
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+        );
+        let copy = vk::BufferImageCopy::default()
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(aspect)
+                    .layer_count(1),
+            )
+            .image_offset(vk::Offset3D { x, y, z: 0 })
+            .image_extent(vk::Extent3D {
+                width: w,
+                height: h,
+                depth: 1,
+            });
+        unsafe {
+            self.device.cmd_copy_image_to_buffer(
+                self.cmd,
+                src.image(),
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                buf.buf,
+                &[copy],
+            );
+        }
+        let id = ReadbackId(NEXT_READBACK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        self.readbacks.push(RecordedRead { id, buf, len });
+        Ok(id)
+    }
+
+    /// The readbacks this frame recorded, handed to the context to track.
+    pub(crate) fn take_readbacks(&mut self) -> Vec<RecordedRead> {
+        std::mem::take(&mut self.readbacks)
     }
 
     /// Begin describing a compute pass. Nothing is recorded until
@@ -178,7 +310,7 @@ impl<'g> Frame<'g> {
         let dst = dst.into();
         let (view, extent) = match dst {
             Attachment::Screen => self.screen()?,
-            Attachment::Target(t) => (t.view(), t.extent),
+            Attachment::Target(t) => (t.attachment_view(), t.extent),
         };
         let set = effect.source_set(self.device, src)?;
         self.transition(
@@ -187,7 +319,7 @@ impl<'g> Frame<'g> {
         );
         self.transition(dst, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
         unsafe {
-            self.begin_rendering(view, extent, Load::Discard, None);
+            self.begin_rendering(&[(view, Load::Discard)], extent, None);
             effect.record(self.device, self.cmd, set, extent, bytemuck::bytes_of(push));
             self.device.cmd_end_rendering(self.cmd);
         }
@@ -223,36 +355,44 @@ impl<'g> Frame<'g> {
 
     unsafe fn begin_rendering(
         &self,
-        view: vk::ImageView,
+        colors: &[(vk::ImageView, Load)],
         extent: vk::Extent2D,
-        load: Load,
-        depth: Option<(vk::ImageView, Option<f32>)>,
+        depth: Option<DepthAttach>,
     ) {
-        let (load_op, clear) = match load {
-            Load::Clear(c) => (
-                vk::AttachmentLoadOp::CLEAR,
-                vk::ClearValue {
-                    color: vk::ClearColorValue { float32: c },
-                },
-            ),
-            Load::Keep => (vk::AttachmentLoadOp::LOAD, vk::ClearValue::default()),
-            Load::Discard => (vk::AttachmentLoadOp::DONT_CARE, vk::ClearValue::default()),
-        };
-        let attachment = vk::RenderingAttachmentInfo::default()
-            .image_view(view)
-            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .load_op(load_op)
-            .store_op(vk::AttachmentStoreOp::STORE)
-            .clear_value(clear);
+        let attachments: Vec<_> = colors
+            .iter()
+            .map(|&(view, load)| {
+                let (load_op, clear) = match load {
+                    Load::Clear(c) => (
+                        vk::AttachmentLoadOp::CLEAR,
+                        vk::ClearValue {
+                            color: vk::ClearColorValue { float32: c },
+                        },
+                    ),
+                    Load::Keep => (vk::AttachmentLoadOp::LOAD, vk::ClearValue::default()),
+                    Load::Discard => (vk::AttachmentLoadOp::DONT_CARE, vk::ClearValue::default()),
+                };
+                vk::RenderingAttachmentInfo::default()
+                    .image_view(view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(load_op)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(clear)
+            })
+            .collect();
         let mut info = vk::RenderingInfo::default()
             .render_area(vk::Rect2D {
                 offset: vk::Offset2D { x: 0, y: 0 },
                 extent,
             })
             .layer_count(1)
-            .color_attachments(std::slice::from_ref(&attachment));
-        // Held out here so it outlives the `info` that borrows it.
-        let depth_attachment = depth.map(|(view, clear)| {
+            .color_attachments(&attachments);
+        // Depth and stencil are one image attached twice, each with its own
+        // load. Kept, not discarded: a depth prepass is worthless if the
+        // geometry pass cannot read what it wrote, a shadow map is sampled
+        // after the pass that fills it, and a mask is drawn before what it
+        // masks.
+        let part = |view, clear: Option<vk::ClearDepthStencilValue>| {
             vk::RenderingAttachmentInfo::default()
                 .image_view(view)
                 .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
@@ -260,19 +400,28 @@ impl<'g> Frame<'g> {
                     Some(_) => vk::AttachmentLoadOp::CLEAR,
                     None => vk::AttachmentLoadOp::LOAD,
                 })
-                // Kept, not discarded: a depth prepass is worthless if the
-                // geometry pass cannot read what it wrote, and a shadow map is
-                // sampled after the pass that fills it.
                 .store_op(vk::AttachmentStoreOp::STORE)
                 .clear_value(vk::ClearValue {
-                    depth_stencil: vk::ClearDepthStencilValue {
-                        depth: clear.unwrap_or(1.0),
-                        stencil: 0,
-                    },
+                    depth_stencil: clear.unwrap_or_default(),
                 })
+        };
+        // Held out here so they outlive the `info` that borrows them.
+        let depth_attachment = depth.map(|d| {
+            let clear = |depth| vk::ClearDepthStencilValue { depth, stencil: 0 };
+            part(d.view, d.depth.map(clear))
+        });
+        let stencil_attachment = depth.and_then(|d| {
+            let clear = |stencil| vk::ClearDepthStencilValue {
+                depth: 0.0,
+                stencil,
+            };
+            d.stencil.map(|s| part(d.view, s.map(clear)))
         });
         if let Some(d) = depth_attachment.as_ref() {
             info = info.depth_attachment(d);
+        }
+        if let Some(s) = stencil_attachment.as_ref() {
+            info = info.stencil_attachment(s);
         }
         self.device.cmd_begin_rendering(self.cmd, &info);
     }
@@ -336,9 +485,16 @@ pub struct PassBuilder<'f, 'g, 't> {
     frame: &'f mut Frame<'g>,
     dst: Attachment<'t>,
     load: Load,
+    /// Colour targets after the first, each with its own load or `None` to
+    /// follow the pass's.
+    extra: Vec<(&'t Target, Option<Load>)>,
     /// The depth buffer and what happens to it on entry: `Some(v)` clears to
     /// `v`, `None` keeps what is there.
     depth: Option<(&'t Target, Option<f32>)>,
+    /// What happens to the depth target's stencil on entry, when the app
+    /// said: `Some(v)` clears to `v`, `None` keeps it. Unsaid, it follows the
+    /// depth.
+    stencil: Option<Option<u32>>,
 }
 
 impl<'f, 'g, 't> PassBuilder<'f, 'g, 't> {
@@ -352,6 +508,40 @@ impl<'f, 'g, 't> PassBuilder<'f, 'g, 't> {
     /// Keep whatever the attachment already holds and draw over it.
     pub fn keep(mut self) -> Self {
         self.load = Load::Keep;
+        self
+    }
+
+    /// Draw into `target` as well, as the next colour target: the shader's
+    /// output at the next location. It is cleared or kept as the pass's
+    /// first target is. Every target is the same size, and a pass takes
+    /// [`MAX_COLOR_TARGETS`] in all.
+    ///
+    /// Pipelines drawn in the pass name each target's format in the same
+    /// order. A shader writing more outputs than the pass has targets is
+    /// fine: the extra writes are dropped.
+    pub fn also(mut self, target: &'t Target) -> Self {
+        self.extra.push((target, None));
+        self
+    }
+
+    /// [`also`](Self::also), clearing this target to its own `color`.
+    pub fn also_clear(mut self, target: &'t Target, color: [f32; 4]) -> Self {
+        self.extra.push((target, Some(Load::Clear(color))));
+        self
+    }
+
+    /// Clear the depth target's stencil to `value` on entry, whatever
+    /// happens to its depth. Unsaid, stencil is cleared to 0 when the depth
+    /// is cleared and kept when the depth is kept.
+    pub fn stencil_clear(mut self, value: u32) -> Self {
+        self.stencil = Some(Some(value));
+        self
+    }
+
+    /// Keep the depth target's stencil on entry, whatever happens to its
+    /// depth: a mask drawn by an earlier pass survives a depth clear.
+    pub fn stencil_keep(mut self) -> Self {
+        self.stencil = Some(None);
         self
     }
 
@@ -398,15 +588,42 @@ impl<'f, 'g, 't> PassBuilder<'f, 'g, 't> {
             frame,
             dst,
             load,
+            extra,
             depth,
+            stencil,
         } = self;
         let (view, extent) = match dst {
             Attachment::Screen => frame.screen()?,
-            Attachment::Target(t) => (t.view(), t.extent),
+            Attachment::Target(t) => (t.attachment_view(), t.extent),
         };
         // Checked before anything is recorded: mismatched extents are a
         // validation error deep inside cmd_begin_rendering, and the message
         // there says nothing about which two attachments disagreed.
+        if extra.len() >= MAX_COLOR_TARGETS {
+            return Err(format!(
+                "a pass takes {MAX_COLOR_TARGETS} colour targets, not {}",
+                extra.len() + 1
+            ));
+        }
+        for (i, (t, _)) in extra.iter().enumerate() {
+            if t.is_depth() {
+                return Err(format!("colour target {} is a depth target", i + 1));
+            }
+            if t.extent != extent {
+                return Err(format!(
+                    "colour target {} is {}x{} but the pass renders {}x{}",
+                    i + 1,
+                    t.extent.width,
+                    t.extent.height,
+                    extent.width,
+                    extent.height
+                ));
+            }
+            let first = matches!(dst, Attachment::Target(d) if d.id() == t.id());
+            if first || extra[..i].iter().any(|(o, _)| o.id() == t.id()) {
+                return Err(format!("colour target {} is in the pass twice", i + 1));
+            }
+        }
         if let Some((d, _)) = depth {
             if !d.is_depth() {
                 return Err("pass depth attachment is a colour target".into());
@@ -418,15 +635,35 @@ impl<'f, 'g, 't> PassBuilder<'f, 'g, 't> {
                 ));
             }
         }
+        if stencil.is_some() && !depth.is_some_and(|(d, _)| d.has_stencil()) {
+            return Err("the pass sets stencil but its depth target has none".into());
+        }
         frame.transition(dst, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        for (t, _) in &extra {
+            frame.transition(
+                Attachment::Target(t),
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            );
+        }
         if let Some((d, _)) = depth {
             frame.transition(
                 Attachment::Target(d),
                 vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
             );
         }
-        let depth_view = depth.map(|(d, clear)| (d.view(), clear));
-        unsafe { frame.begin_rendering(view, extent, load, depth_view) };
+        let mut colors = vec![(view, load)];
+        colors.extend(
+            extra
+                .iter()
+                .map(|(t, own)| (t.attachment_view(), own.unwrap_or(load))),
+        );
+        let depth_attach = depth.map(|(d, clear)| DepthAttach {
+            view: d.attachment_view(),
+            depth: clear,
+            // Unsaid, stencil follows the depth: cleared to 0 with it.
+            stencil: d.has_stencil().then(|| stencil.unwrap_or(clear.map(|_| 0))),
+        });
+        unsafe { frame.begin_rendering(&colors, extent, depth_attach) };
         let mut pass = Pass {
             device: frame.device,
             cmd: frame.cmd,
@@ -464,6 +701,15 @@ fn layout_scope(layout: vk::ImageLayout, dst: bool) -> (vk::PipelineStageFlags2,
                 vk::AccessFlags2::empty()
             },
         ),
+        // Copied to the host by a readback.
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL => (
+            vk::PipelineStageFlags2::COPY,
+            if dst {
+                vk::AccessFlags2::TRANSFER_READ
+            } else {
+                vk::AccessFlags2::empty()
+            },
+        ),
         // Both fragment-test stages: depth is written by LATE for a fragment
         // that ran the shader, and by EARLY for one that did not.
         vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => (
@@ -494,6 +740,14 @@ fn layout_scope(layout: vk::ImageLayout, dst: bool) -> (vk::PipelineStageFlags2,
             vk::PipelineStageFlags2::ALL_COMMANDS,
             vk::AccessFlags2::MEMORY_WRITE,
         ),
+    }
+}
+
+/// Bytes a pixel of a depth format's depth takes when copied to a buffer.
+fn depth_bytes(format: vk::Format) -> u32 {
+    match format {
+        vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT => 2,
+        _ => 4,
     }
 }
 

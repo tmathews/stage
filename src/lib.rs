@@ -121,8 +121,8 @@ pub use vfs::Vfs;
 pub use display::Window;
 #[cfg(target_os = "linux")]
 pub use gpu::{
-    Blend, Depth, Effect, Features, Frame, Gfx, GpuState, Pass, PipelineBuilder, Screen, Settled,
-    Target, VertexLayout,
+    Blend, BlendTerm, Depth, Effect, Features, Frame, Gfx, GpuState, Pass, PipelineBuilder,
+    Readback, ReadbackId, Screen, Settled, Stencil, StencilFace, Target, VertexLayout,
 };
 
 /// Number of frames the renderer keeps in flight. Per-frame resources

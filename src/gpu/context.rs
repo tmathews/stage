@@ -10,7 +10,7 @@ use std::ffi::{c_void, CStr, CString};
 
 use ash::vk;
 
-use super::frame::Frame;
+use super::frame::{Frame, ReadbackId, RecordedRead};
 use super::present::{self, MailboxWhileResizing, Present};
 use super::swapchain::Swapchain;
 use super::target::Target;
@@ -42,6 +42,36 @@ pub struct Features {
     /// BC-compressed textures can be sampled. Every desktop GPU and the
     /// Steam Deck offer it; without it, BC7 art is decoded on the CPU.
     pub texture_compression_bc: bool,
+    /// Colour targets of one pass can blend, and mask their channels, each
+    /// its own way. Without it, a pipeline whose targets differ is a
+    /// validation error, and every target must share one blend and mask.
+    pub independent_blend: bool,
+}
+
+/// How a readback recorded with [`Frame::read_back`] stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Readback {
+    /// The GPU hasn't run the frame yet. Ask again on a later frame.
+    Pending,
+    /// The region's pixels, tightly packed. The request is finished, and
+    /// asking for it again fails.
+    Done(Vec<u8>),
+    /// The frame was never run, the device was lost, or no such request is
+    /// waiting.
+    Failed(String),
+}
+
+/// A readback between its frame's submission and its pixels being taken.
+struct PendingRead {
+    read: RecordedRead,
+    state: ReadState,
+}
+
+enum ReadState {
+    /// Submitted with this fence, which signals once the copy has run.
+    Waiting(vk::Fence),
+    Ready,
+    Failed(String),
 }
 
 struct FrameRes {
@@ -120,8 +150,12 @@ pub struct Gfx {
     /// Best depth format this device supports as an optimal-tiling depth
     /// attachment. Always depth-only — see [`Gfx::depth_format`].
     depth_format: vk::Format,
+    /// The combined depth/stencil format, see [`Gfx::depth_stencil_format`].
+    depth_stencil_format: vk::Format,
     /// What this device offers beyond the required baseline.
     features: Features,
+    /// Readbacks frames recorded, until they are polled to an end.
+    readbacks: std::cell::RefCell<Vec<PendingRead>>,
     /// Transient pool for [`Gfx::submit_now`]. Separate from the per-frame
     /// pools, which belong to a [`Window`] and are reset under the frame
     /// fence; a load-time copy must not touch those.
@@ -203,10 +237,10 @@ impl std::ops::DerefMut for Gfx {
 /// Pick a depth format the device can use as an optimal-tiling depth
 /// attachment, preferring precision.
 ///
-/// Only depth-only formats are considered. A combined depth/stencil format
-/// would force barriers to name the stencil aspect too while a sampleable view
-/// may name only one aspect, and nothing here wants stencil. `D16_UNORM` is
-/// required of every implementation, so the fallback is a formality.
+/// Only depth-only formats are considered: a pass that needs stencil asks
+/// for [`pick_depth_stencil_format`]'s instead, and the rest don't pay for
+/// bits they never test. `D16_UNORM` is required of every implementation, so
+/// the fallback is a formality.
 fn pick_depth_format(instance: &ash::Instance, phys: vk::PhysicalDevice) -> vk::Format {
     for format in [vk::Format::D32_SFLOAT, vk::Format::D16_UNORM] {
         let props = unsafe { instance.get_physical_device_format_properties(phys, format) };
@@ -220,6 +254,30 @@ fn pick_depth_format(instance: &ash::Instance, phys: vk::PhysicalDevice) -> vk::
     vk::Format::D16_UNORM
 }
 
+/// Pick a combined depth/stencil format, preferring depth precision. Every
+/// implementation supports one of the two as an attachment.
+fn pick_depth_stencil_format(instance: &ash::Instance, phys: vk::PhysicalDevice) -> vk::Format {
+    for format in [
+        vk::Format::D32_SFLOAT_S8_UINT,
+        vk::Format::D24_UNORM_S8_UINT,
+    ] {
+        let props = unsafe { instance.get_physical_device_format_properties(phys, format) };
+        if props
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
+        {
+            return format;
+        }
+    }
+    vk::Format::D24_UNORM_S8_UINT
+}
+
+/// Validation errors seen by any context in this process, so a test can
+/// assert that what it recorded was valid and not merely accepted.
+#[cfg(test)]
+pub(crate) static VALIDATION_ERRORS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 unsafe extern "system" fn debug_callback(
     severity: vk::DebugUtilsMessageSeverityFlagsEXT,
     _types: vk::DebugUtilsMessageTypeFlagsEXT,
@@ -228,6 +286,10 @@ unsafe extern "system" fn debug_callback(
 ) -> vk::Bool32 {
     let msg = CStr::from_ptr((*data).p_message).to_string_lossy();
     eprintln!("[vulkan {severity:?}] {msg}");
+    #[cfg(test)]
+    if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
+        VALIDATION_ERRORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     vk::FALSE
 }
 
@@ -295,7 +357,7 @@ impl Gfx {
     /// The device must be Vulkan 1.3 (on a 1.3 instance) with
     /// `dynamicRendering` and `synchronization2` enabled; that is checked
     /// against what the device *reports*, so the owner must have enabled
-    /// everything it reports, for these and for the optional `samplerAnisotropy` / `fillModeNonSolid`.
+    /// everything it reports, for these and for the optional `samplerAnisotropy`, `fillModeNonSolid` and `independentBlend`.
     /// Queue 0 of `queue_family` is used; submit from the owner's thread.
     /// Dropping the context frees only what it created.
     ///
@@ -330,11 +392,13 @@ impl Gfx {
             fill_mode_non_solid: supported.fill_mode_non_solid == vk::TRUE,
             // Whoever made the device chose what to enable; assume not.
             texture_compression_bc: false,
+            independent_blend: supported.independent_blend == vk::TRUE,
         };
         let device = unsafe { ash::Device::load(instance.fp_v1_0(), device) };
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
         let mem_props = unsafe { instance.get_physical_device_memory_properties(phys) };
         let depth_format = pick_depth_format(&instance, phys);
+        let depth_stencil_format = pick_depth_stencil_format(&instance, phys);
         let upload_pool = unsafe {
             device.create_command_pool(
                 &vk::CommandPoolCreateInfo::default()
@@ -367,7 +431,9 @@ impl Gfx {
             swapchain_loader,
             mem_props,
             depth_format,
+            depth_stencil_format,
             features,
+            readbacks: Default::default(),
             upload_pool,
             primary,
             dead: false,
@@ -579,6 +645,7 @@ impl Gfx {
             },
             fill_mode_non_solid: supported.fill_mode_non_solid == vk::TRUE,
             texture_compression_bc: supported.texture_compression_bc == vk::TRUE,
+            independent_blend: supported.independent_blend == vk::TRUE,
         };
 
         // Logical device with dynamic rendering + synchronization2, plus
@@ -589,7 +656,8 @@ impl Gfx {
         let core_features = vk::PhysicalDeviceFeatures::default()
             .sampler_anisotropy(features.sampler_anisotropy)
             .fill_mode_non_solid(features.fill_mode_non_solid)
-            .texture_compression_bc(features.texture_compression_bc);
+            .texture_compression_bc(features.texture_compression_bc)
+            .independent_blend(features.independent_blend);
         let queue_prios = [1.0f32];
         let queue_infos = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family)
@@ -623,6 +691,7 @@ impl Gfx {
         let queue = device.get_device_queue(queue_family, 0);
         let mem_props = instance.get_physical_device_memory_properties(phys);
         let depth_format = pick_depth_format(&instance, phys);
+        let depth_stencil_format = pick_depth_stencil_format(&instance, phys);
         let upload_pool = device
             .create_command_pool(
                 &vk::CommandPoolCreateInfo::default()
@@ -670,7 +739,9 @@ impl Gfx {
             swapchain_loader,
             mem_props,
             depth_format,
+            depth_stencil_format,
             features,
+            readbacks: Default::default(),
             upload_pool,
             primary,
             dead: false,
@@ -785,6 +856,10 @@ impl Gfx {
     pub fn close_window(&self, mut w: Window) {
         unsafe {
             self.device.device_wait_idle().ok();
+            // Its fences go with it, and the idle device has run their frames.
+            for f in &w.frames {
+                self.settle_reads(f.fence, None);
+            }
             Self::destroy_window_parts(&self.device, &self.swapchain_loader, &mut w);
             self.surface_loader.destroy_surface(w.surface, None);
         }
@@ -848,10 +923,27 @@ impl Gfx {
     }
 
     /// The depth format to build depth targets and depth-testing pipelines
-    /// with. Depth-only, never a combined depth/stencil format — see
-    /// [`Target::depth`].
+    /// with. Depth-only, never a combined depth/stencil format — for that see
+    /// [`depth_stencil_format`](Self::depth_stencil_format).
     pub fn depth_format(&self) -> vk::Format {
         self.depth_format
+    }
+
+    /// The format to build depth targets and pipelines with when a pass
+    /// needs a stencil buffer: depth and 8 bits of stencil in one image.
+    pub fn depth_stencil_format(&self) -> vk::Format {
+        self.depth_stencil_format
+    }
+
+    /// Allocate a depth buffer with stencil, in
+    /// [`depth_stencil_format`](Self::depth_stencil_format).
+    pub fn create_depth_stencil_target(&self, extent: vk::Extent2D) -> Result<Target, String> {
+        Target::depth(
+            &self.device,
+            &self.mem_props,
+            extent,
+            self.depth_stencil_format,
+        )
     }
 
     /// Allocate a depth buffer in [`depth_format`](Self::depth_format). Like a
@@ -1385,7 +1477,8 @@ impl Gfx {
     /// )?;
     /// ```
     ///
-    /// `pixels` is level 0 only, tightly packed. A format whose blit cannot
+    /// `pixels` is level 0 only, tightly packed: for an array or a volume,
+    /// every layer or slice in order. A format whose blit cannot
     /// filter linearly degrades to one level rather than failing, with a word
     /// on stderr — a blurry-at-distance texture beats no texture.
     pub fn upload_texture(
@@ -1403,7 +1496,8 @@ impl Gfx {
             desc.mip_levels = 1;
         }
         if let Some(bpp) = upload::bytes_per_pixel(desc.format) {
-            let want = desc.width as usize * desc.height as usize * bpp as usize;
+            let count = desc.kind.count_at(0) as usize;
+            let want = desc.width as usize * desc.height as usize * count * bpp as usize;
             if pixels.len() != want {
                 return Err(format!(
                     "{} bytes for a {}x{} {:?} texture, want {want}",
@@ -1431,15 +1525,11 @@ impl Gfx {
             }
         };
 
-        let level = upload::LevelCopy {
-            offset: 0,
-            level: 0,
-            y: 0,
-            width: desc.width,
-            height: desc.height,
-        };
+        let level = upload::BoxCopy::level(&desc, 0);
         let done = self.submit_now(|device, cmd| {
-            upload::record_texture_upload(device, cmd, &tex, staging.buf, &[level], true);
+            upload::record_upload_start(device, cmd, &tex);
+            upload::record_box_copies(device, cmd, &tex, staging.buf, &[level]);
+            upload::record_upload_finish(device, cmd, &tex, desc.width, desc.height, true);
         });
 
         unsafe { upload::destroy_buffer(&self.device, &staging) };
@@ -1448,6 +1538,133 @@ impl Gfx {
             Err(e) => {
                 unsafe { upload::destroy_texture(&self.device, &tex) };
                 Err(e)
+            }
+        }
+    }
+
+    /// Replace a box of a sampleable texture with `pixels`: some rows of a
+    /// mip level, in some layers of an array or slices of a volume. `desc`
+    /// is what `tex` was made from, and `to.offset` is where in `pixels` the
+    /// box's bytes start. Blocks — see [`submit_now`](Self::submit_now).
+    ///
+    /// Only the level named changes: the levels below it aren't rebuilt, so
+    /// a mipped texture is written level by level. The texture must not be
+    /// in use by a frame in flight.
+    pub fn write_texture(
+        &self,
+        tex: &upload::Texture,
+        desc: &upload::TextureDesc,
+        to: upload::BoxCopy,
+        pixels: &[u8],
+    ) -> Result<(), String> {
+        to.check(desc)?;
+        if let Some(bpp) = upload::bytes_per_pixel(desc.format) {
+            let want = to.width as u64 * to.height as u64 * to.depth as u64 * u64::from(bpp);
+            if to.offset + want > pixels.len() as u64 {
+                return Err(format!(
+                    "{} bytes hold no {want}-byte box at {}",
+                    pixels.len(),
+                    to.offset
+                ));
+            }
+        }
+        let staging = upload::create_host_buffer(
+            &self.device,
+            &self.mem_props,
+            pixels.len().max(1) as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+        )
+        .and_then(|s| s.write_at(0, pixels).map(|()| s))?;
+        let level = |old, new, src_access, dst_access| {
+            vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(src_access)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(dst_access)
+                .old_layout(old)
+                .new_layout(new)
+                .image(tex.image)
+                .subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .base_mip_level(to.level)
+                        .level_count(1)
+                        .layer_count(vk::REMAINING_ARRAY_LAYERS),
+                )
+        };
+        let done = self.submit_now(|device, cmd| unsafe {
+            let to_dst = level(
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::AccessFlags2::empty(),
+                vk::AccessFlags2::TRANSFER_WRITE,
+            );
+            device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_dst)),
+            );
+            upload::record_box_copies(device, cmd, tex, staging.buf, &[to]);
+            let back = level(
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::AccessFlags2::SHADER_SAMPLED_READ,
+            );
+            device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&back)),
+            );
+        });
+        unsafe { upload::destroy_buffer(&self.device, &staging) };
+        done
+    }
+
+    /// How a readback recorded with [`Frame::read_back`] stands. Never
+    /// waits: until the GPU has run the frame that recorded it, the answer
+    /// is [`Readback::Pending`].
+    ///
+    /// [`Readback::Done`] carries the pixels and ends the request. A failed
+    /// request stays failed.
+    pub fn poll_readback(&self, id: ReadbackId) -> Readback {
+        let mut reads = self.readbacks.borrow_mut();
+        let Some(at) = reads.iter().position(|r| r.read.id == id) else {
+            return Readback::Failed("no such readback is waiting".into());
+        };
+        if let ReadState::Waiting(fence) = reads[at].state {
+            reads[at].state = match unsafe { self.device.get_fence_status(fence) } {
+                Ok(false) => return Readback::Pending,
+                Ok(true) => ReadState::Ready,
+                Err(e) => ReadState::Failed(format!("readback: {e}")),
+            };
+        }
+        if let ReadState::Failed(why) = &reads[at].state {
+            return Readback::Failed(why.clone());
+        }
+        let done = reads.swap_remove(at).read;
+        let pixels = unsafe { std::slice::from_raw_parts(done.buf.mapped, done.len) }.to_vec();
+        unsafe { upload::destroy_buffer(&self.device, &done.buf) };
+        Readback::Done(pixels)
+    }
+
+    /// Track a submitted frame's readbacks until `fence` signals.
+    fn track_reads(&self, reads: Vec<RecordedRead>, fence: vk::Fence) {
+        let waiting = reads.into_iter().map(|read| PendingRead {
+            read,
+            state: ReadState::Waiting(fence),
+        });
+        self.readbacks.borrow_mut().extend(waiting);
+    }
+
+    /// Settle every readback waiting on `fence`: ready, or failed with
+    /// `error`. Called while the fence still speaks for their frame, before
+    /// it is reset for the next or destroyed.
+    fn settle_reads(&self, fence: vk::Fence, error: Option<&str>) {
+        for r in self.readbacks.borrow_mut().iter_mut() {
+            if matches!(r.state, ReadState::Waiting(f) if f == fence) {
+                r.state = match error {
+                    None => ReadState::Ready,
+                    Some(e) => ReadState::Failed(e.into()),
+                };
             }
         }
     }
@@ -1653,6 +1870,8 @@ impl Gfx {
             Err(vk::Result::TIMEOUT) => return Ok(Presented::Busy),
             Err(e) => return Err(format!("wait fence: {e}")),
         }
+        // The slot's last frame has run, and its fence is about to be reset.
+        self.settle_reads(fence, None);
 
         // Nothing is reset before this succeeds, so a busy return leaves the
         // slot exactly as it was.
@@ -1687,13 +1906,23 @@ impl Gfx {
         let view = w.swapchain.views[image_index as usize];
         let extent = w.swapchain.extent;
 
-        let mut frame = Frame::new(&self.device, cmd, frame_idx, image, view, extent);
+        let mut frame = Frame::new(
+            &self.device,
+            &self.mem_props,
+            cmd,
+            frame_idx,
+            image,
+            view,
+            extent,
+        );
         let result = record(&mut frame);
         frame.finish();
+        self.track_reads(frame.take_readbacks(), fence);
 
         self.device
             .end_command_buffer(cmd)
-            .map_err(|e| format!("end cmd: {e}"))?;
+            .map_err(|e| format!("end cmd: {e}"))
+            .inspect_err(|e| self.settle_reads(fence, Some(e)))?;
 
         // Submit even if the closure failed. The fence was already reset, so
         // skipping the submit would leave it unsignalled and deadlock the next
@@ -1713,7 +1942,8 @@ impl Gfx {
             .signal_semaphore_infos(std::slice::from_ref(&signal_info));
         self.device
             .queue_submit2(self.queue, &[submit], fence)
-            .map_err(|e| format!("submit: {e}"))?;
+            .map_err(|e| format!("submit: {e}"))
+            .inspect_err(|e| self.settle_reads(fence, Some(e)))?;
 
         w.frame_idx = (w.frame_idx + 1) % FRAMES_IN_FLIGHT;
         result?;
@@ -1752,9 +1982,12 @@ impl Gfx {
         F: FnOnce(&mut Frame<'_>) -> Result<(), String>,
     {
         let mut result = Ok(());
-        self.submit_now(|device, cmd| {
+        // No fence outlives the wait, so the readbacks are tracked under a
+        // null one and settled by how the submit went.
+        let submitted = self.submit_now(|device, cmd| {
             let mut frame = Frame::new(
                 device,
+                &self.mem_props,
                 cmd,
                 0,
                 vk::Image::null(),
@@ -1763,7 +1996,13 @@ impl Gfx {
             );
             result = record(&mut frame);
             frame.finish();
-        })?;
+            self.track_reads(frame.take_readbacks(), vk::Fence::null());
+        });
+        self.settle_reads(
+            vk::Fence::null(),
+            submitted.as_ref().err().map(|e| e.as_str()),
+        );
+        submitted?;
         result
     }
 }
@@ -1792,6 +2031,9 @@ impl Gfx {
     /// vertex buffers) are the caller's to rotate and to fence before reuse.
     /// For a compositor: the GPU renders while the event loop carries on, and
     /// the display waits on the fence instead (KMS IN_FENCE_FD).
+    ///
+    /// A readback the frame records is ready once `fence` signals, so poll
+    /// it to an end before resetting or destroying the fence.
     pub fn frame_offscreen_async<F>(
         &self,
         frame_idx: usize,
@@ -1821,6 +2063,7 @@ impl Gfx {
                     .map_err(|e| format!("begin frame cmd: {e}"))?;
                 let mut frame = Frame::new(
                     &self.device,
+                    &self.mem_props,
                     cmd,
                     frame_idx,
                     vk::Image::null(),
@@ -1829,6 +2072,7 @@ impl Gfx {
                 );
                 let recorded = record(&mut frame);
                 frame.finish();
+                self.track_reads(frame.take_readbacks(), fence);
                 self.device
                     .end_command_buffer(cmd)
                     .map_err(|e| format!("end frame cmd: {e}"))?;
@@ -1844,6 +2088,7 @@ impl Gfx {
                 Ok(()) => Ok(Submitted { cmd }),
                 Err(e) => {
                     // Never submitted: nothing can be using it.
+                    self.settle_reads(fence, Some(&e));
                     self.device.free_command_buffers(self.upload_pool, &[cmd]);
                     Err(e)
                 }
@@ -1873,6 +2118,9 @@ impl Gfx {
         self.dead = true;
         unsafe {
             self.device.device_wait_idle().ok();
+            for r in self.readbacks.borrow_mut().drain(..) {
+                upload::destroy_buffer(&self.device, &r.read.buf);
+            }
             let mut w = std::mem::replace(&mut self.primary, Window::husk());
             Self::destroy_window_parts(&self.device, &self.swapchain_loader, &mut w);
             self.device.destroy_command_pool(self.upload_pool, None);

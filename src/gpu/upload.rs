@@ -65,6 +65,51 @@ pub struct Texture {
     /// smaller levels to ever be sampled — see
     /// [`Gfx::create_sampler`](super::Gfx::create_sampler).
     pub mip_levels: u32,
+    /// Whether it is one image, an array of layers or a volume, which decides
+    /// how a shader samples it and how a copy addresses it.
+    pub kind: TextureKind,
+}
+
+/// A texture's shape beyond its width and height.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextureKind {
+    /// One 2D image, sampled as `sampler2D`.
+    #[default]
+    Flat,
+    /// This many 2D layers of one size, sampled as `sampler2DArray` by layer
+    /// index. Layers don't blend into each other, so a flipbook's frames
+    /// stay apart.
+    Array(u32),
+    /// A volume this many slices deep, sampled as `sampler3D`, which filters
+    /// between slices. Each mip level halves the depth too.
+    Volume(u32),
+}
+
+impl TextureKind {
+    /// Array layers, for image creation and subresource ranges.
+    fn layers(self) -> u32 {
+        match self {
+            TextureKind::Array(n) => n.max(1),
+            _ => 1,
+        }
+    }
+
+    /// Slices at `level`: a volume's depth halves with each level.
+    fn depth_at(self, level: u32) -> u32 {
+        match self {
+            TextureKind::Volume(d) => (d.max(1) >> level).max(1),
+            _ => 1,
+        }
+    }
+
+    /// Layers or slices a copy can address along z at `level`.
+    pub fn count_at(self, level: u32) -> u32 {
+        match self {
+            TextureKind::Flat => 1,
+            TextureKind::Array(n) => n.max(1),
+            TextureKind::Volume(_) => self.depth_at(level),
+        }
+    }
 }
 
 /// What a texture is made of. Built from one of the constructors below and
@@ -77,6 +122,7 @@ pub struct TextureDesc {
     pub usage: vk::ImageUsageFlags,
     pub aspect: vk::ImageAspectFlags,
     pub mip_levels: u32,
+    pub kind: TextureKind,
 }
 
 impl TextureDesc {
@@ -89,7 +135,30 @@ impl TextureDesc {
             usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
             aspect: vk::ImageAspectFlags::COLOR,
             mip_levels: 1,
+            kind: TextureKind::Flat,
         }
+    }
+
+    /// [`color`](Self::color) as an array of `layers` images.
+    pub fn array(width: u32, height: u32, layers: u32, format: vk::Format) -> TextureDesc {
+        TextureDesc {
+            kind: TextureKind::Array(layers.max(1)),
+            ..TextureDesc::color(width, height, format)
+        }
+    }
+
+    /// [`color`](Self::color) as a volume `depth` slices deep.
+    pub fn volume(width: u32, height: u32, depth: u32, format: vk::Format) -> TextureDesc {
+        TextureDesc {
+            kind: TextureKind::Volume(depth.max(1)),
+            ..TextureDesc::color(width, height, format)
+        }
+    }
+
+    /// Levels in this texture's full mip chain. A volume's depth counts, as
+    /// it halves along with the width and height.
+    fn full_chain(&self) -> u32 {
+        mip_levels_for(self.width.max(self.kind.depth_at(0)), self.height)
     }
 
     /// Give it a full mip chain, down to 1x1.
@@ -99,7 +168,7 @@ impl TextureDesc {
     /// uploaded; [`Gfx::upload_texture`](super::Gfx::upload_texture) fills the
     /// rest.
     pub fn with_mips(mut self) -> TextureDesc {
-        self.mip_levels = mip_levels_for(self.width, self.height);
+        self.mip_levels = self.full_chain();
         self.usage |= vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
         self
     }
@@ -287,21 +356,27 @@ pub fn create_texture_with(
         usage,
         aspect,
         mip_levels,
+        kind,
     } = desc;
-    let mip_levels = mip_levels.clamp(1, mip_levels_for(width, height));
+    let mip_levels = mip_levels.clamp(1, desc.full_chain());
+    let (image_type, view_type) = match kind {
+        TextureKind::Flat => (vk::ImageType::TYPE_2D, vk::ImageViewType::TYPE_2D),
+        TextureKind::Array(_) => (vk::ImageType::TYPE_2D, vk::ImageViewType::TYPE_2D_ARRAY),
+        TextureKind::Volume(_) => (vk::ImageType::TYPE_3D, vk::ImageViewType::TYPE_3D),
+    };
     unsafe {
         let image = device
             .create_image(
                 &vk::ImageCreateInfo::default()
-                    .image_type(vk::ImageType::TYPE_2D)
+                    .image_type(image_type)
                     .format(format)
                     .extent(vk::Extent3D {
                         width,
                         height,
-                        depth: 1,
+                        depth: kind.depth_at(0),
                     })
                     .mip_levels(mip_levels)
-                    .array_layers(1)
+                    .array_layers(kind.layers())
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .tiling(vk::ImageTiling::OPTIMAL)
                     .usage(usage)
@@ -331,13 +406,13 @@ pub fn create_texture_with(
             .create_image_view(
                 &vk::ImageViewCreateInfo::default()
                     .image(image)
-                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .view_type(view_type)
                     .format(format)
                     .subresource_range(
                         vk::ImageSubresourceRange::default()
                             .aspect_mask(aspect)
                             .level_count(mip_levels)
-                            .layer_count(1),
+                            .layer_count(kind.layers()),
                     ),
                 None,
             )
@@ -347,6 +422,7 @@ pub fn create_texture_with(
             mem,
             view,
             mip_levels,
+            kind,
         })
     }
 }
@@ -387,10 +463,14 @@ pub fn bytes_per_pixel(format: vk::Format) -> Option<u32> {
 /// [`Gfx::supports_mip_blit`](super::Gfx::supports_mip_blit) before asking for
 /// a chain. A `mip_levels` of 1 still performs the final transition, so the
 /// unmipped path needs no special case.
+///
+/// Every layer of an array is halved on its own, and a volume is halved in
+/// depth too, as `kind` says.
 pub fn record_generate_mipmaps(
     device: &ash::Device,
     cmd: vk::CommandBuffer,
     image: vk::Image,
+    kind: TextureKind,
     width: u32,
     height: u32,
     mip_levels: u32,
@@ -401,7 +481,7 @@ pub fn record_generate_mipmaps(
             .base_mip_level(base)
             .level_count(count)
             .base_array_layer(0)
-            .layer_count(1)
+            .layer_count(kind.layers())
     };
     unsafe {
         let (mut w, mut h) = (width.max(1) as i32, height.max(1) as i32);
@@ -428,18 +508,27 @@ pub fn record_generate_mipmaps(
                     .aspect_mask(vk::ImageAspectFlags::COLOR)
                     .mip_level(level)
                     .base_array_layer(0)
-                    .layer_count(1)
+                    .layer_count(kind.layers())
             };
+            let (d, nd) = (kind.depth_at(level - 1), kind.depth_at(level));
             let blit = vk::ImageBlit2::default()
                 .src_subresource(layers(level - 1))
                 .src_offsets([
                     vk::Offset3D { x: 0, y: 0, z: 0 },
-                    vk::Offset3D { x: w, y: h, z: 1 },
+                    vk::Offset3D {
+                        x: w,
+                        y: h,
+                        z: d as i32,
+                    },
                 ])
                 .dst_subresource(layers(level))
                 .dst_offsets([
                     vk::Offset3D { x: 0, y: 0, z: 0 },
-                    vk::Offset3D { x: nw, y: nh, z: 1 },
+                    vk::Offset3D {
+                        x: nw,
+                        y: nh,
+                        z: nd as i32,
+                    },
                 ]);
             device.cmd_blit_image2(
                 cmd,
@@ -528,7 +617,7 @@ pub fn record_upload_start(device: &ash::Device, cmd: vk::CommandBuffer, tex: &T
     let all = vk::ImageSubresourceRange::default()
         .aspect_mask(vk::ImageAspectFlags::COLOR)
         .level_count(tex.mip_levels)
-        .layer_count(1);
+        .layer_count(tex.kind.layers());
     let to_dst = vk::ImageMemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
         .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
@@ -602,13 +691,21 @@ pub fn record_upload_finish(
     generate: bool,
 ) {
     if generate || tex.mip_levels == 1 {
-        record_generate_mipmaps(device, cmd, tex.image, width, height, tex.mip_levels);
+        record_generate_mipmaps(
+            device,
+            cmd,
+            tex.image,
+            tex.kind,
+            width,
+            height,
+            tex.mip_levels,
+        );
         return;
     }
     let all = vk::ImageSubresourceRange::default()
         .aspect_mask(vk::ImageAspectFlags::COLOR)
         .level_count(tex.mip_levels)
-        .layer_count(1);
+        .layer_count(tex.kind.layers());
     let ready = vk::ImageMemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
         .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
@@ -622,6 +719,114 @@ pub fn record_upload_finish(
         device.cmd_pipeline_barrier2(
             cmd,
             &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&ready)),
+        );
+    }
+}
+
+/// A box of one mip level in a staging buffer, for [`record_box_copies`]:
+/// rows `y..y + height` of columns `x..x + width`, in `depth` layers of an
+/// array or slices of a volume from `z`. A flat texture has `z` 0 and
+/// `depth` 1.
+///
+/// The bytes are tightly packed from `offset`: rows top to bottom within a
+/// layer or slice, and those in order.
+#[derive(Clone, Copy, Debug)]
+pub struct BoxCopy {
+    pub offset: u64,
+    pub level: u32,
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+}
+
+impl BoxCopy {
+    /// All of `level` of a texture made from `desc`.
+    pub fn level(desc: &TextureDesc, level: u32) -> BoxCopy {
+        BoxCopy {
+            offset: 0,
+            level,
+            x: 0,
+            y: 0,
+            z: 0,
+            width: (desc.width >> level).max(1),
+            height: (desc.height >> level).max(1),
+            depth: desc.kind.count_at(level),
+        }
+    }
+
+    /// An error unless the box lies inside its level of a texture made from
+    /// `desc`. Checked here because a copy outside the image is a validation
+    /// error that names neither the texture nor the box.
+    pub fn check(&self, desc: &TextureDesc) -> Result<(), String> {
+        let whole = BoxCopy::level(desc, self.level);
+        let fits = |at: u32, len: u32, max: u32| len > 0 && at.checked_add(len) <= Some(max);
+        if self.level >= desc.mip_levels.max(1)
+            || !fits(self.x, self.width, whole.width)
+            || !fits(self.y, self.height, whole.height)
+            || !fits(self.z, self.depth, whole.depth)
+        {
+            return Err(format!(
+                "box {}x{}x{} at ({}, {}, {}) is outside level {} of the texture",
+                self.width, self.height, self.depth, self.x, self.y, self.z, self.level
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Copy boxes from `staging` into `tex`, whose levels named are in
+/// `TRANSFER_DST`. Boxes in one call must not overlap.
+pub fn record_box_copies(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    tex: &Texture,
+    staging: vk::Buffer,
+    boxes: &[BoxCopy],
+) {
+    // An array's z is a layer, named by the subresource; a volume's is a
+    // slice, named by the offset.
+    let array = matches!(tex.kind, TextureKind::Array(_));
+    let regions: Vec<_> = boxes
+        .iter()
+        .map(|b| {
+            let (layer, layers, z, depth) = match array {
+                true => (b.z, b.depth, 0, 1),
+                false => (0, 1, b.z, b.depth),
+            };
+            vk::BufferImageCopy::default()
+                .buffer_offset(b.offset)
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .mip_level(b.level)
+                        .base_array_layer(layer)
+                        .layer_count(layers),
+                )
+                .image_offset(vk::Offset3D {
+                    x: b.x as i32,
+                    y: b.y as i32,
+                    z: z as i32,
+                })
+                .image_extent(vk::Extent3D {
+                    width: b.width,
+                    height: b.height,
+                    depth,
+                })
+        })
+        .collect();
+    if regions.is_empty() {
+        return;
+    }
+    unsafe {
+        device.cmd_copy_buffer_to_image(
+            cmd,
+            staging,
+            tex.image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &regions,
         );
     }
 }
@@ -835,6 +1040,36 @@ mod tests {
         assert_eq!(mip_levels_for(100, 100), 7);
         // Degenerate sizes still yield a usable level count.
         assert_eq!(mip_levels_for(0, 0), 1);
+    }
+
+    #[test]
+    fn a_volume_halves_in_depth_and_an_array_keeps_its_layers() {
+        let fmt = vk::Format::R8G8B8A8_UNORM;
+        // The depth is the longest side, so it sets the chain's length.
+        let v = TextureDesc::volume(4, 4, 16, fmt).with_mips();
+        assert_eq!(v.mip_levels, 5);
+        let l2 = BoxCopy::level(&v, 2);
+        assert_eq!((l2.width, l2.height, l2.depth), (1, 1, 4));
+        let a = TextureDesc::array(8, 8, 6, fmt).with_mips();
+        assert_eq!(a.mip_levels, 4);
+        assert_eq!(BoxCopy::level(&a, 3).depth, 6);
+    }
+
+    #[test]
+    fn a_box_outside_its_level_is_refused() {
+        let d = TextureDesc::array(8, 4, 3, vk::Format::R8G8B8A8_UNORM).with_mips();
+        let whole = BoxCopy::level(&d, 1);
+        assert!(whole.check(&d).is_ok());
+        assert!(BoxCopy { x: 1, ..whole }.check(&d).is_err());
+        assert!(BoxCopy {
+            z: 2,
+            depth: 2,
+            ..whole
+        }
+        .check(&d)
+        .is_err());
+        assert!(BoxCopy { depth: 0, ..whole }.check(&d).is_err());
+        assert!(BoxCopy { level: 4, ..whole }.check(&d).is_err());
     }
 
     #[test]

@@ -6,6 +6,10 @@
 //! subpass-free dynamic-rendering attachment set, no tessellation — and lets
 //! you state only what differs.
 //!
+//! What differs can be a blend and a channel write mask for every colour
+//! target or for each ([`Blend`]), a depth test ([`Depth`]) and a stencil
+//! test ([`Stencil`]).
+//!
 //! ```ignore
 //! let pipeline = PipelineBuilder::new(layout)
 //!     .vert(VERT_SPV)
@@ -25,6 +29,8 @@
 
 use ash::vk;
 
+use super::target::has_stencil;
+
 /// How a fragment combines with what is already in the colour attachment.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum Blend {
@@ -39,8 +45,37 @@ pub enum Blend {
     Alpha,
     /// Additive, alpha preserved. For particles and glow.
     Additive,
-    /// Anything the four above do not cover.
+    /// Colour and alpha each combined by their own factors and operation,
+    /// which is how a render state that sets the two apart is expressed.
+    Separate { color: BlendTerm, alpha: BlendTerm },
+    /// A whole attachment state, write mask included. A write mask set on
+    /// the builder replaces the one given here.
     Custom(vk::PipelineColorBlendAttachmentState),
+}
+
+/// One half of a [`Blend::Separate`]: `src * source op dst * destination`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlendTerm {
+    pub src: vk::BlendFactor,
+    pub dst: vk::BlendFactor,
+    pub op: vk::BlendOp,
+}
+
+impl BlendTerm {
+    /// The two factors, added.
+    pub const fn new(src: vk::BlendFactor, dst: vk::BlendFactor) -> BlendTerm {
+        BlendTerm {
+            src,
+            dst,
+            op: vk::BlendOp::ADD,
+        }
+    }
+
+    /// Combine with `op` instead of adding: subtract, min, max.
+    pub const fn op(mut self, op: vk::BlendOp) -> BlendTerm {
+        self.op = op;
+        self
+    }
 }
 
 impl Blend {
@@ -69,8 +104,102 @@ impl Blend {
                 .dst_color_blend_factor(vk::BlendFactor::ONE)
                 .src_alpha_blend_factor(vk::BlendFactor::ZERO)
                 .dst_alpha_blend_factor(vk::BlendFactor::ONE),
+            Blend::Separate { color, alpha } => base
+                .blend_enable(true)
+                .src_color_blend_factor(color.src)
+                .dst_color_blend_factor(color.dst)
+                .color_blend_op(color.op)
+                .src_alpha_blend_factor(alpha.src)
+                .dst_alpha_blend_factor(alpha.dst)
+                .alpha_blend_op(alpha.op),
             Blend::Custom(s) => s,
         }
+    }
+}
+
+/// What one face's stencil test compares, and what each outcome does to the
+/// stored value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StencilFace {
+    /// How the reference compares with the stored value for the test to pass.
+    pub compare: vk::CompareOp,
+    /// When the stencil and depth tests both pass.
+    pub pass: vk::StencilOp,
+    /// When the stencil test fails.
+    pub fail: vk::StencilOp,
+    /// When the stencil test passes and the depth test fails.
+    pub depth_fail: vk::StencilOp,
+}
+
+impl Default for StencilFace {
+    /// Always passes and changes nothing.
+    fn default() -> StencilFace {
+        StencilFace {
+            compare: vk::CompareOp::ALWAYS,
+            pass: vk::StencilOp::KEEP,
+            fail: vk::StencilOp::KEEP,
+            depth_fail: vk::StencilOp::KEEP,
+        }
+    }
+}
+
+impl StencilFace {
+    fn state(self, read_mask: u32, write_mask: u32) -> vk::StencilOpState {
+        vk::StencilOpState {
+            fail_op: self.fail,
+            pass_op: self.pass,
+            depth_fail_op: self.depth_fail,
+            compare_op: self.compare,
+            compare_mask: read_mask,
+            write_mask,
+            // Dynamic: set per draw with `Pass::stencil_reference`.
+            reference: 0,
+        }
+    }
+}
+
+/// A pipeline's stencil test and write. The pass must have a depth target
+/// whose format carries stencil, named by
+/// [`depth_format`](PipelineBuilder::depth_format).
+///
+/// The reference value isn't here: it's dynamic, so draws that differ only
+/// by it share one pipeline. Set it after binding the pipeline, with
+/// [`Pass::stencil_reference`](super::frame::Pass::stencil_reference).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stencil {
+    pub front: StencilFace,
+    pub back: StencilFace,
+    /// Bits of the reference and the stored value the test compares.
+    pub read_mask: u32,
+    /// Bits of the stored value an operation may change.
+    pub write_mask: u32,
+}
+
+impl Stencil {
+    /// The same test and operations for both faces, with every bit read and
+    /// written.
+    pub fn both(face: StencilFace) -> Stencil {
+        Stencil::faces(face, face)
+    }
+
+    /// Front and back faces tested apart, as two-sided volumes need.
+    pub fn faces(front: StencilFace, back: StencilFace) -> Stencil {
+        Stencil {
+            front,
+            back,
+            read_mask: 0xff,
+            write_mask: 0xff,
+        }
+    }
+
+    pub fn read_mask(mut self, mask: u32) -> Stencil {
+        self.read_mask = mask;
+        self
+    }
+
+    pub fn write_mask(mut self, mask: u32) -> Stencil {
+        self.write_mask = mask;
+        self
     }
 }
 
@@ -214,7 +343,13 @@ pub struct PipelineBuilder<'a> {
     cull: vk::CullModeFlags,
     front_face: vk::FrontFace,
     blend: Blend,
+    write_mask: Option<vk::ColorComponentFlags>,
+    /// Blends and write masks for single colour targets, by index, over the
+    /// two above.
+    blend_at: Vec<(usize, Blend)>,
+    write_mask_at: Vec<(usize, vk::ColorComponentFlags)>,
     depth: Depth,
+    stencil: Option<Stencil>,
     samples: vk::SampleCountFlags,
 }
 
@@ -234,7 +369,11 @@ impl<'a> PipelineBuilder<'a> {
             cull: vk::CullModeFlags::NONE,
             front_face: vk::FrontFace::COUNTER_CLOCKWISE,
             blend: Blend::Disabled,
+            write_mask: None,
+            blend_at: Vec::new(),
+            write_mask_at: Vec::new(),
             depth: Depth::None,
+            stencil: None,
             samples: vk::SampleCountFlags::TYPE_1,
         }
     }
@@ -254,15 +393,21 @@ impl<'a> PipelineBuilder<'a> {
 
     /// Add a colour attachment of `format`, in attachment order. A pipeline
     /// with no colour attachment is legal and means depth-only.
+    ///
+    /// Name the targets of the pass, not the outputs of the shader. A shader
+    /// may write more outputs than the pass has targets, and the extra
+    /// writes are dropped.
     pub fn color(mut self, format: vk::Format) -> Self {
         self.color_formats.push(format);
         self
     }
 
     /// Format of the pass's depth attachment. Required whenever [`depth`] is
-    /// not [`Depth::None`].
+    /// not [`Depth::None`] or a [`stencil`] test is set, and whenever the
+    /// pass has a depth target at all, tested or not.
     ///
     /// [`depth`]: PipelineBuilder::depth
+    /// [`stencil`]: PipelineBuilder::stencil
     pub fn depth_format(mut self, format: vk::Format) -> Self {
         self.depth_format = Some(format);
         self
@@ -298,13 +443,46 @@ impl<'a> PipelineBuilder<'a> {
         self
     }
 
+    /// How every colour target blends, unless [`blend_at`](Self::blend_at)
+    /// says otherwise for one.
     pub fn blend(mut self, blend: Blend) -> Self {
         self.blend = blend;
         self
     }
 
+    /// The blend for the colour target at `index`, in attachment order.
+    ///
+    /// Targets that blend differently need the `independentBlend` device
+    /// feature. Check
+    /// [`Features::independent_blend`](crate::Features::independent_blend)
+    /// first; building the pipeline without it is a validation error.
+    pub fn blend_at(mut self, index: usize, blend: Blend) -> Self {
+        self.blend_at.push((index, blend));
+        self
+    }
+
+    /// Which channels draws write, for every colour target. All four unless
+    /// set; an empty mask draws depth and stencil alone.
+    pub fn write_mask(mut self, mask: vk::ColorComponentFlags) -> Self {
+        self.write_mask = Some(mask);
+        self
+    }
+
+    /// The write mask for the colour target at `index`. Targets whose masks
+    /// differ need the same device feature as [`blend_at`](Self::blend_at).
+    pub fn write_mask_at(mut self, index: usize, mask: vk::ColorComponentFlags) -> Self {
+        self.write_mask_at.push((index, mask));
+        self
+    }
+
     pub fn depth(mut self, depth: Depth) -> Self {
         self.depth = depth;
+        self
+    }
+
+    /// Test and write the stencil buffer. Off unless set.
+    pub fn stencil(mut self, stencil: Stencil) -> Self {
+        self.stencil = Some(stencil);
         self
     }
 
@@ -320,6 +498,17 @@ impl<'a> PipelineBuilder<'a> {
     pub fn build(self, device: &ash::Device) -> Result<vk::Pipeline, String> {
         if self.depth != Depth::None && self.depth_format.is_none() {
             return Err("pipeline requests depth but no depth_format was given".into());
+        }
+        if self.stencil.is_some() && !self.depth_format.is_some_and(has_stencil) {
+            return Err("pipeline requests stencil but its depth_format carries none".into());
+        }
+        let targets = self.color_formats.len();
+        let indices = self.blend_at.iter().map(|&(i, _)| i);
+        if let Some(i) = indices
+            .chain(self.write_mask_at.iter().map(|&(i, _)| i))
+            .find(|&i| i >= targets)
+        {
+            return Err(format!("pipeline sets colour target {i} but has {targets}"));
         }
         unsafe { self.build_inner(device) }
     }
@@ -382,22 +571,45 @@ impl<'a> PipelineBuilder<'a> {
             .line_width(1.0);
         let multisample =
             vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(self.samples);
-        let depth_stencil = self.depth.state();
+        let mut depth_stencil = self.depth.state();
+        if let Some(s) = self.stencil {
+            depth_stencil = depth_stencil
+                .stencil_test_enable(true)
+                .front(s.front.state(s.read_mask, s.write_mask))
+                .back(s.back.state(s.read_mask, s.write_mask));
+        }
 
         // One blend state per colour attachment: Vulkan requires the counts to
-        // match, and this crate has no use yet for differing per-attachment
-        // blending.
-        let blend_attachments = vec![self.blend.state(); self.color_formats.len()];
+        // match. A later setting for a target replaces an earlier one.
+        let blend_attachments: Vec<_> = (0..self.color_formats.len())
+            .map(|i| {
+                let blend = self.blend_at.iter().rev().find(|(at, _)| *at == i);
+                let state = blend.map_or(self.blend, |&(_, b)| b).state();
+                let mask = self.write_mask_at.iter().rev().find(|(at, _)| *at == i);
+                match mask.map(|&(_, m)| m).or(self.write_mask) {
+                    Some(m) => state.color_write_mask(m),
+                    None => state,
+                }
+            })
+            .collect();
         let blend =
             vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
 
-        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let mut dynamic_states = vec![vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        if self.stencil.is_some() {
+            dynamic_states.push(vk::DynamicState::STENCIL_REFERENCE);
+        }
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
+        // A pass's stencil attachment is its depth target, so the pipeline
+        // names the format for both whether or not it tests stencil.
         let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
             .color_attachment_formats(&self.color_formats);
         if let Some(fmt) = self.depth_format {
             rendering_info = rendering_info.depth_attachment_format(fmt);
+            if has_stencil(fmt) {
+                rendering_info = rendering_info.stencil_attachment_format(fmt);
+            }
         }
 
         let info = vk::GraphicsPipelineCreateInfo::default()

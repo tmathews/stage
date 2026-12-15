@@ -5,7 +5,7 @@
 use ash::vk;
 
 use crate::geom::{Point, Rect};
-use crate::gpu::pipeline::{self, Blend, PipelineBuilder, VertexLayout};
+use crate::gpu::pipeline::{self, Blend, BlendTerm, PipelineBuilder, VertexLayout};
 use crate::gpu::upload::{self, Buffer, PendingUpload, Texture};
 use crate::FRAMES_IN_FLIGHT;
 
@@ -1669,17 +1669,10 @@ fn blend_state(mode: BlendMode) -> Blend {
             F::ONE_MINUS_SRC_ALPHA,
         ),
     };
-    Blend::Custom(
-        vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(vk::ColorComponentFlags::RGBA)
-            .blend_enable(true)
-            .color_blend_op(vk::BlendOp::ADD)
-            .alpha_blend_op(vk::BlendOp::ADD)
-            .src_color_blend_factor(src)
-            .dst_color_blend_factor(dst)
-            .src_alpha_blend_factor(src_a)
-            .dst_alpha_blend_factor(dst_a),
-    )
+    Blend::Separate {
+        color: BlendTerm::new(src, dst),
+        alpha: BlendTerm::new(src_a, dst_a),
+    }
 }
 
 #[cfg(test)]

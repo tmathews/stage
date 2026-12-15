@@ -8,7 +8,8 @@
 //! [`Target::new`] makes a colour target; [`Target::depth`] makes a depth
 //! buffer, which a pass attaches with
 //! [`PassBuilder::depth`](super::frame::PassBuilder::depth). Both are sampleable
-//! — a depth target is how a shadow map gets read back.
+//! — a depth target is how a shadow map gets read back. A depth target in a
+//! combined depth/stencil format also gives its pass a stencil buffer.
 //!
 //! Targets track their own Vulkan image layout so [`super::frame::Frame`] can
 //! insert the right barriers on its own — the app declares what it draws and
@@ -47,10 +48,15 @@ pub struct Target {
     /// keeps whatever layout the last pass left it in, so the next barrier can
     /// state a truthful `old_layout` instead of discarding with UNDEFINED.
     layout: Cell<vk::ImageLayout>,
-    /// `COLOR` or `DEPTH`. Views and barriers both need it, and getting it
-    /// wrong is a validation error rather than a compile one — so the target
-    /// carries it instead of every call site restating it.
+    /// `COLOR`, `DEPTH`, or `DEPTH | STENCIL`: every aspect the image has,
+    /// which is what a barrier must name. Getting it wrong is a validation
+    /// error rather than a compile one — so the target carries it instead of
+    /// every call site restating it.
     aspect: vk::ImageAspectFlags,
+    /// The view a pass attaches, when it isn't the one a shader samples: a
+    /// depth/stencil target is attached by both aspects and sampled by depth
+    /// alone.
+    attach_view: Option<vk::ImageView>,
 }
 
 impl Target {
@@ -78,6 +84,7 @@ impl Target {
             id: NEXT_TARGET_ID.fetch_add(1, Ordering::Relaxed),
             layout: Cell::new(vk::ImageLayout::UNDEFINED),
             aspect,
+            attach_view: None,
         }
     }
 
@@ -128,22 +135,24 @@ impl Target {
     /// Allocate a depth buffer, usable as a depth attachment and as a sampled
     /// texture (a shadow map is read back in a later pass).
     ///
-    /// `format` must be depth-only — [`Gfx::depth_format`](super::Gfx::depth_format)
-    /// is always one. Combined depth/stencil formats are rejected: their
-    /// barriers must name both aspects while a sampleable view may name only
-    /// one, and nothing here needs stencil yet. Erroring beats being subtly
-    /// wrong about it.
+    /// `format` is depth-only ([`Gfx::depth_format`](super::Gfx::depth_format))
+    /// or a combined depth/stencil format
+    /// ([`Gfx::depth_stencil_format`](super::Gfx::depth_stencil_format)),
+    /// which gives the pass a stencil buffer too. Either way a shader samples
+    /// the depth. A stencil-only format is rejected.
     pub fn depth(
         device: &ash::Device,
         mem_props: &vk::PhysicalDeviceMemoryProperties,
         extent: vk::Extent2D,
         format: vk::Format,
     ) -> Result<Target, String> {
-        if has_stencil(format) {
-            return Err(format!(
-                "{format:?} carries stencil; depth targets are depth-only"
-            ));
+        if format == vk::Format::S8_UINT {
+            return Err("S8_UINT has no depth; use a depth/stencil format".into());
         }
+        let aspect = match has_stencil(format) {
+            true => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+            false => vk::ImageAspectFlags::DEPTH,
+        };
         Self::make(
             device,
             mem_props,
@@ -157,7 +166,7 @@ impl Target {
             vk::ImageUsageFlags::SAMPLED
                 | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
                 | vk::ImageUsageFlags::TRANSFER_SRC,
-            vk::ImageAspectFlags::DEPTH,
+            aspect,
         )
     }
 
@@ -173,14 +182,43 @@ impl Target {
             width: extent.width.max(1),
             height: extent.height.max(1),
         };
+        // A sampled view names one aspect, so a depth/stencil target's own
+        // view is of its depth, and a second view of both is what attaches.
+        let both = aspect.contains(vk::ImageAspectFlags::STENCIL);
+        let sampled = match both {
+            true => vk::ImageAspectFlags::DEPTH,
+            false => aspect,
+        };
         let texture = upload::create_texture_with(
             device,
             mem_props,
             upload::TextureDesc::color(extent.width, extent.height, format)
                 .usage(usage)
-                .aspect(aspect),
+                .aspect(sampled),
         )?;
         super::ledger::relabel(device.handle(), texture.mem, "target");
+        let attach_view = match both {
+            false => None,
+            true => {
+                let info = vk::ImageViewCreateInfo::default()
+                    .image(texture.image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(
+                        vk::ImageSubresourceRange::default()
+                            .aspect_mask(aspect)
+                            .level_count(1)
+                            .layer_count(1),
+                    );
+                match unsafe { device.create_image_view(&info, None) } {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        unsafe { upload::destroy_texture(device, &texture) };
+                        return Err(format!("depth/stencil view: {e}"));
+                    }
+                }
+            }
+        };
         Ok(Target {
             texture,
             extent,
@@ -188,6 +226,7 @@ impl Target {
             id: NEXT_TARGET_ID.fetch_add(1, Ordering::Relaxed),
             layout: Cell::new(vk::ImageLayout::UNDEFINED),
             aspect,
+            attach_view,
         })
     }
 
@@ -316,6 +355,7 @@ impl Target {
                     mem,
                     view,
                     mip_levels: 1,
+                    kind: upload::TextureKind::Flat,
                 },
                 extent: vk::Extent2D {
                     width: d.width,
@@ -325,6 +365,7 @@ impl Target {
                 id: NEXT_TARGET_ID.fetch_add(1, Ordering::Relaxed),
                 layout: Cell::new(vk::ImageLayout::UNDEFINED),
                 aspect: vk::ImageAspectFlags::COLOR,
+                attach_view: None,
             })
         }
     }
@@ -332,6 +373,11 @@ impl Target {
     /// True for a target made by [`Target::depth`].
     pub fn is_depth(&self) -> bool {
         self.aspect.contains(vk::ImageAspectFlags::DEPTH)
+    }
+
+    /// True for a depth target whose format carries stencil.
+    pub fn has_stencil(&self) -> bool {
+        self.aspect.contains(vk::ImageAspectFlags::STENCIL)
     }
 
     pub(crate) fn aspect(&self) -> vk::ImageAspectFlags {
@@ -346,8 +392,15 @@ impl Target {
         self.id
     }
 
+    /// The view a shader samples: the colour, or a depth target's depth.
     pub fn view(&self) -> vk::ImageView {
         self.texture.view
+    }
+
+    /// The view a pass attaches. [`view`](Self::view) for every target but a
+    /// depth/stencil one, whose attachment names both aspects.
+    pub fn attachment_view(&self) -> vk::ImageView {
+        self.attach_view.unwrap_or(self.texture.view)
     }
 
     /// The layout the last pass (or [`set_layout`](Self::set_layout)) left
@@ -365,12 +418,17 @@ impl Target {
 
     /// Free the image. The caller must have waited for the device to be idle.
     pub fn destroy(&self, device: &ash::Device) {
-        unsafe { upload::destroy_texture(device, &self.texture) };
+        unsafe {
+            if let Some(view) = self.attach_view {
+                device.destroy_image_view(view, None);
+            }
+            upload::destroy_texture(device, &self.texture)
+        };
     }
 }
 
 /// Whether a depth format carries a stencil aspect alongside the depth one.
-fn has_stencil(format: vk::Format) -> bool {
+pub(crate) fn has_stencil(format: vk::Format) -> bool {
     matches!(
         format,
         vk::Format::D16_UNORM_S8_UINT
