@@ -709,3 +709,34 @@ fn a_readback_hands_over_its_region_once_its_frame_has_run() {
     depth.destroy(d);
     no_validation_errors();
 }
+
+#[test]
+fn work_submitted_for_later_is_freed_released_or_dropped() {
+    let Some(g) = gfx() else {
+        return;
+    };
+    let idle = || unsafe { g.device.device_wait_idle() }.expect("wait");
+
+    // Released by its owner once done.
+    let kept = g.submit_later(|_, _| {}).expect("submit");
+    idle();
+    assert!(g.is_done(&kept));
+    g.release(kept);
+    assert!(g.later.borrow().is_empty());
+
+    // Dropped, it is freed by the next submit or frame that finds it done.
+    drop(g.submit_later(|_, _| {}).expect("submit"));
+    assert_eq!(g.later.borrow().len(), 1, "freed while the GPU may have it");
+    idle();
+    let next = g.submit_later(|_, _| {}).expect("submit");
+    assert_eq!(g.later.borrow().len(), 1, "work given up stayed");
+    drop(next);
+    idle();
+    g.frame_offscreen(|_| Ok(())).expect("frame");
+    assert!(g.later.borrow().is_empty(), "a frame did not sweep");
+
+    // One never released goes with the context.
+    drop(g.submit_later(|_, _| {}).expect("submit"));
+    drop(g);
+    no_validation_errors();
+}

@@ -156,6 +156,8 @@ pub struct Gfx {
     features: Features,
     /// Readbacks frames recorded, until they are polled to an end.
     pub(super) readbacks: std::cell::RefCell<Vec<PendingRead>>,
+    /// Work submitted without waiting and not yet freed.
+    pub(super) later: std::cell::RefCell<Vec<LaterWork>>,
     /// Buffers of finished readbacks, kept for the next.
     pub(super) spare_reads: super::frame::SpareReads,
     /// Transient pool for [`Gfx::submit_now`]. Separate from the per-frame
@@ -436,6 +438,7 @@ impl Gfx {
             depth_stencil_format,
             features,
             readbacks: Default::default(),
+            later: Default::default(),
             spare_reads: Default::default(),
             upload_pool,
             primary,
@@ -745,6 +748,7 @@ impl Gfx {
             depth_stencil_format,
             features,
             readbacks: Default::default(),
+            later: Default::default(),
             spare_reads: Default::default(),
             upload_pool,
             primary,
@@ -1240,6 +1244,9 @@ impl Gfx {
     /// so a texture copied here can be drawn in the next frame. Poll
     /// [`is_done`](Self::is_done), then [`release`](Self::release) it and
     /// whatever it read from.
+    ///
+    /// The [`Submission`] owns the work. Dropped unreleased, it is freed
+    /// once the GPU has finished it, so one that is lost cannot pile up.
     pub fn submit_later<F>(&self, record: F) -> Result<Submission, String>
     where
         F: FnOnce(&ash::Device, vk::CommandBuffer),
@@ -1279,8 +1286,17 @@ impl Gfx {
                 }
                 Ok(fence)
             };
+            self.free_given_up_work();
             match run() {
-                Ok(fence) => Ok(Submission { cmd, fence }),
+                Ok(fence) => {
+                    let held = std::sync::Arc::new(());
+                    self.later.borrow_mut().push(LaterWork {
+                        cmd,
+                        fence,
+                        held: held.clone(),
+                    });
+                    Ok(Submission { fence, _held: held })
+                }
                 Err(e) => {
                     self.device.free_command_buffers(self.upload_pool, &[cmd]);
                     Err(e)
@@ -1292,15 +1308,42 @@ impl Gfx {
     /// Whether the GPU has finished a [`submit_later`](Self::submit_later).
     /// A lost device counts as finished, so its resources can be let go.
     pub fn is_done(&self, s: &Submission) -> bool {
-        !matches!(unsafe { self.device.get_fence_status(s.fence) }, Ok(false))
+        self.fence_done(s.fence)
+    }
+
+    fn fence_done(&self, fence: vk::Fence) -> bool {
+        !matches!(unsafe { self.device.get_fence_status(fence) }, Ok(false))
     }
 
     /// Free a finished [`submit_later`](Self::submit_later), or any once the
     /// device is idle.
     pub fn release(&self, s: Submission) {
+        let mut later = self.later.borrow_mut();
+        if let Some(at) = later.iter().position(|w| w.fence == s.fence) {
+            let work = later.swap_remove(at);
+            unsafe { self.free_work(&work) };
+        }
+    }
+
+    /// Free the work whose [`Submission`]s were dropped, once the GPU is
+    /// done with it: no one is left to release it.
+    fn free_given_up_work(&self) {
+        self.later.borrow_mut().retain(|w| {
+            let given_up = std::sync::Arc::strong_count(&w.held) == 1;
+            if !given_up || !self.fence_done(w.fence) {
+                return true;
+            }
+            unsafe { self.free_work(w) };
+            false
+        });
+    }
+
+    /// Only once the GPU has finished `work`, or is idle.
+    unsafe fn free_work(&self, work: &LaterWork) {
         unsafe {
-            self.device.destroy_fence(s.fence, None);
-            self.device.free_command_buffers(self.upload_pool, &[s.cmd]);
+            self.device.destroy_fence(work.fence, None);
+            self.device
+                .free_command_buffers(self.upload_pool, &[work.cmd]);
         }
     }
 
@@ -1684,8 +1727,9 @@ impl Gfx {
 
     /// Track a submitted frame's readbacks until `fence` signals.
     fn track_reads(&self, reads: Vec<RecordedRead>, fence: vk::Fence) {
-        // Every frame comes through here, which keeps the list swept.
+        // Every frame comes through here, which keeps both lists swept.
         self.drop_given_up();
+        self.free_given_up_work();
         let waiting = reads.into_iter().map(|read| PendingRead {
             read,
             state: ReadState::Waiting(fence),
@@ -2055,10 +2099,22 @@ impl Gfx {
 
 /// Work submitted without waiting ([`Gfx::submit_later`]), to poll and
 /// release.
-#[must_use = "release it with Gfx::release once Gfx::is_done says so"]
+///
+/// It owns the work. Dropping it gives up knowing when the work is done,
+/// and the context frees the work once the GPU has finished it.
+#[must_use = "only this says when what the work read from can be freed"]
 pub struct Submission {
+    fence: vk::Fence,
+    /// Shared with the context, which sees the work is given up when it
+    /// holds the last of it.
+    _held: std::sync::Arc<()>,
+}
+
+/// What the context keeps of a [`Submission`], to free.
+pub(super) struct LaterWork {
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
+    held: std::sync::Arc<()>,
 }
 
 /// An offscreen frame submitted without waiting
@@ -2174,6 +2230,10 @@ impl Gfx {
             }
             for b in self.spare_reads.borrow_mut().drain(..) {
                 upload::destroy_buffer(&self.device, &b);
+            }
+            // The pool frees their command buffers.
+            for work in self.later.borrow_mut().drain(..) {
+                self.device.destroy_fence(work.fence, None);
             }
             let mut w = std::mem::replace(&mut self.primary, Window::husk());
             Self::destroy_window_parts(&self.device, &self.swapchain_loader, &mut w);
