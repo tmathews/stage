@@ -174,6 +174,9 @@ struct Surface {
     /// A further surface that is a window of its own: its picture is
     /// copied there each frame.
     shown: Option<Shown>,
+    /// A further surface the app removed. It keeps its place so the ids
+    /// after it stay theirs, and holds nothing on the GPU.
+    gone: bool,
 }
 
 /// A further surface's own window. Its frame only copies the picture the
@@ -251,6 +254,7 @@ impl Surface {
             picture: None,
             read: None,
             shown: None,
+            gone: false,
         }
     }
 
@@ -532,7 +536,7 @@ impl crate::GpuState for GpuState<'_> {
         *self.icon_set = self
             .renderer
             .register_texture(&gfx.device, &self.ts.icon_texture)?;
-        for s in self.extra.iter_mut() {
+        for s in self.extra.iter_mut().filter(|s| !s.gone) {
             s.make_picture(gfx, self.renderer)?;
             let extent = s.extent();
             if let Some(shown) = s.shown.as_mut() {
@@ -973,6 +977,10 @@ impl<'a, A> Composer<'a, A> {
                     return;
                 };
                 if of >= self.frame.pictures || Some(of) == self.frame.me {
+                    return;
+                }
+                // A surface the app removed has no picture to show.
+                if !matches!(self.stage.surface_sizes.get(of), Some(Some(_))) {
                     return;
                 }
                 let at = self.at(*x, *y);
@@ -1581,7 +1589,7 @@ impl Window {
         let mut surface = Surface::new(desc.fit, game_size, desc.clear, Point::new(w, h), 1.0);
         surface.make_picture(&self.gfx, &self.renderer)?;
         self.extra.push(surface);
-        stage.surface_sizes.push(game_size);
+        stage.surface_sizes.push(Some(game_size));
         Ok(SurfaceId(self.extra.len() as u32))
     }
 
@@ -1637,17 +1645,59 @@ impl Window {
             ptr,
         });
         self.extra.push(surface);
-        stage.surface_sizes.push(game_size);
+        stage.surface_sizes.push(Some(game_size));
         Ok(SurfaceId(self.extra.len() as u32))
     }
 
+    /// Remove a further surface for good, with its targets and any window
+    /// of its own. Draws sent to it afterwards do nothing, and its id is
+    /// not given to another. The window itself cannot be removed.
+    ///
+    /// It waits for the GPU, as a resize does, so it is for a change of
+    /// scene and not for every frame.
+    pub fn remove_surface<A>(&mut self, surface: SurfaceId, stage: &mut Stage<A>) {
+        let Some(i) = (surface.0 as usize).checked_sub(1) else {
+            return;
+        };
+        let Some(s) = self.extra.get_mut(i).filter(|s| !s.gone) else {
+            return;
+        };
+        unsafe { self.gfx.device.device_wait_idle().ok() };
+        // A window the user already closed was taken off the screen then.
+        let open = s.shown.as_ref().filter(|shown| shown.gpu.is_some());
+        let index = open.map(|shown| shown.index);
+        for layer in s.layers.drain(..).chain(s.post.drain(..)) {
+            layer.destroy(&self.gfx.device, &self.renderer);
+        }
+        if let Some(picture) = s.picture.take() {
+            picture.destroy(&self.gfx.device, &self.renderer);
+        }
+        s.release(&self.gfx);
+        s.read = None;
+        s.shown = None;
+        s.gone = true;
+        if let (Some(index), Backend::Wayland { platform, .. }) = (index, &mut self.backend) {
+            if let Some(extra) = platform.extra_mut(index) {
+                extra.destroy();
+            }
+        }
+        if let Some(size) = stage.surface_sizes.get_mut(i) {
+            *size = None;
+        }
+        if let Some(post) = stage.surface_post.get_mut(i) {
+            post.clear();
+        }
+    }
+
     /// Whether a surface is still there to be seen: false once the user
-    /// closes a further window. It can still be drawn to, shown as a
-    /// picture and read back.
+    /// closes a further window, or the app removes the surface. A closed
+    /// window's surface can still be drawn to, shown as a picture and
+    /// read back.
     pub fn surface_open(&self, surface: SurfaceId) -> bool {
         match (surface.0 as usize).checked_sub(1) {
             None => true,
             Some(i) => self.extra.get(i).is_some_and(|s| match &s.shown {
+                _ if s.gone => false,
                 Some(shown) => shown.gpu.is_some(),
                 None => true,
             }),
@@ -1685,7 +1735,7 @@ impl Window {
                     let scale = extra.scale() as f32;
                     fit = surface.resize(size, scale, &self.gfx, &self.renderer);
                     if let Some(s) = stage.surface_sizes.get_mut(i) {
-                        *s = surface.game_size;
+                        *s = Some(surface.game_size);
                     }
                 }
                 let e = surface.extent();
@@ -2112,13 +2162,12 @@ impl Window {
         // 3D: models uploaded before the frame.
         let scenes3d = stage.scenes3d();
         let scene_on = stage.scene_surfaces();
-        if !scenes3d.is_empty() {
-            if self.r3d.is_none() {
-                self.r3d = Some(Renderer3d::new(&self.gfx)?);
-            }
-            if let Some(r) = &mut self.r3d {
-                r.sync_models(&self.gfx, &stage.models);
-            }
+        if !scenes3d.is_empty() && self.r3d.is_none() {
+            self.r3d = Some(Renderer3d::new(&self.gfx)?);
+        }
+        // Every frame, so a freed model goes even when nothing is drawn.
+        if let Some(r) = &mut self.r3d {
+            r.sync_models(&self.gfx, &stage.models, self.frames, RETIRE_FRAMES);
         }
 
         // Texture slots: the images, each further surface's picture, then
@@ -2138,6 +2187,17 @@ impl Window {
                 Some(i) => &mut self.extra[i],
                 None => &mut self.main,
             };
+            // A removed surface keeps its place among the plans and
+            // draws nothing.
+            if surface.gone {
+                plans.push(Plan {
+                    segs: Vec::new(),
+                    post_lists: Vec::new(),
+                    scenes: prepared.len()..prepared.len(),
+                    clear: surface.clear,
+                });
+                continue;
+            }
             let extent = match me {
                 Some(_) => surface.extent(),
                 None => main_extent,

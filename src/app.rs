@@ -278,6 +278,10 @@ pub trait Engine<A> {
     fn model(&mut self, name: &str) -> Result<ModelId, String>;
     /// Add a model the app built, such as a [`crate::scene::solid`] shape.
     fn add_model(&mut self, model: Model) -> ModelId;
+    /// Let a model go, with its meshes and textures: it no longer draws,
+    /// and its id is not given to another. Loading its name again reads
+    /// the file afresh.
+    fn free_model(&mut self, id: ModelId);
     /// A model's data: its skeletons and clips, for an
     /// [`Animator`](crate::model::Animator).
     fn model_data(&self, id: ModelId) -> Option<Arc<Model>>;
@@ -333,8 +337,9 @@ pub struct Stage<A> {
     pub(crate) post: Vec<Shade>,
     /// Each further surface's effects, by its id less one.
     pub(crate) surface_post: Vec<Vec<Shade>>,
-    /// Models by the order they were added, and loaded ones by name.
-    pub(crate) models: Vec<Arc<Model>>,
+    /// Models by the order they were added, and loaded ones by name. A
+    /// freed one leaves `None`, so its id is never another model's.
+    pub(crate) models: Vec<Option<Arc<Model>>>,
     model_names: HashMap<String, ModelId>,
     /// This frame's scenes, each with the first of [`Stage::draws3d`] it
     /// holds, and the last scene set, for a frame that sets none.
@@ -346,7 +351,8 @@ pub struct Stage<A> {
     surface: SurfaceId,
     /// The app-pixel size of each further surface, by its id less one.
     /// The window's own is [`Stage::size`].
-    pub(crate) surface_sizes: Vec<(f32, f32)>,
+    /// `None` for one the window removed.
+    pub(crate) surface_sizes: Vec<Option<(f32, f32)>>,
     /// This frame's 3D draws; cleared with the 2D ones.
     pub draws3d: Vec<Instance>,
     /// Rumble asked for this frame: pad slot, strong, weak, seconds.
@@ -913,7 +919,7 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
     fn set_surface_post(&mut self, surface: SurfaceId, effects: Vec<Shade>) {
         match surface.0.checked_sub(1) {
             None => self.post = effects,
-            Some(i) if (i as usize) < self.surface_sizes.len() => {
+            Some(i) if matches!(self.surface_sizes.get(i as usize), Some(Some(_))) => {
                 let i = i as usize;
                 if self.surface_post.len() <= i {
                     self.surface_post.resize_with(i + 1, Vec::new);
@@ -935,12 +941,19 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
     }
 
     fn add_model(&mut self, model: Model) -> ModelId {
-        self.models.push(Arc::new(model));
+        self.models.push(Some(Arc::new(model)));
         ModelId(self.models.len() - 1)
     }
 
+    fn free_model(&mut self, id: ModelId) {
+        if let Some(slot) = self.models.get_mut(id.0) {
+            *slot = None;
+            self.model_names.retain(|_, named| *named != id);
+        }
+    }
+
     fn model_data(&self, id: ModelId) -> Option<Arc<Model>> {
-        self.models.get(id.0).cloned()
+        self.models.get(id.0).cloned().flatten()
     }
 
     fn scene(&mut self, scene: Scene3d) {
@@ -956,7 +969,7 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
     fn surface_size(&self, surface: SurfaceId) -> Option<(f32, f32)> {
         match surface.0.checked_sub(1) {
             None => Some(self.size),
-            Some(i) => self.surface_sizes.get(i as usize).copied(),
+            Some(i) => self.surface_sizes.get(i as usize).copied().flatten(),
         }
     }
 
@@ -1562,7 +1575,7 @@ mod tests {
     fn draws_and_scenes_go_to_the_surface_set_until_the_frame_ends() {
         let mut s = stage();
         let second = SurfaceId(1);
-        s.surface_sizes.push((40.0, 30.0));
+        s.surface_sizes.push(Some((40.0, 30.0)));
         s.scene(scene(0.0));
         draw(&mut s, 0);
         s.surface(second);

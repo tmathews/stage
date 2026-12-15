@@ -54,6 +54,9 @@ const MORPH_STRIDE: u64 = 24;
 
 struct GpuMaterial {
     set: vk::DescriptorSet,
+    /// The pool its own set came from, to free it to; `None` for the
+    /// white set every untextured material shares.
+    pool: Option<vk::DescriptorPool>,
     base_color: [f32; 4],
     alpha: AlphaMode,
     double_sided: bool,
@@ -121,6 +124,9 @@ pub struct Renderer3d {
     color_format: vk::Format,
     depth_format: vk::Format,
     models: Vec<Option<GpuModel>>,
+    /// Freed models a frame in flight may still draw, with the frame they
+    /// were freed on.
+    retired: Vec<(u64, GpuModel)>,
     items: Vec<Item>,
 }
 
@@ -184,16 +190,17 @@ impl Renderer3d {
             color_format: gfx.format(),
             depth_format: gfx.depth_format(),
             models: Vec::new(),
+            retired: Vec::new(),
             items: Vec::new(),
         };
-        r.white_set = r.material_set(device, r.white.view)?;
+        r.white_set = r.material_set(device, r.white.view)?.1;
         for _ in 0..FRAMES_IN_FLIGHT {
             let host =
                 |size, usage| upload::create_host_buffer(device, &gfx.mem_props, size, usage);
             let scene = host(SCENE_STRIDE * 4, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
             let joints = host(64 * 256, vk::BufferUsageFlags::STORAGE_BUFFER)?;
             let morphs = host(1 << 20, vk::BufferUsageFlags::VERTEX_BUFFER)?;
-            let set = r.alloc(device, r.scene_layout)?;
+            let (_, set) = r.alloc(device, r.scene_layout)?;
             let frame = FrameData {
                 scene,
                 joints,
@@ -210,7 +217,7 @@ impl Renderer3d {
         &mut self,
         device: &ash::Device,
         layout: vk::DescriptorSetLayout,
-    ) -> Result<vk::DescriptorSet, String> {
+    ) -> Result<(vk::DescriptorPool, vk::DescriptorSet), String> {
         let layouts = [layout];
         let try_alloc = |pool| unsafe {
             device.allocate_descriptor_sets(
@@ -219,9 +226,10 @@ impl Renderer3d {
                     .set_layouts(&layouts),
             )
         };
-        if let Some(&pool) = self.pools.last() {
+        // Newest first; an older pool has room again once models are freed.
+        for &pool in self.pools.iter().rev() {
             if let Ok(sets) = try_alloc(pool) {
-                return Ok(sets[0]);
+                return Ok((pool, sets[0]));
             }
         }
         let sizes = [
@@ -241,6 +249,7 @@ impl Renderer3d {
         let pool = unsafe {
             device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
+                    .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
                     .max_sets(256)
                     .pool_sizes(&sizes),
                 None,
@@ -249,7 +258,7 @@ impl Renderer3d {
         .map_err(|e| format!("3D descriptor pool: {e}"))?;
         self.pools.push(pool);
         try_alloc(pool)
-            .map(|s| s[0])
+            .map(|s| (pool, s[0]))
             .map_err(|e| format!("3D descriptor set: {e}"))
     }
 
@@ -257,8 +266,8 @@ impl Renderer3d {
         &mut self,
         device: &ash::Device,
         view: vk::ImageView,
-    ) -> Result<vk::DescriptorSet, String> {
-        let set = self.alloc(device, self.material_layout)?;
+    ) -> Result<(vk::DescriptorPool, vk::DescriptorSet), String> {
+        let (pool, set) = self.alloc(device, self.material_layout)?;
         let info = [vk::DescriptorImageInfo::default()
             .sampler(self.sampler)
             .image_view(view)
@@ -269,7 +278,7 @@ impl Renderer3d {
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .image_info(&info);
         unsafe { device.update_descriptor_sets(&[write], &[]) };
-        Ok(set)
+        Ok((pool, set))
     }
 
     fn write_scene_set(&self, device: &ash::Device, f: &FrameData) {
@@ -346,12 +355,16 @@ impl Renderer3d {
             let view = mat
                 .base_color_texture
                 .and_then(|i| views.get(i).copied().flatten());
-            let set = match view {
-                Some(v) => self.material_set(&gfx.device, v)?,
-                None => self.white_set,
+            let (pool, set) = match view {
+                Some(v) => {
+                    let (pool, set) = self.material_set(&gfx.device, v)?;
+                    (Some(pool), set)
+                }
+                None => (None, self.white_set),
             };
             materials.push(GpuMaterial {
                 set,
+                pool,
                 base_color: mat.base_color,
                 alpha: mat.alpha,
                 double_sided: mat.double_sided,
@@ -445,14 +458,31 @@ impl Renderer3d {
     /// frame records, after its fence, so nothing in flight reads them.
     /// Upload the models added since the last frame. Runs outside a frame:
     /// uploads submit work of their own.
-    pub fn sync_models(&mut self, gfx: &Gfx, models: &[Arc<Model>]) {
+    ///
+    /// Models freed since then stop drawing here, and are destroyed
+    /// `keep` frames after `frame`, when no frame in flight draws them.
+    pub fn sync_models(&mut self, gfx: &Gfx, models: &[Option<Arc<Model>>], frame: u64, keep: u64) {
         while self.models.len() < models.len() {
             let i = self.models.len();
-            let up = self.upload(gfx, &models[i]);
-            if let Err(e) = &up {
+            let up = models[i].as_ref().map(|m| self.upload(gfx, m));
+            if let Some(Err(e)) = &up {
                 crate::log_e!("Render", "model {i}: {e}");
             }
-            self.models.push(up.ok());
+            self.models.push(up.and_then(Result::ok));
+        }
+        for (mine, theirs) in self.models.iter_mut().zip(models) {
+            if theirs.is_none() {
+                self.retired.extend(mine.take().map(|m| (frame, m)));
+            }
+        }
+        let mut i = 0;
+        while i < self.retired.len() {
+            if frame < self.retired[i].0 + keep {
+                i += 1;
+                continue;
+            }
+            let (_, model) = self.retired.swap_remove(i);
+            unsafe { destroy_model(&gfx.device, &model) };
         }
     }
 
@@ -464,7 +494,7 @@ impl Renderer3d {
         device: &ash::Device,
         mem: &vk::PhysicalDeviceMemoryProperties,
         frame_idx: usize,
-        models: &[Arc<Model>],
+        models: &[Option<Arc<Model>>],
         scenes: &[(Scene3d, &[Instance], f32)],
     ) -> Result<(), String> {
         let mut blocks = Vec::with_capacity(scenes.len());
@@ -553,12 +583,13 @@ impl Renderer3d {
         scene: usize,
         inst: &Instance,
         eye: Vec3,
-        models: &[Arc<Model>],
+        models: &[Option<Arc<Model>>],
         joints: &mut Vec<[f32; 16]>,
         morphs: &mut Vec<u8>,
         items: &mut Vec<Item>,
     ) {
-        let (Some(Some(gm)), Some(m)) = (self.models.get(inst.model.0), models.get(inst.model.0))
+        let (Some(Some(gm)), Some(Some(m))) =
+            (self.models.get(inst.model.0), models.get(inst.model.0))
         else {
             return;
         };
@@ -787,12 +818,9 @@ impl Renderer3d {
 
     pub fn destroy(&mut self, device: &ash::Device) {
         unsafe {
-            for m in self.models.drain(..).flatten() {
-                upload::destroy_buffer(device, &m.vertices);
-                upload::destroy_buffer(device, &m.indices);
-                for t in &m.textures {
-                    upload::destroy_texture(device, t);
-                }
+            let retired = self.retired.drain(..).map(|(_, m)| m);
+            for m in self.models.drain(..).flatten().chain(retired) {
+                destroy_model(device, &m);
             }
             for f in self.frames.drain(..) {
                 upload::destroy_buffer(device, &f.scene);
@@ -810,6 +838,23 @@ impl Renderer3d {
             device.destroy_pipeline_layout(self.layout, None);
             device.destroy_descriptor_set_layout(self.scene_layout, None);
             device.destroy_descriptor_set_layout(self.material_layout, None);
+        }
+    }
+}
+
+/// Free a model's buffers, textures and material sets. Only once no frame
+/// in flight draws it.
+unsafe fn destroy_model(device: &ash::Device, m: &GpuModel) {
+    unsafe {
+        upload::destroy_buffer(device, &m.vertices);
+        upload::destroy_buffer(device, &m.indices);
+        for mat in &m.materials {
+            if let Some(pool) = mat.pool {
+                device.free_descriptor_sets(pool, &[mat.set]).ok();
+            }
+        }
+        for t in &m.textures {
+            upload::destroy_texture(device, t);
         }
     }
 }

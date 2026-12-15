@@ -101,6 +101,23 @@ waiting on the other.
 > given no frames at all, so the main window would stall behind it. The
 > copy was chosen to keep the windows independent.
 
+## Removing a Surface
+
+A further surface that is no longer needed can be removed, such as a
+second screen's view when a level without one starts. Its targets are
+freed, and a window of its own is taken off the screen.
+
+| After Removal | Behaviour |
+| --- | --- |
+| Draws and scenes sent to it | Do nothing |
+| Its picture in another surface | Shows nothing |
+| Its size, pixels and whether it is open | Answer as for a surface that isn't there |
+| Its id | Never given to a later surface, so a stale one stays harmless |
+
+Removal waits for the GPU to finish the frames in flight, as a resize
+does. It suits a change of scene, not every frame. The window itself
+cannot be removed.
+
 ## Input on a Further Surface
 
 Every pointer says which surface it is on, and its position is in that

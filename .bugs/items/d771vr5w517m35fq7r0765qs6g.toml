@@ -7,6 +7,12 @@ A model or a further surface can be added but not removed. Each model keeps its 
 Images already have a free that retires the texture once no frame in flight can use it. Models and surfaces need the same, with ids that are not handed out again so a stale one draws nothing."""
 author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
 severity = 3
-state = "open"
+state = "closed"
+resolution = "done"
 created_at = "2026-12-15T15:32:08.575253650Z"
-updated_at = "2026-12-15T15:32:08.575280881Z"
+updated_at = "2026-12-15T16:01:40.493081112Z"
+
+[[notes]]
+timestamp = "2026-12-15T16:01:40.491189056Z"
+author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
+body = "A model can now be freed and a further surface removed. Neither id is given out again. A freed model's GPU copy goes once no frame in flight can draw it, and a removed surface's targets and window go at once, after a wait for the GPU. Checked headless on a real GPU, and against a live compositor for a surface with a window of its own."

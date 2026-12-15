@@ -34,12 +34,22 @@ const SMALL: SurfaceDesc = SurfaceDesc {
     clear: [1.0, 0.0, 0.0, 1.0],
 };
 
+/// Held by each test while it runs. Two windows presenting at once from
+/// two threads, each on a connection of its own, crash inside some GPU
+/// drivers, and no app does that.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 const RED: [u8; 4] = [255, 0, 0, 255];
 const BLUE: [u8; 4] = [0, 0, 255, 255];
 
 #[test]
 #[ignore = "opens a window; needs a Wayland compositor"]
 fn windowed_frames_hand_back_the_pixels_of_the_frame_they_name() {
+    let _alone = alone();
     let mut stage = Stage::new(&CONFIG, Vfs::new(), false);
     let mut window = Window::open(&CONFIG, &stage).expect("no window");
     // A test must not wait on someone uncovering its window.
@@ -109,4 +119,61 @@ fn windowed_frames_hand_back_the_pixels_of_the_frame_they_name() {
         frame(&mut window, &mut stage);
     }
     assert!(window.pixels(small).is_some());
+}
+
+#[test]
+#[ignore = "opens windows; needs a Wayland compositor"]
+fn windowed_surface_with_a_window_of_its_own_is_removed() {
+    let _alone = alone();
+    let mut stage = Stage::new(&CONFIG, Vfs::new(), false);
+    let mut window = Window::open(&CONFIG, &stage).expect("no window");
+    window.run_hidden = true;
+    let desc = SurfaceDesc {
+        pixels: (120, 90),
+        size: (120.0, 90.0),
+        ..SMALL
+    };
+    let second = window
+        .add_window("Stage windowed removal test", desc, &mut stage)
+        .unwrap();
+    let kept = window.add_surface(SMALL, &mut stage).unwrap();
+    window.read_surface(kept, true);
+
+    // The main window shows the second, which has a rectangle of its own.
+    let frames = |window: &mut Window, stage: &mut Stage<u8>| {
+        for _ in 0..20 {
+            assert!(window.poll(stage), "the window closed");
+            stage.clear_draws();
+            stage.draw(Draw::Picture {
+                surface: second,
+                x: 0.0,
+                y: 0.0,
+                w: 80.0,
+                h: 60.0,
+                alpha: 1.0,
+            });
+            stage.surface(second);
+            stage.draw(Draw::Rect {
+                x: 10.0,
+                y: 10.0,
+                w: 40.0,
+                h: 40.0,
+                color: 0x00FF00,
+                alpha: 1.0,
+                radius: 0.0,
+            });
+            window.present(stage).unwrap();
+        }
+    };
+    frames(&mut window, &mut stage);
+    assert!(window.surface_open(second));
+
+    window.remove_surface(second, &mut stage);
+    assert!(!window.surface_open(second));
+    assert_eq!(stage.surface_size(second), None);
+    // The same draws go on, to no effect, and the rest carries on.
+    frames(&mut window, &mut stage);
+    let p = window.pixels(kept).expect("the other surface stopped");
+    assert!(p.frame >= 20, "the pixels are from before the removal");
+    assert_eq!(p.rgba[..4], RED);
 }
