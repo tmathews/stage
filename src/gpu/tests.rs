@@ -611,22 +611,22 @@ fn a_readback_hands_over_its_region_once_its_frame_has_run() {
     let (pixels, depths) = ids.unwrap();
     // Polling never waits, so it may come back pending until the fence
     // signals, and must be done after.
-    let early = g.poll_readback(pixels);
+    let early = g.poll_readback(&pixels);
     assert!(
         matches!(early, Readback::Pending | Readback::Done(_)),
         "{early:?}"
     );
     unsafe { d.wait_for_fences(&[fence], true, 2_000_000_000) }.unwrap();
     let done = match early {
-        Readback::Pending => g.poll_readback(pixels),
+        Readback::Pending => g.poll_readback(&pixels),
         done => done,
     };
     assert_eq!(done, Readback::Done(vec![255, 0, 0, 255, 0, 0, 255, 255]));
     assert!(
-        matches!(g.poll_readback(pixels), Readback::Failed(_)),
+        matches!(g.poll_readback(&pixels), Readback::Failed(_)),
         "taken once"
     );
-    match g.poll_readback(depths) {
+    match g.poll_readback(&depths) {
         Readback::Done(bytes) if depth.format == vk::Format::D32_SFLOAT => {
             assert_eq!(bytes, 0.25f32.to_le_bytes());
         }
@@ -644,7 +644,7 @@ fn a_readback_hands_over_its_region_once_its_frame_has_run() {
         f.pass(&color).keep().record(|_| Ok(()))
     })
     .unwrap();
-    match g.poll_readback(id.unwrap()) {
+    match g.poll_readback(&id.unwrap()) {
         Readback::Done(all) => {
             assert_eq!(px(&all, 0, 0), [255, 0, 0, 255]);
             assert_eq!(px(&all, 3, 3), [0, 0, 255, 255]);
@@ -664,15 +664,42 @@ fn a_readback_hands_over_its_region_once_its_frame_has_run() {
     .unwrap();
     let spare: Vec<_> = g.spare_reads.borrow().iter().map(|b| b.buf).collect();
     assert!(!spare.contains(&kept) && spare.len() == 2, "not used again");
-    match g.poll_readback(again.unwrap()) {
+    match g.poll_readback(&again.unwrap()) {
         Readback::Done(all) => assert_eq!(px(&all, 3, 3), [0, 0, 255, 255]),
         other => panic!("readback: {other:?}"),
     }
     assert!(g.spare_reads.borrow().iter().any(|b| b.buf == kept));
 
-    // One never polled is freed with the context.
+    // A handle dropped gives its readback up. The small one above was
+    // dropped as it was made, and the next frame lets it go.
+    assert_eq!(g.readbacks.borrow().len(), 1);
     g.frame_offscreen(|f| f.read_back(&color, WHOLE).map(|_| ()))
         .unwrap();
+    assert_eq!(g.readbacks.borrow().len(), 1, "only the newest is left");
+    assert_eq!(g.spare_reads.borrow().len(), 3, "its buffer was not kept");
+    g.frame_offscreen(|_| Ok(())).unwrap();
+    assert!(
+        g.readbacks.borrow().is_empty(),
+        "a given-up readback stayed"
+    );
+
+    // On a frame nobody waits for, one given up goes when the frame is
+    // released, and one still held stays to be asked for.
+    let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.unwrap();
+    let mut held = None;
+    let submitted = g
+        .frame_offscreen_async(0, fence, |f| {
+            held = Some(f.read_back(&color, WHOLE)?);
+            f.read_back(&color, WHOLE).map(|_| ())
+        })
+        .unwrap();
+    assert_eq!(g.readbacks.borrow().len(), 2, "let go while the GPU has it");
+    unsafe { d.wait_for_fences(&[fence], true, 2_000_000_000) }.unwrap();
+    g.release_submitted(submitted);
+    unsafe { d.destroy_fence(fence, None) };
+    assert_eq!(g.readbacks.borrow().len(), 1);
+    assert!(matches!(g.poll_readback(&held.unwrap()), Readback::Done(_)));
+    assert!(g.readbacks.borrow().is_empty());
 
     unsafe {
         d.destroy_pipeline(fill, None);

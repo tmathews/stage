@@ -10,7 +10,7 @@ use std::ffi::{c_void, CStr, CString};
 
 use ash::vk;
 
-use super::frame::{Frame, ReadbackId, RecordedRead};
+use super::frame::{Frame, ReadbackHandle, RecordedRead};
 use super::present::{self, MailboxWhileResizing, Present};
 use super::swapchain::Swapchain;
 use super::target::Target;
@@ -62,7 +62,7 @@ pub enum Readback {
 }
 
 /// A readback between its frame's submission and its pixels being taken.
-struct PendingRead {
+pub(super) struct PendingRead {
     read: RecordedRead,
     state: ReadState,
 }
@@ -155,7 +155,7 @@ pub struct Gfx {
     /// What this device offers beyond the required baseline.
     features: Features,
     /// Readbacks frames recorded, until they are polled to an end.
-    readbacks: std::cell::RefCell<Vec<PendingRead>>,
+    pub(super) readbacks: std::cell::RefCell<Vec<PendingRead>>,
     /// Buffers of finished readbacks, kept for the next.
     pub(super) spare_reads: super::frame::SpareReads,
     /// Transient pool for [`Gfx::submit_now`]. Separate from the per-frame
@@ -1627,11 +1627,11 @@ impl Gfx {
     /// waits: until the GPU has run the frame that recorded it, the answer
     /// is [`Readback::Pending`].
     ///
-    /// [`Readback::Done`] carries the pixels and ends the request. A failed
-    /// request stays failed.
-    pub fn poll_readback(&self, id: ReadbackId) -> Readback {
+    /// [`Readback::Done`] carries the pixels, and a failure its reason.
+    /// Either ends the request: asked again, it is no longer known.
+    pub fn poll_readback(&self, handle: &ReadbackHandle) -> Readback {
         let mut reads = self.readbacks.borrow_mut();
-        let Some(at) = reads.iter().position(|r| r.read.id == id) else {
+        let Some(at) = reads.iter().position(|r| r.read.id == handle.id) else {
             return Readback::Failed("no such readback is waiting".into());
         };
         if let ReadState::Waiting(fence) = reads[at].state {
@@ -1641,23 +1641,51 @@ impl Gfx {
                 Err(e) => ReadState::Failed(format!("readback: {e}")),
             };
         }
-        if let ReadState::Failed(why) = &reads[at].state {
-            return Readback::Failed(why.clone());
-        }
-        let done = reads.swap_remove(at).read;
-        let pixels = unsafe { std::slice::from_raw_parts(done.buf.mapped, done.len) }.to_vec();
-        // Kept for the next readback of its size; the oldest makes room.
+        let done = reads.swap_remove(at);
+        drop(reads);
+        let answer = match done.state {
+            ReadState::Failed(why) => Readback::Failed(why),
+            _ => {
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(done.read.buf.mapped, done.read.len) };
+                Readback::Done(bytes.to_vec())
+            }
+        };
+        self.keep_spare(done.read.buf);
+        answer
+    }
+
+    /// Keep a finished readback's buffer for the next of its size; the
+    /// oldest kept makes room.
+    fn keep_spare(&self, buf: upload::Buffer) {
         let mut spare = self.spare_reads.borrow_mut();
         if spare.len() == super::frame::SPARE_READS {
             let old = spare.remove(0);
             unsafe { upload::destroy_buffer(&self.device, &old) };
         }
-        spare.push(done.buf);
-        Readback::Done(pixels)
+        spare.push(buf);
+    }
+
+    /// Let go of the readbacks whose handles were dropped, once the GPU is
+    /// done with them: no one can ask for their pixels.
+    fn drop_given_up(&self) {
+        let mut reads = self.readbacks.borrow_mut();
+        let mut at = 0;
+        while at < reads.len() {
+            let waiting = matches!(reads[at].state, ReadState::Waiting(_));
+            if waiting || !reads[at].read.given_up() {
+                at += 1;
+                continue;
+            }
+            let gone = reads.swap_remove(at);
+            self.keep_spare(gone.read.buf);
+        }
     }
 
     /// Track a submitted frame's readbacks until `fence` signals.
     fn track_reads(&self, reads: Vec<RecordedRead>, fence: vk::Fence) {
+        // Every frame comes through here, which keeps the list swept.
+        self.drop_given_up();
         let waiting = reads.into_iter().map(|read| PendingRead {
             read,
             state: ReadState::Waiting(fence),
@@ -2039,6 +2067,8 @@ pub struct Submission {
 #[must_use = "release it with Gfx::release_submitted once its fence signals"]
 pub struct Submitted {
     cmd: vk::CommandBuffer,
+    /// What it was submitted with, to settle its readbacks on release.
+    fence: vk::Fence,
 }
 
 impl Gfx {
@@ -2102,7 +2132,7 @@ impl Gfx {
                     .map_err(|e| format!("frame submit: {e}"))
             };
             match run() {
-                Ok(()) => Ok(Submitted { cmd }),
+                Ok(()) => Ok(Submitted { cmd, fence }),
                 Err(e) => {
                     // Never submitted: nothing can be using it.
                     self.settle_reads(fence, Some(&e));
@@ -2116,6 +2146,10 @@ impl Gfx {
     /// Give back a [`Submitted`] frame's command buffer. Only once the fence
     /// it was submitted with has signalled.
     pub fn release_submitted(&self, s: Submitted) {
+        // The frame has run, so its readbacks are ready whether or not
+        // anyone polled them, and those given up can be let go.
+        self.settle_reads(s.fence, None);
+        self.drop_given_up();
         unsafe { self.device.free_command_buffers(self.upload_pool, &[s.cmd]) };
     }
 }

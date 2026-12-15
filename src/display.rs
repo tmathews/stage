@@ -20,7 +20,7 @@ use crate::geom::{Point, Rect};
 use crate::gpu::upload::{self, Texture};
 use std::collections::VecDeque;
 
-use crate::gpu::{ReadbackId, Target};
+use crate::gpu::{ReadbackHandle, Target};
 use crate::image_upload::{Made, Uploader};
 use crate::images::{Image, Images};
 use crate::input::{
@@ -202,10 +202,9 @@ struct Readback {
     latest: Option<(Copied, Vec<u8>)>,
 }
 
-/// One frame's copy of a surface.
-#[derive(Clone, Copy)]
+/// One frame's copy of a surface. Dropped uncollected, it is given up.
 struct Copied {
-    id: ReadbackId,
+    handle: ReadbackHandle,
     /// The frame it shows.
     frame: u64,
     /// The surface's size in pixels on that frame.
@@ -217,9 +216,12 @@ struct Copied {
 impl Readback {
     /// Take in every copy the GPU has finished, keeping the newest.
     fn collect(&mut self, gfx: &Gfx) {
-        while let Some(&next) = self.waiting.front() {
-            match gfx.poll_readback(next.id) {
-                crate::gpu::Readback::Pending => break,
+        while let Some(next) = self.waiting.pop_front() {
+            match gfx.poll_readback(&next.handle) {
+                crate::gpu::Readback::Pending => {
+                    self.waiting.push_front(next);
+                    break;
+                }
                 crate::gpu::Readback::Done(mut bytes) => {
                     if next.bgra {
                         for px in bytes.chunks_exact_mut(4) {
@@ -230,7 +232,6 @@ impl Readback {
                 }
                 crate::gpu::Readback::Failed(e) => crate::log_w!("Render", "readback: {e}"),
             }
-            self.waiting.pop_front();
         }
     }
 }
@@ -1710,11 +1711,9 @@ impl Window {
         if on && s.read.is_none() {
             s.read = Some(Readback::default());
         } else if !on {
-            if let Some(mut read) = s.read.take() {
-                // Collect what is still on its way, so nothing is left
-                // waiting with the GPU.
-                unsafe { self.gfx.device.device_wait_idle().ok() };
-                read.collect(&self.gfx);
+            if let Some(read) = s.read.take() {
+                // What is still on its way is given up with its handles.
+                drop(read);
             }
         }
     }
@@ -2421,9 +2420,9 @@ impl Window {
                 // Its pixels for the app, as of here in the frame.
                 if let (Some(read), Some(picture)) = (out.read.as_deref_mut(), picture) {
                     let extent = picture.target.extent;
-                    let id = f.read_back(&picture.target, extent.into())?;
+                    let handle = f.read_back(&picture.target, extent.into())?;
                     read.waiting.push_back(Copied {
-                        id,
+                        handle,
                         frame: frame_no,
                         size: (extent.width, extent.height),
                         bgra,

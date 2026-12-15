@@ -128,7 +128,7 @@ pub use display::{SurfaceDesc, SurfacePixels, Window};
 #[cfg(target_os = "linux")]
 pub use gpu::{
     Blend, BlendTerm, Depth, Effect, Features, Frame, Gfx, GpuState, Pass, PipelineBuilder,
-    Readback, ReadbackId, Screen, Settled, Stencil, StencilFace, Target, VertexLayout,
+    Readback, ReadbackHandle, Screen, Settled, Stencil, StencilFace, Target, VertexLayout,
 };
 
 /// Number of frames the renderer keeps in flight. Per-frame resources

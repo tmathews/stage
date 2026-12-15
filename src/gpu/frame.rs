@@ -38,18 +38,37 @@ use super::upload::{self, Buffer};
 /// The most colour targets one pass draws into.
 pub const MAX_COLOR_TARGETS: usize = 4;
 
-/// Names a readback recorded with [`Frame::read_back`], to ask
-/// [`Gfx::poll_readback`](super::Gfx::poll_readback) for its pixels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ReadbackId(pub(crate) u64);
+/// A readback recorded with [`Frame::read_back`]: what
+/// [`Gfx::poll_readback`](super::Gfx::poll_readback) is asked with for its
+/// pixels.
+///
+/// It owns the request. Dropping it gives the readback up, and its buffer
+/// is let go once the GPU has finished with it, so a readback nobody
+/// collects cannot pile up.
+#[derive(Debug)]
+pub struct ReadbackHandle {
+    pub(crate) id: u64,
+    /// Shared with the context, which sees the request is given up when
+    /// it holds the last of it.
+    _held: std::sync::Arc<()>,
+}
 
 static NEXT_READBACK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// A readback a frame recorded: the host buffer its copy lands in.
 pub(crate) struct RecordedRead {
-    pub id: ReadbackId,
+    pub id: u64,
+    /// The context's share of the handle; see [`RecordedRead::given_up`].
+    held: std::sync::Arc<()>,
     pub buf: Buffer,
     pub len: usize,
+}
+
+impl RecordedRead {
+    /// Whether the handle was dropped, so no one can ask for the pixels.
+    pub fn given_up(&self) -> bool {
+        std::sync::Arc::strong_count(&self.held) == 1
+    }
 }
 
 /// Where a pass renders to. Use [`Screen`] for the swapchain image, or pass a
@@ -244,7 +263,11 @@ impl<'g> Frame<'g> {
     ///
     /// `src` is a colour target, or a depth target for its depth. Call this
     /// between passes: Vulkan forbids a copy inside one.
-    pub fn read_back(&mut self, src: &Target, region: vk::Rect2D) -> Result<ReadbackId, String> {
+    pub fn read_back(
+        &mut self,
+        src: &Target,
+        region: vk::Rect2D,
+    ) -> Result<ReadbackHandle, String> {
         let (x, y) = (region.offset.x, region.offset.y);
         let (w, h) = (region.extent.width, region.extent.height);
         let inside = x >= 0
@@ -301,9 +324,15 @@ impl<'g> Frame<'g> {
                 &[copy],
             );
         }
-        let id = ReadbackId(NEXT_READBACK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        self.readbacks.push(RecordedRead { id, buf, len });
-        Ok(id)
+        let id = NEXT_READBACK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let held = std::sync::Arc::new(());
+        self.readbacks.push(RecordedRead {
+            id,
+            held: held.clone(),
+            buf,
+            len,
+        });
+        Ok(ReadbackHandle { id, _held: held })
     }
 
     /// The readbacks this frame recorded, handed to the context to track.

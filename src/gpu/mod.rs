@@ -31,7 +31,7 @@ pub use context::{
 };
 pub use effect::Effect;
 pub use follow::{GpuState, Settled};
-pub use frame::{Compute, Frame, Pass, ReadbackId, Screen, MAX_COLOR_TARGETS};
+pub use frame::{Compute, Frame, Pass, ReadbackHandle, Screen, MAX_COLOR_TARGETS};
 pub use pipeline::{
     compute_pipeline, pipeline_layout, Blend, BlendTerm, Depth, PipelineBuilder, Stencil,
     StencilFace, VertexLayout,
