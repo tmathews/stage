@@ -1,6 +1,6 @@
 //! Each mouse of the seat on its own, through an experimental Wayland
-//! protocol (`protocols/kallos-pointers-v1.xml`), when the compositor
-//! offers it.
+//! protocol (`vendor/kallos-protocols/wayland/kallos-pointers-v1.xml`), when
+//! the compositor offers it.
 //!
 //! A seat's one pointer sums every mouse, which is wrong for two people at
 //! one screen. With this the window is given each mouse apart. The first
@@ -24,11 +24,11 @@ mod protocol {
 
     pub mod __interfaces {
         use wayland_client::protocol::__interfaces::*;
-        wayland_scanner::generate_interfaces!("protocols/kallos-pointers-v1.xml");
+        wayland_scanner::generate_interfaces!("vendor/kallos-protocols/wayland/kallos-pointers-v1.xml");
     }
     use self::__interfaces::*;
 
-    wayland_scanner::generate_client_code!("protocols/kallos-pointers-v1.xml");
+    wayland_scanner::generate_client_code!("vendor/kallos-protocols/wayland/kallos-pointers-v1.xml");
 }
 
 use protocol::{

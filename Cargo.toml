@@ -32,8 +32,9 @@ wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
 wayland-cursor = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
-# Client code for the experimental gamepad protocol, generated from its XML
-# in protocols/ at build time, and the bitfield enums that code uses.
+# Client code for Kallos's gamepad and pointers protocols, generated at build
+# time from the XML vendored in vendor/kallos-protocols, and the bitfield enums
+# that code uses.
 wayland-scanner = "0.31"
 bitflags = "2"
 xkbcommon = "0.8"

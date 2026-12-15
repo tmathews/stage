@@ -9,10 +9,12 @@ yet. It runs on Linux today, with a Wayland compositor and a Vulkan 1.3
 driver.
 
 ```sh
+git submodule update --init
 cargo run --example hello
 ```
 
-That opens a window with a box that the arrow keys, WASD or a gamepad move.
+That fetches the Wayland protocols Stage shares with the Kallos desktop, then
+opens a window with a box that the arrow keys, WASD or a gamepad move.
 
 ## Examples
 

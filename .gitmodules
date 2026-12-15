@@ -1,0 +1,4 @@
+[submodule "vendor/kallos-protocols"]
+	path = vendor/kallos-protocols
+	url = https://github.com/tmathews/kallos-protocols.git
+	branch = main

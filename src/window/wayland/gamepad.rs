@@ -1,5 +1,6 @@
 //! Gamepads from the compositor, through an experimental Wayland protocol
-//! (`protocols/kallos-gamepad-v1.xml`), when it offers one.
+//! (`vendor/kallos-protocols/wayland/kallos-gamepad-v1.xml`), when it offers
+//! one.
 //!
 //! The compositor reads the pads and hands them to the surface the player
 //! is driving, so the app opens no device. That also keeps a press meant
@@ -30,11 +31,11 @@ mod protocol {
 
     pub mod __interfaces {
         use wayland_client::protocol::__interfaces::*;
-        wayland_scanner::generate_interfaces!("protocols/kallos-gamepad-v1.xml");
+        wayland_scanner::generate_interfaces!("vendor/kallos-protocols/wayland/kallos-gamepad-v1.xml");
     }
     use self::__interfaces::*;
 
-    wayland_scanner::generate_client_code!("protocols/kallos-gamepad-v1.xml");
+    wayland_scanner::generate_client_code!("vendor/kallos-protocols/wayland/kallos-gamepad-v1.xml");
 }
 
 use protocol::{
