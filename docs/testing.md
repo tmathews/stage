@@ -34,6 +34,20 @@ STAGE_TEST_GLB=character.glb STAGE_TEST_CLIP_GLB=clips.glb \
 | `STAGE_TEST_GLB` | A skinned model with morph targets |
 | `STAGE_TEST_CLIP_GLB` | Animation clips whose bone names match it |
 
+## Tests in a Real Window
+
+One test opens a window and reads a surface back from the frames it
+presents. It is ignored unless asked for, because it needs a Wayland
+compositor and puts a window on the screen for a moment:
+
+```sh
+cargo test --test windowed -- --ignored
+```
+
+Headless tests cannot stand in for it. A headless frame is waited for, so
+its pixels are ready at once, while a presented frame hands its pixels
+back a frame or two later.
+
 ## Seeing a Change
 
 Tests check behaviour; screenshots check how it looks. Any example runs

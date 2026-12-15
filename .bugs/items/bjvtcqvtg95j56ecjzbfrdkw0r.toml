@@ -1,0 +1,12 @@
+id = "bjvtcqvtg95j56ecjzbfrdkw0r"
+kind = "todo"
+title = "Read the window's own image back"
+description = """
+A readback copies from a target, and the window's image is not one. A window screenshot therefore waits for the GPU and draws the frame a second time into a target.
+
+The window's image needs making as a copy source where the display allows it, and a readback needs to accept the screen. A screenshot of the window could then ride the frame it shows, without the wait or the second draw."""
+author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
+severity = 4
+state = "open"
+created_at = "2026-12-15T15:32:08.572755325Z"
+updated_at = "2026-12-15T15:32:08.572772828Z"

@@ -1,0 +1,12 @@
+id = "d771vr5w517m35fq7r0765qs6g"
+kind = "todo"
+title = "Models and further surfaces are never freed"
+description = """
+A model or a further surface can be added but not removed. Each model keeps its meshes in memory and on the GPU until the window closes, and each surface keeps its targets. A game that loads models per level grows without limit.
+
+Images already have a free that retires the texture once no frame in flight can use it. Models and surfaces need the same, with ids that are not handed out again so a stale one draws nothing."""
+author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
+severity = 3
+state = "open"
+created_at = "2026-12-15T15:32:08.575253650Z"
+updated_at = "2026-12-15T15:32:08.575280881Z"

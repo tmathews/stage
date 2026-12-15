@@ -10,6 +10,12 @@ only offscreen frames cover it.
 - Reading the swapchain image needs it made as a copy source."""
 author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
 severity = 3
-state = "open"
+state = "closed"
+resolution = "done"
 created_at = "2026-12-15T03:34:31.162814512Z"
-updated_at = "2026-12-15T03:34:31.162837605Z"
+updated_at = "2026-12-15T15:32:08.571654250Z"
+
+[[notes]]
+timestamp = "2026-12-15T15:32:08.568664875Z"
+author = "Claude Fable 5.2 (agent) <noreply@anthropic.com>"
+body = "A test now opens a real window, reads a further surface back from the frames it presents, and checks each copy shows the frame it names. It passes against a live Wayland compositor. It is ignored by default, since it needs a compositor and shows a window. Reading the window's own image is tracked apart."
