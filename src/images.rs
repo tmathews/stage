@@ -514,10 +514,14 @@ impl Images {
         }
     }
 
-    /// An image's width and height in pixels, once it can draw.
+    /// An image's width and height in pixels, once it can draw. One that
+    /// uploads before the next frame draws has its size from the moment it
+    /// has pixels, so an image given new pixels every frame always has one.
     pub fn size(&self, id: Image) -> Option<(u32, u32)> {
-        match self.list.get(id.0).map(|e| &e.slot) {
-            Some(&Slot::Ready { width, height }) => Some((width, height)),
+        let entry = self.list.get(id.0)?;
+        match &entry.slot {
+            &Slot::Ready { width, height } => Some((width, height)),
+            Slot::Decoded(b) if entry.now => Some((b.width, b.height)),
             _ => None,
         }
     }
@@ -1211,6 +1215,8 @@ mod tests {
         let id = images.insert("a", red(3, 2), ImageOptions::default());
         upload_all(&mut images);
         images.replace(id, red(5, 5));
+        // It draws at its new size on the frame that uploads it.
+        assert_eq!(images.size(id), Some((5, 5)));
         assert_eq!(images.take_replaced(), vec![id]);
         assert_eq!(images.progress(), (0, 1));
         assert_eq!(images.insert("a", red(4, 4), ImageOptions::default()), id);

@@ -94,7 +94,9 @@ the copy of pixels the app made.
 
 > [!NOTE]
 > Ready means drawable. Loading progress and image sizes only count an
-> image once its last band is submitted, not when it has decoded.
+> image once its last band is submitted, not when it has decoded. An image
+> that uploads before the next frame draws has its size as soon as it has
+> pixels, since it is drawable by the time anything draws it.
 
 ## Options
 
