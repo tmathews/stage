@@ -27,7 +27,7 @@ use ash::vk;
 
 use crate::gpu::upload::{self, Buffer, LevelCopy, Texture, TextureDesc};
 use crate::gpu::{Gfx, Submission};
-use crate::images::{Bitmap, Image, ImageOptions, Pixels, Upload};
+use crate::images::{Bitmap, Image, ImageOptions, Pixels, PlaneFormat, Upload};
 
 /// Upload bytes copied per frame, past the first band: a few milliseconds
 /// of GPU time. A 4K RGBA page takes a handful of frames, a BC7 one a
@@ -252,12 +252,34 @@ fn plan(caps: Caps, bitmap: &Bitmap, opts: ImageOptions) -> Plan<'_> {
                 generate: false,
             }
         }
+        Pixels::Plane { format, bytes } => Plan {
+            desc: TextureDesc::color(
+                w,
+                h,
+                match format {
+                    PlaneFormat::R8 => vk::Format::R8_UNORM,
+                    PlaneFormat::Rg8 => vk::Format::R8G8_UNORM,
+                    PlaneFormat::R16 => vk::Format::R16_UNORM,
+                    PlaneFormat::Rg16 => vk::Format::R16G16_UNORM,
+                },
+            ),
+            chunks: vec![Cow::Borrowed(bytes)],
+            levels: vec![LevelCopy {
+                offset: 0,
+                level: 0,
+                y: 0,
+                width: w,
+                height: h,
+            }],
+            generate: false,
+        },
         pixels => {
             // A device without BC7 gets the largest level decoded here and
             // builds the rest, as it would for a PNG.
             let (rgba, had_mips) = match pixels {
                 Pixels::Rgba(p) => (Cow::Borrowed(p.as_slice()), false),
                 Pixels::Bc7 { levels, .. } => (Cow::Owned(bitmap.to_rgba()), levels.len() > 1),
+                Pixels::Plane { .. } => unreachable!("planes are planned above"),
             };
             let mut desc = TextureDesc::color(w, h, vk::Format::R8G8B8A8_UNORM);
             if (opts.mipmaps || had_mips) && caps.mip_blit {
@@ -352,7 +374,10 @@ impl Stager {
         let size = (levels[0].width, levels[0].height);
         let bands = match bc7 {
             true => bands(&levels, 4, 16),
-            false => bands(&levels, 1, 4),
+            false => {
+                let texel = upload::bytes_per_pixel(desc.format).unwrap_or(4);
+                bands(&levels, 1, u64::from(texel))
+            }
         };
         Ok(Staged {
             image,

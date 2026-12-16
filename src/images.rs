@@ -153,6 +153,33 @@ pub(crate) enum Pixels {
         file: Vec<u8>,
         levels: Vec<Range<usize>>,
     },
+    /// Samples that aren't colour, row by row, sampled as they are.
+    Plane {
+        format: PlaneFormat,
+        bytes: Arc<[u8]>,
+    },
+}
+
+/// What each pixel of a plane holds: one or two channels of 8 or 16 bits.
+/// Video keeps brightness and colour in planes like these, and a material
+/// turns them into colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PlaneFormat {
+    R8,
+    Rg8,
+    /// Native-endian 16-bit samples.
+    R16,
+    Rg16,
+}
+
+impl PlaneFormat {
+    pub fn bytes_per_pixel(self) -> usize {
+        match self {
+            PlaneFormat::R8 => 1,
+            PlaneFormat::Rg8 | PlaneFormat::R16 => 2,
+            PlaneFormat::Rg16 => 4,
+        }
+    }
 }
 
 /// An image's pixels.
@@ -190,11 +217,38 @@ impl Bitmap {
         })
     }
 
+    /// A plane of samples the app made, row by row with no padding: one
+    /// of a video picture's, say. A plane samples as it is, with no alpha
+    /// to premultiply, and a channel it lacks reads as 0.
+    pub fn plane(
+        width: u32,
+        height: u32,
+        format: PlaneFormat,
+        bytes: Vec<u8>,
+    ) -> Result<Bitmap, String> {
+        if bytes.len() != width as usize * height as usize * format.bytes_per_pixel() {
+            return Err(format!(
+                "{} bytes for a {width}x{height} plane of {format:?}",
+                bytes.len()
+            ));
+        }
+        Ok(Bitmap {
+            width,
+            height,
+            pixels: Pixels::Plane {
+                format,
+                bytes: bytes.into(),
+            },
+            mask: None,
+        })
+    }
+
     /// Bytes held: what counts against the memory budget.
     pub fn bytes(&self) -> usize {
         match &self.pixels {
             Pixels::Rgba(p) => p.len(),
             Pixels::Bc7 { file, .. } => file.len(),
+            Pixels::Plane { bytes, .. } => bytes.len(),
         }
     }
 
@@ -205,6 +259,7 @@ impl Bitmap {
             Pixels::Bc7 { file, levels } => {
                 bc7_to_rgba(&file[levels[0].clone()], self.width, self.height)
             }
+            Pixels::Plane { bytes, .. } => bytes.to_vec(),
         }
     }
 }
@@ -261,8 +316,12 @@ struct Entry {
     budgeted: usize,
     /// A copy of pixels the app made, premultiplied, for a window that
     /// loses its textures: there is no file to read them from again.
-    made: Option<(u32, u32, Arc<[u8]>)>,
+    made: Option<Made>,
 }
+
+/// Pixels an app made, kept: width, height, the plane's format or `None`
+/// for RGBA, and the bytes.
+type Made = (u32, u32, Option<PlaneFormat>, Arc<[u8]>);
 
 /// Decoded bytes the workers may hold before waiting for uploads.
 const BUDGET: usize = 64 << 20;
@@ -380,6 +439,8 @@ fn decode(name: &str, bytes: Vec<u8>, opts: ImageOptions) -> Result<Bitmap, Stri
 fn with_mask(mut bitmap: Bitmap, opts: ImageOptions) -> Bitmap {
     if opts.mask > 0 {
         bitmap.mask = Some(match &bitmap.pixels {
+            // A plane has no alpha to keep.
+            Pixels::Plane { .. } => return bitmap,
             Pixels::Rgba(p) => AlphaMask::reduce(p, bitmap.width, bitmap.height, opts.mask),
             // The smallest level still at least the mask's size, decoded.
             Pixels::Bc7 { file, levels } => {
@@ -729,9 +790,14 @@ impl Images {
     fn set_pixels(&mut self, id: usize, bitmap: Bitmap) {
         let mut bitmap = with_mask(bitmap, self.list[id].opts);
         let entry = &mut self.list[id];
-        if let Pixels::Rgba(p) = &bitmap.pixels {
-            entry.made = Some((bitmap.width, bitmap.height, p.as_slice().into()));
-        }
+        entry.made = match &bitmap.pixels {
+            Pixels::Rgba(p) => Some((bitmap.width, bitmap.height, None, p.as_slice().into())),
+            // Shared, not copied: a video's planes are replaced every frame.
+            Pixels::Plane { format, bytes } => {
+                Some((bitmap.width, bitmap.height, Some(*format), bytes.clone()))
+            }
+            Pixels::Bc7 { .. } => None,
+        };
         entry.mask = bitmap.mask.take().map(Arc::new);
         entry.slot = Slot::Decoded(bitmap);
     }
@@ -882,11 +948,16 @@ impl Images {
                     if matches!(self.list[id].slot, Slot::Ready { .. }) {
                         self.waiting += 1;
                     }
-                    let (width, height, pixels) = self.list[id].made.clone().expect("matched");
+                    let (width, height, format, bytes) =
+                        self.list[id].made.clone().expect("matched");
+                    let pixels = match format {
+                        Some(format) => Pixels::Plane { format, bytes },
+                        None => Pixels::Rgba(bytes.to_vec()),
+                    };
                     self.list[id].slot = Slot::Decoded(Bitmap {
                         width,
                         height,
-                        pixels: Pixels::Rgba(pixels.to_vec()),
+                        pixels,
                         mask: None,
                     });
                 }
@@ -1000,6 +1071,29 @@ mod tests {
         assert_eq!(&images.rgba(id).unwrap()[..4], &[128, 0, 0, 128]);
         assert_eq!(images.load("0.png").unwrap(), id);
         assert!(images.load("missing.png").is_err());
+    }
+
+    #[test]
+    fn a_plane_is_kept_as_it_is() {
+        assert!(Bitmap::plane(4, 2, PlaneFormat::Rg16, vec![0; 31]).is_err());
+        let mut images = Images::new(vfs("a_plane_is_kept_as_it_is"), "img");
+        let bytes: Vec<u8> = (0..8).collect();
+        let plane = Bitmap::plane(4, 2, PlaneFormat::R8, bytes.clone()).unwrap();
+        let mask = ImageOptions {
+            mask: 4,
+            ..ImageOptions::default()
+        };
+        let id = images.insert("luma", plane, mask);
+        assert_eq!(images.dims(id), Some((4, 2)));
+        assert!(images.mask(id).is_none());
+        // Kept for a window that loses its textures, and given back whole.
+        images.reload();
+        let Some(Slot::Decoded(b)) = images.list.get(id.0).map(|e| &e.slot) else {
+            panic!("not decoded");
+        };
+        assert!(
+            matches!(&b.pixels, Pixels::Plane { format: PlaneFormat::R8, bytes: p } if **p == *bytes)
+        );
     }
 
     #[test]

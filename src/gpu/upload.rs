@@ -439,7 +439,8 @@ pub unsafe fn destroy_texture(device: &ash::Device, t: &Texture) {
 pub fn bytes_per_pixel(format: vk::Format) -> Option<u32> {
     Some(match format {
         vk::Format::R8_UNORM | vk::Format::R8_SRGB => 1,
-        vk::Format::R8G8_UNORM => 2,
+        vk::Format::R8G8_UNORM | vk::Format::R16_UNORM => 2,
+        vk::Format::R16G16_UNORM => 4,
         vk::Format::R8G8B8A8_UNORM
         | vk::Format::R8G8B8A8_SRGB
         | vk::Format::B8G8R8A8_UNORM

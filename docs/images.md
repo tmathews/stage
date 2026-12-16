@@ -58,6 +58,29 @@ a name already in use replaces that image the same way.
 Stage keeps a copy of pixels an app made. There is no file to read them
 from again when the window moves to another GPU.
 
+### Planes
+
+Some pixels aren't colour. Video stores brightness in one plane and its two
+colour channels in another, and a material turns them into colour as it
+draws:
+
+```rust
+let luma = Bitmap::plane(width, height, PlaneFormat::R8, y)?;
+let chroma = Bitmap::plane(width / 2, height / 2, PlaneFormat::Rg8, uv)?;
+```
+
+That makes a one-channel and a two-channel image, which a material samples
+as they are, a missing channel reading as 0.
+
+| Format | Each Pixel |
+| --- | --- |
+| R8, Rg8 | One or two channels of a byte |
+| R16, Rg16 | One or two channels of 16 bits, native-endian, for 10-bit video and deeper |
+
+A plane has no alpha, so it is never premultiplied and keeps no mask. Its
+copy for a change of GPU shares the app's bytes rather than copying them,
+since video replaces its planes every frame.
+
 ## Why Loading Doesn't Hitch
 
 Every step that takes time runs off the main thread:

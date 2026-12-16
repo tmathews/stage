@@ -115,7 +115,7 @@ pub use audio::{
 };
 pub use clock::{Clock, FixedStep, GameClock};
 pub use cursor::Cursor;
-pub use images::{Alpha, AlphaMask, Bitmap, Image, ImageOptions, ImageStats, Images};
+pub use images::{Alpha, AlphaMask, Bitmap, Image, ImageOptions, ImageStats, Images, PlaneFormat};
 pub use input::{
     Axis, Button, InputMap, Key, MouseButton, Origin, PadChoice, Player, Pointer, PointerChoice,
     Side, Source, Stick,
