@@ -41,7 +41,7 @@ clips or those in a second file named after it.
 | Text | Shaping, fonts, CJK and emoji fallback, wrapping, fit to box, reveal, readings, measuring |
 | 3D | glTF models, skeletal animation, morph targets, one light, cameras |
 | Sound | A real-time mixer with buses, fades and streamed music; sounds placed in the world, changed as they play, or made by the app |
-| Files | Folders and packs read by name, loose files overriding packs |
+| Files | Folders, packs and files built into the app, read by name, loose files overriding packs |
 | Saves | Per-user folders, crash-safe writes, versioned settings |
 | Time | Frame time, fixed ticks, a game clock that pauses while hidden |
 

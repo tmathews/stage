@@ -209,6 +209,7 @@ pub fn collect_dir(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
 enum Mount {
     Dir(PathBuf),
     Pack(Pack),
+    Files(Vec<(String, &'static [u8])>),
 }
 
 /// Folders and packs, searched newest mount first.
@@ -240,6 +241,17 @@ impl Vfs {
         Ok(())
     }
 
+    /// Mount files built into the app over what's mounted, by name: a
+    /// shader an app can't run without, which then can't go missing.
+    pub fn mount_files(&mut self, files: &[(&str, &'static [u8])]) -> Result<(), String> {
+        let files = files
+            .iter()
+            .map(|&(name, bytes)| Ok((normalize(name)?, bytes)))
+            .collect::<Result<_, String>>()?;
+        self.mounts.push(Mount::Files(files));
+        Ok(())
+    }
+
     pub fn read(&self, name: &str) -> Result<Vec<u8>, String> {
         let name = normalize(name)?;
         for mount in self.mounts.iter().rev() {
@@ -254,6 +266,11 @@ impl Vfs {
                 }
                 Mount::Pack(pack) if pack.contains(&name) => return pack.read(&name),
                 Mount::Pack(_) => {}
+                Mount::Files(files) => {
+                    if let Some((_, bytes)) = files.iter().find(|(n, _)| *n == name) {
+                        return Ok(bytes.to_vec());
+                    }
+                }
             }
         }
         Err(format!("{name}: not found"))
@@ -266,6 +283,7 @@ impl Vfs {
         self.mounts.iter().any(|m| match m {
             Mount::Dir(dir) => dir.join(&name).is_file(),
             Mount::Pack(pack) => pack.contains(&name),
+            Mount::Files(files) => files.iter().any(|(n, _)| *n == name),
         })
     }
 
@@ -286,6 +304,15 @@ impl Vfs {
                     for e in entries.flatten() {
                         if e.path().is_file() {
                             names.insert(format!("{prefix}{}", e.file_name().to_string_lossy()));
+                        }
+                    }
+                }
+                Mount::Files(files) => {
+                    for (n, _) in files {
+                        if n.strip_prefix(&prefix)
+                            .is_some_and(|rest| !rest.contains('/'))
+                        {
+                            names.insert(n.clone());
                         }
                     }
                 }
@@ -338,6 +365,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn files_built_in_read_over_a_folder() {
+        let dir = scratch("built_in");
+        std::fs::create_dir_all(dir.join("shaders")).unwrap();
+        std::fs::write(dir.join("shaders/a.spv"), b"disk").unwrap();
+        std::fs::write(dir.join("shaders/b.spv"), b"disk").unwrap();
+        let mut vfs = Vfs::dir(&dir);
+        vfs.mount_files(&[("shaders/a.spv", b"built"), ("./shaders/c.spv", b"c")])
+            .unwrap();
+        assert_eq!(vfs.read("shaders/a.spv").unwrap(), b"built");
+        assert_eq!(vfs.read("shaders/b.spv").unwrap(), b"disk");
+        assert!(vfs.exists("shaders/c.spv"));
+        assert_eq!(
+            vfs.list("shaders"),
+            ["shaders/a.spv", "shaders/b.spv", "shaders/c.spv"]
+        );
+        assert!(vfs.mount_files(&[("../x", b"")]).is_err());
     }
 
     #[test]
