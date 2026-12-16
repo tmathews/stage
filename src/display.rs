@@ -2116,6 +2116,11 @@ impl Window {
             let moved = PointerChange::Move { x, y };
             stage.devices.apply(&InputEvent::mouse(moved));
         }
+        // After the move, which alone would say it is over the window.
+        if pointer.over != stage.devices.pointers.mouse().over {
+            let over = PointerChange::Over(pointer.over);
+            stage.devices.apply(&InputEvent::mouse(over));
+        }
         if let Some(text) = platform.take_pasted() {
             stage.devices.apply(&InputEvent::Paste(text));
         }

@@ -115,6 +115,7 @@ impl Script {
                     let at = line.find("text").unwrap_or(0) + 4;
                     Step::Input(InputEvent::Text(line[at..].trim_start().to_string()))
                 }
+                ["mouse", "leave"] => mouse(PointerChange::Over(false)),
                 ["mouse", x, y] => mouse(PointerChange::Move {
                     x: num(x)?,
                     y: num(y)?,

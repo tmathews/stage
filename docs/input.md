@@ -78,6 +78,10 @@ slots and players, so a mouse's number here is the compositor's less one.
 > No compositor tells its mice apart yet. Scripts can play further mice, to
 > build a game against.
 
+A mouse that leaves the window keeps the place it left from, and says it is
+no longer over the window. What an app lights up or keeps open under a
+pointer checks that, or a mouse that left across a button holds it lit.
+
 ### The Primary Pointer
 
 One pointer is the primary: the mouse or finger that pressed last. An app

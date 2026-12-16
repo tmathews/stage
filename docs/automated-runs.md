@@ -93,6 +93,7 @@ opening the window, with its line number in the error.
 | `key <Key> down\|up` | `30 key Space down` | Press or release a key |
 | `text <text>` | `42 text hello there` | Type text, to the end of the line |
 | `mouse <x> <y>` | `40 mouse 120 80` | Move the mouse, in app pixels |
+| `mouse leave` | `43 mouse leave` | Take the mouse off the window; it keeps its place and comes back when it next moves |
 | `click <Button> down\|up` | `41 click Left down` | Press or release a mouse button |
 | `paste <text>` | `50 paste hello there` | Paste text, as if a paste asked for had arrived |
 | `scroll <dx> <dy>` | `44 scroll 0 3` | Turn the wheel, in notches: positive `dy` scrolls down |

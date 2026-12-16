@@ -127,6 +127,9 @@ pub enum PointerChange {
     Pinch {
         scale: f32,
     },
+    /// It came onto the window, or left it. One that left keeps its last
+    /// place, which nothing else tells apart from resting there.
+    Over(bool),
     /// It is no more: a finger lifted, or a device unplugged. It lasts the
     /// tick out, so its release is seen.
     Gone,
@@ -140,6 +143,9 @@ pub struct Pointer {
     pub surface: crate::SurfaceId,
     pub x: f32,
     pub y: f32,
+    /// Whether it is over the window. A mouse that has left keeps the
+    /// place it left from, so what lights up under a pointer checks this.
+    pub over: bool,
     held: u8,
     pressed: u8,
     released: u8,
@@ -168,6 +174,7 @@ impl Pointer {
             surface: crate::SurfaceId::MAIN,
             x: 0.0,
             y: 0.0,
+            over: true,
             held: 0,
             pressed: 0,
             released: 0,
@@ -303,6 +310,7 @@ impl Pointers {
                     p.motion.1 += y - p.y;
                 }
                 (p.x, p.y, p.placed) = (x, y, true);
+                p.over = true;
             }
             PointerChange::Motion { dx, dy } => {
                 // The desktop's own pointer is placed by the desktop; this
@@ -351,6 +359,7 @@ impl Pointers {
                 p.swipe.1 += dy;
             }
             PointerChange::Pinch { scale } => p.pinch = (1.0 + p.pinch) * scale - 1.0,
+            PointerChange::Over(over) => p.over = over,
             PointerChange::Gone => {
                 p.let_go();
                 // The desktop's own pointer is always there.
@@ -482,6 +491,20 @@ mod tests {
         // The second finger is still down, but leads only once it presses.
         assert_eq!(p.primary().origin, Origin::MOUSE);
         assert!(p.get(Origin::Touch(1)).unwrap().down(LEFT));
+    }
+
+    #[test]
+    fn a_mouse_that_left_keeps_its_place_and_says_it_is_not_over() {
+        let mut p = Pointers::default();
+        let m = Origin::MOUSE;
+        assert!(p.mouse().over);
+        p.apply(m, &PointerChange::Move { x: 40.0, y: 30.0 });
+        p.apply(m, &PointerChange::Over(false));
+        assert!(!p.mouse().over);
+        assert_eq!((p.mouse().x, p.mouse().y), (40.0, 30.0));
+        // Moving again means it is back.
+        p.apply(m, &PointerChange::Move { x: 41.0, y: 30.0 });
+        assert!(p.mouse().over);
     }
 
     #[test]

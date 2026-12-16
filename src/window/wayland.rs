@@ -1005,6 +1005,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Platform {
                 state.pointer_on = state.extra_of(&surface);
                 state.pointer_state.x = surface_x;
                 state.pointer_state.y = surface_y;
+                state.pointer_state.over = true;
                 state.cursor_serial = Some(serial);
                 state.apply_cursor(serial);
             }
@@ -1102,6 +1103,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Platform {
             // Buttons let go outside the window are never reported, so the
             // held state ends here.
             wl_pointer::Event::Leave { .. } => {
+                state.pointer_state.over = false;
                 state.pointer_state.is_down = false;
                 state.pointer_state.middle_down = false;
                 state.pointer_state.right_down = false;

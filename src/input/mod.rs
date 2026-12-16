@@ -34,6 +34,8 @@ pub use script::{Script, Step};
 pub struct PointerState {
     pub x: f64,
     pub y: f64,
+    /// Whether the pointer is over one of the app's windows.
+    pub over: bool,
     pub is_down: bool,
     pub pressed: bool,
     pub released: bool,
