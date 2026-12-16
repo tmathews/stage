@@ -565,9 +565,15 @@ fn a_full_stream_takes_what_fits_and_the_rest_later() {
     assert!(l.iter().all(|&s| close(s, 0.25)), "the join was heard");
 }
 
+/// The wall clock: the app's can be made virtual by another test.
+fn wall() -> Duration {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed()
+}
+
 #[test]
 fn a_silent_stream_takes_sound_at_the_pace_it_would_play() {
-    let mut writer = SoundWriter::silent(1000, 2);
+    let mut writer = SoundWriter::silent_by(1000, 2, wall);
     assert!(!writer.ended());
     // A second's worth is held, and no more.
     assert_eq!(writer.write(&vec![0.0; 5001]), 2000);
@@ -576,4 +582,91 @@ fn a_silent_stream_takes_sound_at_the_pace_it_would_play() {
     let room = writer.space();
     assert!((80..1000).contains(&room), "{room}");
     assert_eq!(writer.write(&[0.0; 40]), 40);
+}
+
+#[test]
+fn a_stream_tells_how_much_of_it_has_played() {
+    let (mut audio, mut mixer) = Audio::offline(RATE, 1.0);
+    // Half the output's rate, so a second written is a second played.
+    let from = RATE / 2;
+    let (_, mut writer) = audio.stream(Bus::Effects, from, 1);
+    assert_eq!((writer.played(), writer.queued()), (0.0, 0.0));
+    let half_second = vec![0.25; from as usize / 2];
+    assert_eq!(writer.write(&half_second), half_second.len());
+    assert!(writer.played() < 0.001, "{}", writer.played());
+    assert!((writer.queued() - 0.5).abs() < 0.001, "{}", writer.queued());
+    // A fifth of a second plays.
+    render_stereo(&mut mixer, RATE as usize / 5);
+    assert!((writer.played() - 0.2).abs() < 0.001, "{}", writer.played());
+    assert!((writer.queued() - 0.3).abs() < 0.001, "{}", writer.queued());
+    // Starved, the clock stops at what was written.
+    render_stereo(&mut mixer, RATE as usize);
+    assert!((writer.played() - 0.5).abs() < 0.001, "{}", writer.played());
+    assert_eq!(writer.queued(), 0.0);
+}
+
+#[test]
+fn a_silent_stream_plays_by_the_clock() {
+    let mut writer = SoundWriter::silent_by(1000, 2, wall);
+    assert_eq!(writer.write(&[0.0; 400]), 400);
+    assert!(writer.played() < 0.1, "{}", writer.played());
+    std::thread::sleep(Duration::from_millis(60));
+    let played = writer.played();
+    assert!((0.06..0.2).contains(&played), "{played}");
+    assert!((writer.queued() + played - 0.2).abs() < 0.02);
+    // Starved, it stops at what was written.
+    std::thread::sleep(Duration::from_millis(160));
+    assert_eq!((writer.played(), writer.queued()), (0.2, 0.0));
+}
+
+#[test]
+fn a_held_stream_stays_where_it_is() {
+    let (mut audio, mut mixer) = Audio::offline(RATE, 1.0);
+    let (sound, mut writer) = audio.stream(Bus::Effects, RATE, 2);
+    assert_eq!(
+        writer.write(&vec![0.25; RATE as usize * 2]),
+        RATE as usize * 2
+    );
+    render_stereo(&mut mixer, RATE as usize / 10);
+    writer.set_paused(true);
+    assert!(writer.paused());
+    // It fades rather than stopping dead, then is silent and keeps its place.
+    let (l, _) = render_stereo(&mut mixer, RATE as usize / 10);
+    assert!(close(l[0], 0.25) && l[l.len() - 1] == 0.0);
+    assert!(l.windows(2).all(|w| w[1] <= w[0]), "the fade was not even");
+    let at = writer.played();
+    assert!((0.1..0.12).contains(&at), "{at}");
+    let (l, _) = render_stereo(&mut mixer, RATE as usize);
+    assert!(l.iter().all(|&s| s == 0.0), "held, yet it sounded");
+    assert_eq!(writer.played(), at);
+    // It carries on from there, and still takes sound meanwhile.
+    assert_eq!(writer.write(&[0.25; 2]), 2);
+    writer.set_paused(false);
+    let (l, _) = render_stereo(&mut mixer, RATE as usize / 10);
+    assert!(close(l[l.len() - 1], 0.25));
+    assert!(writer.played() > at + 0.09);
+    // Stopped while held, it still ends.
+    writer.set_paused(true);
+    render_stereo(&mut mixer, RATE as usize / 10);
+    audio.stop(sound, 0.0);
+    render(&mut mixer, 4800);
+    audio.update(0.0);
+    assert!(writer.ended());
+}
+
+#[test]
+fn a_silent_stream_held_stops_its_clock() {
+    let mut writer = SoundWriter::silent_by(1000, 2, wall);
+    assert_eq!(writer.write(&[0.0; 400]), 400);
+    std::thread::sleep(Duration::from_millis(30));
+    writer.set_paused(true);
+    let at = writer.played();
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(writer.played(), at);
+    assert_eq!(writer.write(&[0.0; 40]), 40);
+    assert_eq!(writer.played(), at);
+    writer.set_paused(false);
+    std::thread::sleep(Duration::from_millis(30));
+    let later = writer.played();
+    assert!((at + 0.03..at + 0.1).contains(&later), "{at} {later}");
 }

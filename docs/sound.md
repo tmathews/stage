@@ -86,6 +86,28 @@ they reach the mixer, so the real-time thread only plays what is ready.
 A silent stream keeps that pace so an app that times itself by its sound,
 such as a video player, behaves the same with sound off.
 
+### Keeping Time by a Stream
+
+A stream reports how many seconds of what was written have played, and how
+many are still waiting. A video player shows the picture that belongs to
+the played time, since sound that drifts is heard and a picture a few
+milliseconds off is not seen.
+
+| When | The Played Time |
+| --- | --- |
+| The stream has nothing left to play | Stops at what was written |
+| The stream is held | Stops, and carries on after |
+| Sound is paused, or the window is hidden | Stops, and carries on after |
+| Sound is turned off | Follows the app's clock, so a headless run steps it a frame at a time |
+
+An app holds one stream through its writer, without pausing the bus it
+plays on: a paused video leaves the game's music running. A held stream
+fades out over a moment, keeps what it was given, and still takes more
+until it is full. A silent stream holds its clock the same way.
+
+The played time counts what has left the stream for the output device. The
+device's own delay, a few milliseconds, is not included.
+
 ## A Second Mix
 
 An app can run a mixer with no device and collect its output itself. That is

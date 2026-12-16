@@ -24,11 +24,13 @@ mod space;
 mod tests;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::Duration;
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
+use crate::clock;
 use crate::vfs::Vfs;
 
 pub use mixer::Mixer;
@@ -203,15 +205,29 @@ pub struct SoundWriter {
     /// part of the way to the next: what joins one write to the following.
     prev: Option<[f32; 2]>,
     t: f64,
+    /// Frames of the app's taken so far.
+    taken: u64,
 }
 
 /// Where a writer's samples go.
 enum Sink {
     /// To the mixer, at the output's rate once that is known.
-    Mixer { ring: Producer<f32>, rate: Rate },
+    Mixer {
+        ring: Producer<f32>,
+        rate: Rate,
+        /// Read by the mixer: the stream is held while set.
+        held: Arc<AtomicBool>,
+    },
     /// Nowhere, with sound off: taken at the pace they would have played,
     /// so an app that keeps time by its sound behaves the same.
-    Silent { queued: f64, since: Instant },
+    Silent {
+        queued: f64,
+        since: Duration,
+        held: bool,
+        /// The clock it plays by: the app's, so it stops while the window
+        /// is hidden as sound does, and a headless run steps it.
+        now: fn() -> Duration,
+    },
 }
 
 /// How much sound a silent writer holds before it is full, in seconds.
@@ -220,9 +236,16 @@ const SILENT_QUEUE: f64 = 1.0;
 impl SoundWriter {
     /// A writer that plays nothing: what a stream is with sound off.
     pub fn silent(rate: u32, channels: u16) -> SoundWriter {
+        SoundWriter::silent_by(rate, channels, clock::now)
+    }
+
+    /// A silent writer that plays by `now`.
+    fn silent_by(rate: u32, channels: u16, now: fn() -> Duration) -> SoundWriter {
         let to = Sink::Silent {
             queued: 0.0,
-            since: Instant::now(),
+            since: now(),
+            held: false,
+            now,
         };
         SoundWriter::new(to, rate, channels)
     }
@@ -234,6 +257,7 @@ impl SoundWriter {
             channels: channels.clamp(1, 2) as usize,
             prev: None,
             t: 0.0,
+            taken: 0,
         }
     }
 
@@ -242,19 +266,27 @@ impl SoundWriter {
     /// part of a frame left over is not taken. A stream written too slowly
     /// goes silent until more arrives, and never stalls the rest of the mix.
     pub fn write(&mut self, samples: &[f32]) -> usize {
+        let taken = self.push(samples);
+        self.taken += (taken / self.channels) as u64;
+        taken
+    }
+
+    fn push(&mut self, samples: &[f32]) -> usize {
         let channels = self.channels;
         let room = self.space() / channels;
+        let waiting = self.waiting();
         let frames = samples.chunks_exact(channels);
         let (ring, out) = match &mut self.to {
-            Sink::Silent { queued, since } => {
-                // What has played since the last write is no longer held.
-                let played = since.elapsed().as_secs_f64() * self.from as f64;
+            Sink::Silent {
+                queued, since, now, ..
+            } => {
+                // What has played since the last write is no longer kept.
                 let take = room.min(frames.len());
-                *queued = (*queued - played).max(0.0) + take as f64;
-                *since = Instant::now();
+                *queued = waiting + take as f64;
+                *since = now();
                 return take * channels;
             }
-            Sink::Mixer { ring, rate } => match rate.get() {
+            Sink::Mixer { ring, rate, .. } => match rate.get() {
                 Some(out) => (ring, out),
                 None => return 0,
             },
@@ -305,12 +337,11 @@ impl SoundWriter {
     /// the output has opened.
     pub fn space(&self) -> usize {
         let frames = match &self.to {
-            Sink::Silent { queued, since } => {
+            Sink::Silent { .. } => {
                 let rate = self.from as f64;
-                let left = (queued - since.elapsed().as_secs_f64() * rate).max(0.0);
-                (SILENT_QUEUE * rate - left).max(0.0) as usize
+                (SILENT_QUEUE * rate - self.waiting()).max(0.0) as usize
             }
-            Sink::Mixer { ring, rate } => match rate.get() {
+            Sink::Mixer { ring, rate, .. } => match rate.get() {
                 Some(out) if out == self.from => ring.slots() / 2,
                 // One frame short, for the frame the output is part way to.
                 Some(out) => {
@@ -321,6 +352,66 @@ impl SoundWriter {
             },
         };
         frames * self.channels
+    }
+
+    /// The app's frames taken and not yet played.
+    fn waiting(&self) -> f64 {
+        match &self.to {
+            Sink::Silent {
+                queued, held: true, ..
+            } => *queued,
+            Sink::Silent {
+                queued, since, now, ..
+            } => {
+                let gone = now().saturating_sub(*since).as_secs_f64() * self.from as f64;
+                (queued - gone).max(0.0)
+            }
+            Sink::Mixer { ring, rate, .. } => match rate.get() {
+                Some(out) => {
+                    let held = (ring.buffer().capacity() - ring.slots()) / 2;
+                    held as f64 * self.from as f64 / out as f64
+                }
+                None => 0.0,
+            },
+        }
+    }
+
+    /// Seconds of sound written and still waiting to play.
+    pub fn queued(&self) -> f64 {
+        self.waiting() / self.from as f64
+    }
+
+    /// Seconds of the sound written that have played: the clock an app
+    /// keeps a picture in step with. It stops while the stream has nothing
+    /// to play, and while sound is paused.
+    pub fn played(&self) -> f64 {
+        (self.taken as f64 - self.waiting()).max(0.0) / self.from as f64
+    }
+
+    /// Hold the stream where it is, or let it carry on: what is waiting
+    /// stays waiting, and the played time stops. It fades over a moment,
+    /// so a pause never clicks. Writing still works while held, until the
+    /// stream is full.
+    pub fn set_paused(&mut self, paused: bool) {
+        let waiting = self.waiting();
+        match &mut self.to {
+            Sink::Mixer { held, .. } => held.store(paused, Ordering::Relaxed),
+            Sink::Silent {
+                queued,
+                since,
+                held,
+                now,
+            } => {
+                (*queued, *since, *held) = (waiting, now(), paused);
+            }
+        }
+    }
+
+    pub fn paused(&self) -> bool {
+        match &self.to {
+            Sink::Mixer { held, .. } => held.load(Ordering::Relaxed),
+            Sink::Silent { held, .. } => *held,
+        }
     }
 
     /// Whether the mixer has let go of the stream: it was stopped, or
@@ -573,15 +664,18 @@ impl Audio {
         let (ring, ring_out) = RingBuffer::new(MUSIC_RING);
         self.next_id += 1;
         let id = self.next_id;
+        let held = Arc::new(AtomicBool::new(false));
         self.send(Cmd::Feed {
             id,
             ring: ring_out,
             bus,
             volume: 1.0,
+            held: held.clone(),
         });
         let to = Sink::Mixer {
             ring,
             rate: self.rate.clone(),
+            held,
         };
         (SoundHandle(id), SoundWriter::new(to, rate, channels))
     }

@@ -40,6 +40,13 @@ pub fn start_virtual() {
     let _ = VIRTUAL.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
 }
 
+/// Whether [`now`] is virtual: a headless run. Work an app does in the
+/// background has to be waited for then, since the run doesn't wait for
+/// the wall clock.
+pub fn is_virtual() -> bool {
+    VIRTUAL.load(Ordering::Relaxed) != 0
+}
+
 /// Move virtual time on by `d`.
 pub fn advance_virtual(d: Duration) {
     VIRTUAL.fetch_add(d.as_nanos() as u64, Ordering::Relaxed);

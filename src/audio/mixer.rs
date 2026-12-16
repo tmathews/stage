@@ -3,6 +3,7 @@
 //! slots allocated up front, and anything that would free memory is sent back
 //! out through a second ring to be dropped on another thread.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use rtrb::{Consumer, Producer};
@@ -53,6 +54,8 @@ pub(super) enum Cmd {
         ring: Consumer<f32>,
         bus: Bus,
         volume: f32,
+        /// Set by the app's writer while it wants the stream held.
+        held: Arc<AtomicBool>,
     },
     Stop {
         id: u64,
@@ -88,6 +91,8 @@ pub(super) enum Garbage {
     Clip(Arc<Clip>),
     #[allow(dead_code)]
     Stream(Consumer<f32>),
+    #[allow(dead_code)]
+    Held(Arc<AtomicBool>),
 }
 
 /// A gain that moves linearly to its target over a number of frames.
@@ -167,6 +172,9 @@ struct Fed {
     id: u64,
     bus: Bus,
     stream: Stream,
+    /// What the app's writer asks for, and what the mixer last acted on.
+    held: Arc<AtomicBool>,
+    holding: bool,
 }
 
 /// App-fed streams that can sound at once.
@@ -239,6 +247,8 @@ impl Voice {
 struct Stream {
     ring: Consumer<f32>,
     gain: Ramp,
+    /// Fades to nothing while the stream is held, so a pause never clicks.
+    hold: Ramp,
     stopping: bool,
 }
 
@@ -256,7 +266,7 @@ impl Stream {
         let (got, _) = self.ring.pop_partial_slice(&mut scratch[..even]);
         let got = got.len();
         for (i, frame) in out.chunks_exact_mut(2).enumerate() {
-            let gain = self.gain.next();
+            let gain = self.gain.next() * self.hold.next();
             if i * 2 < got {
                 frame[0] += scratch[i * 2] * gain;
                 frame[1] += scratch[i * 2 + 1] * gain;
@@ -405,18 +415,29 @@ impl Mixer {
                     ring,
                     bus,
                     volume,
+                    held,
                 } => match self.feeds.iter_mut().find(|f| f.is_none()) {
                     Some(slot) => {
                         let stream = Stream {
                             ring,
                             gain: Ramp::new(volume.max(0.0)),
+                            hold: Ramp::new(1.0),
                             stopping: false,
                         };
-                        *slot = Some(Fed { id, bus, stream });
+                        *slot = Some(Fed {
+                            id,
+                            bus,
+                            stream,
+                            held,
+                            holding: false,
+                        });
                     }
                     // Every feed is taken: the app's writer finds its end
                     // of the ring abandoned.
-                    None => self.discard(Garbage::Stream(ring)),
+                    None => {
+                        self.discard(Garbage::Stream(ring));
+                        self.discard(Garbage::Held(held));
+                    }
                 },
                 Cmd::Bus { bus, volume } => {
                     let frames = self.fade_frames(0.0);
@@ -429,6 +450,7 @@ impl Mixer {
                     let stream = Stream {
                         ring,
                         gain: Ramp::new(0.0),
+                        hold: Ramp::new(1.0),
                         stopping: false,
                     };
                     self.incoming = Some((stream, fade));
@@ -540,6 +562,7 @@ impl Mixer {
 
         // What the app feeds: silent while it has fed nothing, and gone
         // once the app lets go and the last of it has played.
+        let declick = self.fade_frames(0.0);
         for slot in self.feeds.iter_mut() {
             let Some(fed) = slot else {
                 continue;
@@ -547,16 +570,27 @@ impl Mixer {
             if frozen[fed.bus as usize] {
                 continue;
             }
-            let target = match fed.bus {
-                Bus::Master => &mut *out,
-                bus => &mut self.mix[bus as usize - 1][..out.len()],
+            let held = fed.held.load(Ordering::Relaxed);
+            if held != fed.holding {
+                fed.holding = held;
+                fed.stream.hold.set(if held { 0.0 } else { 1.0 }, declick);
+            }
+            // Held and faded out: frozen where it is, unless it is over.
+            let live = if fed.holding && fed.stream.hold.settled_at(0.0) {
+                !(fed.stream.stopping || fed.stream.ring.is_abandoned())
+            } else {
+                let target = match fed.bus {
+                    Bus::Master => &mut *out,
+                    bus => &mut self.mix[bus as usize - 1][..out.len()],
+                };
+                fed.stream.render(target, &mut self.scratch)
             };
-            if !fed.stream.render(target, &mut self.scratch) {
+            if !live {
                 let fed = slot.take().unwrap();
-                if let Err(rtrb::PushError::Full(g)) =
-                    self.garbage.push(Garbage::Stream(fed.stream.ring))
-                {
-                    std::mem::forget(g);
+                for g in [Garbage::Stream(fed.stream.ring), Garbage::Held(fed.held)] {
+                    if let Err(rtrb::PushError::Full(g)) = self.garbage.push(g) {
+                        std::mem::forget(g);
+                    }
                 }
             }
         }
