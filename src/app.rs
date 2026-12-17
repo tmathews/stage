@@ -248,6 +248,11 @@ pub trait Engine<A> {
     /// it goes: for dragging a value as far as the user likes. A desktop
     /// that can't hold it lets the drag stop at the screen's edge.
     fn lock_pointer(&mut self, on: bool);
+    /// Keep the screen from blanking or locking while the window is shown,
+    /// or let it again: for what is watched without being touched, such as
+    /// a video while it plays. A desktop that can't be asked goes idle as
+    /// it always did.
+    fn keep_awake(&mut self, on: bool);
     /// Put text on the desktop's clipboard, for this app or another to
     /// paste. Call it on the tick a key or button asked for it: desktops
     /// only let an app copy when the user did something.
@@ -369,6 +374,7 @@ pub struct Stage<A> {
     pub(crate) cursor_shown: bool,
     pub(crate) cursor: crate::Cursor,
     pub(crate) pointer_lock: bool,
+    pub(crate) keep_awake: bool,
     /// The last text copied, a copy asked for and not yet passed on, and
     /// whether a paste is asked for.
     pub(crate) clipboard: String,
@@ -450,6 +456,7 @@ impl<A: Copy + Eq + Hash> Stage<A> {
             cursor_shown: true,
             cursor: crate::Cursor::Default,
             pointer_lock: false,
+            keep_awake: false,
             clipboard: String::new(),
             copy_request: None,
             paste_request: false,
@@ -885,6 +892,10 @@ impl<A: Copy + Eq + Hash> Engine<A> for Stage<A> {
 
     fn lock_pointer(&mut self, on: bool) {
         self.pointer_lock = on;
+    }
+
+    fn keep_awake(&mut self, on: bool) {
+        self.keep_awake = on;
     }
 
     fn copy(&mut self, text: &str) {

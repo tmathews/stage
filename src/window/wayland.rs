@@ -33,6 +33,7 @@ use wayland_protocols::xdg::decoration::zv1::client::{
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use xkbcommon::xkb;
 
+mod awake;
 mod clipboard;
 mod cursor;
 mod extra;
@@ -216,6 +217,8 @@ pub struct Platform {
 
     /// Holding the pointer still for a drag; see `lock.rs`.
     lock: lock::Lock,
+    /// Keeping the screen awake; see `awake.rs`.
+    awake: awake::Awake,
     /// Copy and paste; see `clipboard.rs`.
     clipboard: clipboard::Clipboard,
     /// The serial of the last key or button press: what copying must carry.
@@ -394,6 +397,10 @@ pub fn init(title: &str, app_id: &str, logical: (u32, u32)) -> Result<Init, Stri
             constraints: globals.bind(&qh, 1..=1, ()).ok(),
             relative_manager: globals.bind(&qh, 1..=1, ()).ok(),
             ..Default::default()
+        },
+        awake: awake::Awake {
+            manager: globals.bind(&qh, 1..=1, ()).ok(),
+            held: None,
         },
         clipboard,
         input_serial: None,

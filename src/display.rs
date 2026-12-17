@@ -1929,6 +1929,7 @@ impl Window {
                 }
             }
             platform.lock_pointer(stage.pointer_lock);
+            platform.keep_awake(stage.keep_awake);
             if let Some(text) = stage.copy_request.take() {
                 platform.copy(text);
             }
